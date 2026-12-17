@@ -12,6 +12,7 @@ import { storeToRefs } from 'pinia'
 import { useEventSource, useElementSize } from '@vueuse/core'
 
 import { authFetch } from '@/composables/authFetch'
+import { decodesAacNatively } from '@/composables/nativeAac'
 import { stringFormatter } from '@/composables/helper'
 import { useLivePlaylistSchedule } from '@/composables/useLivePlaylistSchedule'
 import { playoutDisplay } from '@/composables/livePlaylistSchedule'
@@ -122,10 +123,15 @@ async function selectLiveInput(input: (typeof liveInputs.value)[number]) {
         liveRequestPending.value = false
     }
 }
-const useMoqPreview = computed(() =>
-    [configStore.playoutSaved.output, ...(configStore.playoutSaved.outputs ?? [])].some(
-        (output) => output?.enabled && output.mode === 'moq',
-    ),
+// Browsers that cannot decode AAC through WebCodecs watch the HLS preview instead of MoQ.
+const aacDecodes = ref<boolean>()
+void decodesAacNatively().then((decodes) => (aacDecodes.value = decodes))
+const useMoqPreview = computed(
+    () =>
+        aacDecodes.value === true &&
+        [configStore.playoutSaved.output, ...(configStore.playoutSaved.outputs ?? [])].some(
+            (output) => output?.enabled && output.mode === 'moq',
+        ),
 )
 const timeDiv = useTemplateRef('timeDiv')
 const { width } = useElementSize(timeDiv)
@@ -510,10 +516,15 @@ function runControl(button: PlayerControlButton) {
                             :channel="configStore.channels[configStore.i]?.id"
                         />
                         <VideoPlayer
-                            v-else-if="configStore.showPlayer && configStore.channels[configStore.i]"
+                            v-else-if="
+                                aacDecodes !== undefined &&
+                                configStore.showPlayer &&
+                                configStore.channels[configStore.i]
+                            "
                             :key="configStore.i"
                             class="live-player"
                             live
+                            authorized
                             :src="configStore.channels[configStore.i]?.preview_url ?? ''"
                             type="application/x-mpegURL"
                         />
