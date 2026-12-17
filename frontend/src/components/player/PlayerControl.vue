@@ -13,6 +13,7 @@ import { useEventSource, useElementSize } from '@vueuse/core'
 import { authFetch } from '@/composables/authFetch'
 import { stringFormatter } from '@/composables/helper'
 import { hlsPreviewUrl } from '@/composables/hlsPreviewUrl'
+import { decodesAacNatively } from '@/composables/nativeAac'
 import { useLivePlaylistSchedule } from '@/composables/useLivePlaylistSchedule'
 import { playoutDisplay } from '@/composables/livePlaylistSchedule'
 import { useAuth } from '@/stores/auth'
@@ -121,10 +122,15 @@ async function selectLiveInput(input: (typeof liveInputs.value)[number]) {
         liveRequestPending.value = false
     }
 }
-const useMoqPreview = computed(() =>
-    [configStore.playoutSaved.output, ...(configStore.playoutSaved.outputs ?? [])].some(
-        (output) => output?.enabled && output.mode === 'moq',
-    ),
+// Browsers that cannot decode AAC through WebCodecs watch the HLS preview instead of MoQ.
+const aacDecodes = ref<boolean>()
+void decodesAacNatively().then((decodes) => (aacDecodes.value = decodes))
+const useMoqPreview = computed(
+    () =>
+        aacDecodes.value === true &&
+        [configStore.playoutSaved.output, ...(configStore.playoutSaved.outputs ?? [])].some(
+            (output) => output?.enabled && output.mode === 'moq',
+        ),
 )
 const streamCopy = computed(() => configStore.playoutSaved.processing?.stream_copy)
 const previewUrl = computed(() => {
@@ -527,7 +533,7 @@ function runControl(button: PlayerControlButton) {
                             :channel="configStore.channels[configStore.i]?.id"
                         />
                         <VideoPlayer
-                            v-else-if="configStore.showPlayer && previewUrl"
+                            v-else-if="aacDecodes !== undefined && configStore.showPlayer && previewUrl"
                             :key="volumeChannel"
                             class="live-player"
                             live
