@@ -13,6 +13,7 @@ import { useIndex } from '@/stores/index'
 import { useConfig } from '@/stores/config'
 import { useMedia } from '@/stores/media'
 
+import PastRecordingsModal from '@/components/PastRecordingsModal.vue'
 import GenericModal from '@/components/utils/GenericModal.vue'
 import VideoPlayer from '@/components/utils/VideoPlayer.vue'
 
@@ -20,6 +21,7 @@ import { authFetch } from '@/composables/authFetch'
 import { stringFormatter } from '@/composables/helper'
 import { createFilePreviewUrl } from '@/composables/fileAccess'
 import { useFileUpload } from '@/composables/useFileUpload'
+import { usePastRecordings, type PastRecordingFile } from '@/composables/usePastRecordings'
 
 const { t } = useI18n()
 const { width } = useWindowSize({ initialWidth: 800 })
@@ -38,6 +40,8 @@ const {
     uploadFiles: uploadFilesComposable,
 } = useFileUpload()
 
+const { scan: scanPastRecordings } = usePastRecordings()
+
 const horizontal = ref(false)
 const deleteName = ref('')
 const recursive = ref(false)
@@ -54,6 +58,8 @@ const showPreviewModal = ref(false)
 const showRenameModal = ref(false)
 const showCreateModal = ref(false)
 const showUploadModal = ref(false)
+const checkingPast = ref(false)
+const pastRecordings = ref<PastRecordingFile[]>([])
 const extensions = ref('')
 const extensionsArr = ref([] as string[])
 const folderName = ref({} as Folder)
@@ -121,6 +127,7 @@ function showMoreFiles(event: Event) {
 }
 
 watch([i], () => {
+    pastRecordings.value = []
     mediaStore.getTree('')
 })
 
@@ -334,6 +341,27 @@ function onFileChange(evt: any) {
     }
 
     inputFiles.value = files
+}
+
+/** Before an upload, offers to delete recordings that have already aired. */
+async function openUpload() {
+    const channel = configStore.channels[configStore.i]?.id
+    checkingPast.value = true
+    try {
+        const files = await scanPastRecordings()
+        if (channel !== configStore.channels[configStore.i]?.id) return
+        pastRecordings.value = files
+    } catch {
+        indexStore.msgAlert('warning', t('media.past.checkError'), 5)
+    } finally {
+        checkingPast.value = false
+    }
+    if (!pastRecordings.value.length) showUploadModal.value = true
+}
+
+function continueUpload() {
+    pastRecordings.value = []
+    showUploadModal.value = true
 }
 
 async function uploadFiles(upl: boolean) {
@@ -610,10 +638,11 @@ async function uploadFiles(upl: boolean) {
                     <button
                         class="btn btn-sm btn-primary join-item"
                         :title="t('media.upload')"
-                        :disabled="!configStore.permissions?.media.upload"
-                        @click="showUploadModal = true"
+                        :disabled="!configStore.permissions?.media.upload || checkingPast"
+                        @click="openUpload"
                     >
-                        <i class="bi-upload" />
+                        <span v-if="checkingPast" class="loading loading-spinner loading-xs" />
+                        <i v-else class="bi-upload" />
                     </button>
                 </div>
             </div>
@@ -672,6 +701,14 @@ async function uploadFiles(upl: boolean) {
                 <input v-model="folderName.name" type="text" class="input input-sm w-full" />
             </fieldset>
         </GenericModal>
+
+        <PastRecordingsModal
+            v-if="pastRecordings.length"
+            :files="pastRecordings"
+            @close="pastRecordings = []"
+            @continue="continueUpload"
+            @removed="mediaStore.getTree(mediaStore.folderTree.source)"
+        />
 
         <GenericModal
             :show="showUploadModal"
