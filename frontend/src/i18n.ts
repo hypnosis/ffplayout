@@ -61,6 +61,12 @@ const instance = createI18n({
     legacy: false,
     locale: initialLocale(),
     fallbackLocale: defaultLocale,
+    pluralRules: {
+        ru: (count) => {
+            const form = new Intl.PluralRules('ru').select(count)
+            return form === 'one' ? 0 : form === 'few' ? 1 : 2
+        },
+    },
     messages: {
         de: deDE,
         en: enUS,

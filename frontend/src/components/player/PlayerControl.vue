@@ -531,6 +531,7 @@ function runControl(button: PlayerControlButton) {
                             :key="volumeChannel"
                             class="live-player"
                             live
+                            authorized
                             :src="previewUrl"
                             type="application/x-mpegURL"
                         />

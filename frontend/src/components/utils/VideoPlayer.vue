@@ -9,13 +9,22 @@ import '@videojs/html/live-video/player'
 import '@videojs/html/live-video/neutral-skin'
 import '@videojs/html/media/hlsjs-video'
 import { livePlaylistRetry } from '@/composables/livePlaylistRetry'
+import { useAuth } from '@/stores/auth'
 
 // Keep Vue's self-component resolution distinct from the <video-player> element.
 defineOptions({ name: 'VideoPlayback' })
 
 const props = withDefaults(
-    defineProps<{ src: string; type?: string; live?: boolean; audio?: boolean; preload?: 'auto' | 'metadata' }>(),
-    { live: false, audio: false, preload: 'auto' },
+    defineProps<{
+        src: string
+        type?: string
+        live?: boolean
+        audio?: boolean
+        preload?: 'auto' | 'metadata'
+        // HLS requests carry the session token, for media served only to signed-in users.
+        authorized?: boolean
+    }>(),
+    { live: false, audio: false, preload: 'auto', authorized: false },
 )
 const media = shallowRef<HTMLMediaElement | HlsJsVideoElement>()
 defineExpose({ media })
@@ -59,7 +68,27 @@ function resumeStream() {
     })
 }
 
+function authorizeRequests(element: HTMLMediaElement | HlsJsVideoElement | undefined) {
+    if (!props.authorized || !element || !('source' in element)) return
+    const auth = useAuth()
+    element.source = {
+        src: props.src,
+        type: props.type,
+        engine: {
+            hlsJs: {
+                async xhrSetup(xhr, url) {
+                    await auth.inspectToken()
+                    // A header can be set only on an opened request.
+                    xhr.open('GET', url, true)
+                    xhr.setRequestHeader('Authorization', `Bearer ${auth.jwtToken}`)
+                },
+            },
+        },
+    }
+}
+
 watch(media, restoreVolume, { flush: 'post' })
+watch(media, authorizeRequests, { flush: 'post' })
 watch(
     () => props.src,
     () => {
@@ -90,7 +119,7 @@ onBeforeUnmount(() => {
                 v-if="hls"
                 :key="`${src}:${generation}`"
                 ref="media"
-                :src="src"
+                :src="authorized ? undefined : src"
                 :type="type"
                 :preload="preload"
                 playsinline
