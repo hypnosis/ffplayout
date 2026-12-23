@@ -13,6 +13,12 @@ const AIRED = 'это место уже вышло в эфир'
 
 export type { LayersStep, PultStep }
 
+/** Стеки отмены и возврата на какой-то момент. */
+export interface HistoryMark {
+    done: PultStep[]
+    undone: PultStep[]
+}
+
 /** Правки, которые сейчас собираются в один шаг. */
 let grouped: PultStep[] | null = null
 let lastGroup = 0
@@ -61,6 +67,15 @@ export const useHistory = defineStore('pult-history', {
         /** Плашка с кнопкой «Вернуть» для последней правки. */
         offer(text: string) {
             usePultUi().offer(text, { label: 'Вернуть', run: () => void this.undo() })
+        },
+
+        /** Оба стека как сейчас, чтобы вернуть их, если правка не удалась. */
+        mark(): HistoryMark {
+            return { done: this.done, undone: this.undone }
+        },
+        restore({ done, undone }: HistoryMark) {
+            this.done = done
+            this.undone = undone
         },
 
         undo() {

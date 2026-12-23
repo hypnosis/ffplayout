@@ -324,11 +324,12 @@ export const useLayers = defineStore('pult-layers', {
             const now = Date.now()
 
             stamped = stampChanges(changesOf(this), stamped, now)
-            if (stamped.length) this.stored = drafts.write(this.channel!, { changes: stamped, savedAt: now })
-            else {
-                drafts.remove(this.channel!)
-                this.stored = false
-            }
+            const { tried } = useSchedule()
+            const changes = stamped.filter(({ id }) => !tried.has(id))
+            const kept = changes.length > 0 && drafts.write(this.channel!, { changes, savedAt: now })
+
+            if (!changes.length) drafts.remove(this.channel!)
+            this.stored = kept && changes.length === stamped.length
         },
 
         /** Накладывает ответ сервера на слои пульта. */
@@ -664,6 +665,10 @@ export const useLayers = defineStore('pult-layers', {
             }
             if (ui.timelineLocked) {
                 schedule.lockedAttempts++
+                return false
+            }
+            if (schedule.jumping) {
+                ui.say(TEXTS.switching)
                 return false
             }
             if (this.blockHint || !this.loaded) {
