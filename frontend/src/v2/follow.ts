@@ -170,6 +170,7 @@ export function followClips(
     const full = new Map<number, { duration: number; span: TimeLimits }>()
     const whole = new Map<number, Slot>()
     const changed = new Set<number>()
+    const playing = new Map<number, Layer>()
     const placed = layers.flatMap((layer): Layer[] => {
         const slot = slotOf(layer, before)
         const kept = slot !== null && isKept(slot)
@@ -187,14 +188,17 @@ export function followClips(
         if (cut === layer && next && home === next && isWhole(layer, slot)) whole.set(layer.id, next)
         else if (home && !isInteger(shift)) full.set(layer.id, { duration: moved.duration, span: spanOf(home) })
         changed.add(layer.id)
+        if (slot.id !== null && slot.id === played) playing.set(layer.id, layer)
         return [fitted]
     })
-    const result = placed.map((layer) => {
+    const result = placed.flatMap((layer) => {
         const slot = whole.get(layer.id)
         const own = full.get(layer.id)
-        if (slot) return stretch(layer, slot, placed)
+        const origin = playing.get(layer.id)
+        const kept = own ? keepLength(layer, own.duration, own.span, placed) : layer
+        const moved = slot ? stretch(layer, slot, placed) : kept
 
-        return own ? keepLength(layer, own.duration, own.span, placed) : layer
+        return origin ? (fromNow(moved, origin, now) ?? []) : [moved]
     })
     const clash = result.some((layer) => changed.has(layer.id) && collides(layer, result))
 
@@ -217,6 +221,17 @@ function skippedBy(
     const next = clips.filter((clip) => clip.id !== id && clip.start >= from && isKept(clip)).map((clip) => clip.start)
 
     return { from, to: Math.min(Math.max(until, own?.start ?? 0, broken?.end ?? 0), ...next) }
+}
+
+/**
+ * Элемент ролика под LIVE: часть, которая уехала в прошлое, обрезана. Уехал туда весь — на месте остаётся то, что он
+ * успел показать, `null` — ничего не успел.
+ */
+function fromNow(moved: Layer, origin: Layer, now: number): Layer | null {
+    const edge = Math.ceil(now - EPSILON)
+    if (moved.start >= edge) return moved
+
+    return crop(moved, { from: edge, to: Infinity }, 1) ?? crop(origin, { from: origin.start, to: edge }, 1)
 }
 
 /** Что останется от элемента без этого времени. Уже начатый элемент обрывается на LIVE, даже если успел мало. */

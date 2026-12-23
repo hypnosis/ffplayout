@@ -170,6 +170,34 @@ test('ролик пустили с середины: показанное до L
     ])
 })
 
+test('перемотка и «С середины»: прошлое элементов обрезано по LIVE, показанному они не мешают', () => {
+    const [a, b] = [clip('a', 0, 100), clip('b', 100, 200)]
+    const layers = [layer(1, 70, 30), layer(2, 100, 60), layer(3, 160, 40), layer(4, 105, 10, 2), layer(5, 120, 10, 2)]
+    const after = slots({ ...a, duration: 60 }, { ...b, start: 60 })
+
+    // Второй ещё идёт, четвёртый до перемотки показал пять секунд, пятый не вышел.
+    assert.deepEqual(places(followClips(layers, slots(a, b), after, { played: 'b', now: zero + 110 })), [
+        [1, 70, 30],
+        [2, 110, 10],
+        [3, 120, 40],
+        [4, 105, 5],
+    ])
+    const filler = [layer(1, 120, 30), layer(2, 600, 100)]
+
+    assert.deepEqual(
+        places(
+            followClips(filler, slots({ ...b, start: 600 }), slots({ ...b, start: 100 }), {
+                played: 'b',
+                now: zero + 150.5,
+            }),
+        ),
+        [
+            [1, 120, 30],
+            [2, 151, 49],
+        ],
+    )
+})
+
 test('дробный сдвиг: длина элементов прежняя', () => {
     const b = clip('b', 300, 100)
     const layers = [layer(1, 300, 30), layer(2, 370, 30), layer(3, 340, 30, 2), layer(4, 370, 30, 2)]
