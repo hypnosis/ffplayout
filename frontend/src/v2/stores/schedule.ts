@@ -3,7 +3,15 @@ import { defineStore } from 'pinia'
 import { useConfig } from '@/stores/config'
 import * as api from '../api'
 import { clipCount, clockText, dayName, hoursMinutes, lengthText, shiftDay, timer } from '../format'
-import { createDrafts, type Draft, mergeDraft, missedClips, reviveDraft, type SaveProblem } from '../drafts'
+import {
+    createDrafts,
+    type Draft,
+    mergeDraft,
+    missedClips,
+    reviveDraft,
+    type SaveProblem,
+    type StoredDraft,
+} from '../drafts'
 import { cardTime, createFiller, followGaps, shortestLoop, splitByRepeats } from '../gapFiller'
 import { changesOver, copiesOver, followClips, layersOver, slotsOf, spansOf, withTime } from '../follow'
 import {
@@ -359,6 +367,8 @@ export const useSchedule = defineStore('pult-schedule', {
             const { online, today } = useBroadcast()
             const { channel } = this
             if (own !== session || channel === null || !online || !today || !this.canWrite) return
+            // Без настроек канала не взять элементы, а они должны прийти вместе с днём.
+            if (useConfig().playoutConfigChannel !== channel) return
 
             const taken: string[] = []
             const late: LayersStep['layers'] = []
@@ -384,9 +394,14 @@ export const useSchedule = defineStore('pult-schedule', {
             this.giveBack(late)
             taken.forEach((date) => void this.save(date))
         },
-        /** Закрытые окна, правки дней которых ещё лежат в браузере: их элементы ждут этих дней. */
+        /** Окна, правки дней которых лежат в браузере и ещё не взяты: их элементы ждут этих дней. */
         waitingOwners(): Set<string> {
-            const left = this.channel === null ? [] : drafts.list(this.channel)
+            const isTaken = ({ owner, draft }: StoredDraft) => {
+                const day = this.days[draft.date]
+
+                return owner === windowId && !!(day?.dirty || day?.saving)
+            }
+            const left = this.channel === null ? [] : drafts.list(this.channel).filter((item) => !isTaken(item))
 
             return new Set(left.flatMap(({ owner, draft }) => (draft.follows?.length ? [owner] : [])))
         },

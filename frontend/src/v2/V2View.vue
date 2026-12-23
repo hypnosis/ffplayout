@@ -67,7 +67,7 @@ watch(
     { immediate: true },
 )
 watch(
-    () => visibleDays.value.join(),
+    () => [visibleDays.value.join(), config.playoutConfigChannel],
     () => {
         visibleDays.value.forEach((date) => void schedule.load(date))
         void schedule.takeDrafts()

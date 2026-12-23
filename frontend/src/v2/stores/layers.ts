@@ -118,6 +118,8 @@ let commands = 0
 let writing: Promise<boolean> = Promise.resolve(true)
 let sweeping: Promise<void> | null = null
 let stopWaiting: (() => void) | undefined
+/** Свои правки этого канала из браузера уже взяты: после возврата на канал их нет в памяти. */
+let ownTaken = true
 let reloadTimer: ReturnType<typeof setTimeout> | undefined
 /** Когда последний раз искали лишние картинки. */
 let tidiedAt = 0
@@ -262,6 +264,7 @@ export const useLayers = defineStore('pult-layers', {
                 tidiedAt = 0
                 unusedSince = {}
                 stamped = []
+                ownTaken = false
                 drawn.clear()
                 this.$reset()
                 this.channel = channel
@@ -303,7 +306,8 @@ export const useLayers = defineStore('pult-layers', {
         },
 
         /**
-         * Берёт из браузера неотправленные правки окон, которые уже закрыты. Правки открытого окна отправит оно само.
+         * Берёт из браузера неотправленные правки окон, которые уже закрыты, а после смены канала — и свои. Правки
+         * другого открытого окна отправит оно само.
          * `true` — было что взять.
          */
         takeDrafts(open: Set<string>): boolean {
@@ -314,7 +318,8 @@ export const useLayers = defineStore('pult-layers', {
             const waiting = useSchedule().waitingOwners()
             const left = drafts
                 .list(channel)
-                .filter(({ owner }) => owner !== windowId && !open.has(owner) && !waiting.has(owner))
+                .filter(({ owner }) => (owner === windowId ? !ownTaken : !open.has(owner)) && !waiting.has(owner))
+            if (!waiting.has(windowId)) ownTaken = true
 
             if (!left.length) return false
             const drafted = left.map(({ draft }) => draft)
@@ -326,7 +331,7 @@ export const useLayers = defineStore('pult-layers', {
             this.forget(ids)
             if (taken.length) this.offline = this.drafted = true
             this.keepDraft()
-            if (this.stored) left.forEach(({ owner }) => drafts.remove(channel, owner))
+            if (this.stored) left.forEach(({ owner }) => owner !== windowId && drafts.remove(channel, owner))
             return taken.length > 0
         },
 
