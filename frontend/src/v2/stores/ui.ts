@@ -89,7 +89,9 @@ export const usePultUi = defineStore('pult-ui', {
         },
         /** `what` — что не получилось: «Папка не создана». */
         fail(what: string, error: unknown) {
-            this.say(`${what}: ${errorText(error)}`, true)
+            const text = errorText(error)
+
+            this.say(`${what}: ${text.charAt(0).toLowerCase()}${text.slice(1)}`, true)
         },
         dismiss(id: number) {
             this.notes = this.notes.filter((note) => note.id !== id)

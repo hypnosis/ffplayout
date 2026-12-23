@@ -5,6 +5,7 @@ import LoginView from '@/views/LoginView.vue'
 
 import { useAuth } from '@/stores/auth'
 import { useConfig } from '@/stores/config'
+import { channelToKeep } from '@/v2/channelGuard'
 import { chooseInterface, interfaceChoice } from '@/v2/interfaceChoice'
 
 const router = createRouter({
@@ -157,7 +158,7 @@ const router = createRouter({
     ],
 })
 
-router.beforeEach(async (to) => {
+router.beforeEach(async (to, from) => {
     const auth = useAuth()
     const configStore = useConfig()
 
@@ -202,6 +203,16 @@ router.beforeEach(async (to) => {
     if (!isPublicRoute) {
         const channelQuery = Array.isArray(to.query.channel) ? to.query.channel[0] : to.query.channel
         const channelId = channelQuery ? Number(channelQuery) : undefined
+
+        if (to.name === 'pult') {
+            const { channels } = configStore
+            const isKnown = (id: number | undefined) => channels.some((channel) => channel.id === id)
+            // Без номера и с чужим номером откроется первый канал.
+            const next = isKnown(channelId) ? channelId : channels[0]?.id
+            const channel = await channelToKeep(next, from.name === 'pult')
+
+            if (channel !== null && isKnown(channel)) return { name: 'pult', query: { ...to.query, channel } }
+        }
         await configStore.configInit(Number.isSafeInteger(channelId) ? channelId : undefined)
     }
 

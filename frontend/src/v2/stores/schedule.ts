@@ -73,6 +73,8 @@ const SHIFTED = 'Эфир идёт со сдвигом'
 const NOT_SWITCHED = 'Не переключилось'
 /** Через сколько повторить запись, если сервер не ответил, а поток состояния жив. */
 const RETRY_MS = 5000
+/** Столько раз подряд день должен остаться прежним, чтобы считать, что потерянная запись до него уже не дойдёт. */
+const QUIET_READS = 3
 
 export interface ScheduleDay extends SyncState {
     date: string
@@ -844,6 +846,8 @@ export const useSchedule = defineStore('pult-schedule', {
             const channel = this.channel!
             const own = session
             const { saved } = day.trial!
+            // Сервер отказал сам — он закончил. Ответ потерялся — может ещё дописывать.
+            let quiet = api.isUnreachable(error) ? QUIET_READS : 1
 
             // Без `sent` серверу ничего не отправляли, и спрашивать не о чем. `saved` меняется, если выбрали «Мою».
             while (day.sent !== null || day.saved !== saved) {
@@ -860,17 +864,42 @@ export const useSchedule = defineStore('pult-schedule', {
                         usePultUi().fail(NOT_SWITCHED, error)
                         return false
                     }
-                    break
+                    day.problem = ''
+                    if (--quiet <= 0) break
                 } catch {
                     if (own !== session) return false
                     day.problem = 'link'
-                    await new Promise((resolve) => setTimeout(resolve, RETRY_MS))
-                    if (own !== session) return false
+                    quiet = QUIET_READS
                 }
+                await new Promise((resolve) => setTimeout(resolve, RETRY_MS))
+                if (own !== session) return false
             }
             this.cancelTrial(day)
             usePultUi().fail(NOT_SWITCHED, error)
             return false
+        },
+        /**
+         * Канал, на котором надо остаться, пока эфир переключается, `null` — переходить можно. Сервер не отвечает —
+         * спрашивает: ждать его можно долго. `visible` — пульт на экране.
+         */
+        async keepChannel(next: number | undefined, visible: boolean): Promise<number | null> {
+            const { channel } = this
+            if (!this.jumping || channel === null || next === undefined || next === channel) return null
+            const ui = usePultUi()
+            const lost = Object.values(this.days).some(({ trial, problem }) => trial && problem === 'link')
+
+            if (!visible || !lost) {
+                ui.say(TEXTS.switching)
+                return channel
+            }
+            const leave = await ui.ask({
+                title: 'Уйти без сохранения?',
+                text: 'Расписание и элементы не сохранены.',
+                yes: 'Уйти',
+                danger: true,
+            })
+
+            return leave ? null : channel
         },
         /** Возвращает день, элементы и отмену к тому, что было до ролика под LIVE. */
         cancelTrial(day: ScheduleDay) {

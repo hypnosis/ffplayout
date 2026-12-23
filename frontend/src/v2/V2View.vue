@@ -6,6 +6,7 @@ import { onBeforeRouteLeave, useRouter } from 'vue-router'
 
 import { useAuth } from '@/stores/auth'
 import { useConfig } from '@/stores/config'
+import { guardChannel } from './channelGuard'
 import { shiftDay } from './format'
 import { chooseInterface } from './interfaceChoice'
 import LayerCard from './panels/LayerCard.vue'
@@ -43,6 +44,7 @@ const outputs = useOutputs()
 const dialog = useTemplateRef('dialog')
 
 useHead({ title: TEXTS.appTitle })
+guardChannel(schedule.keepChannel)
 
 const channel = computed(() => config.channels[config.i]?.id)
 /** Дни, которые видны на экране: сегодня, завтра и те, что рядом на таймлайне. */
