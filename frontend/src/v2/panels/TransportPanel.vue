@@ -90,7 +90,7 @@ watch(
             <button
                 type="button"
                 aria-label="Предыдущий ролик"
-                :title="hint ?? 'Предыдущий'"
+                :title="hint ?? schedule.jumpHint('back') ?? 'Предыдущий'"
                 :disabled="blocked || !schedule.canJump('back')"
                 @click="schedule.jump('back')"
             >
@@ -109,7 +109,7 @@ watch(
             <button
                 type="button"
                 aria-label="Следующий ролик"
-                :title="hint ?? 'Следующий'"
+                :title="hint ?? schedule.jumpHint('next') ?? 'Следующий'"
                 :disabled="blocked || !schedule.canJump('next')"
                 @click="schedule.jump('next')"
             >

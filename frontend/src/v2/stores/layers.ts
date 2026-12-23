@@ -215,6 +215,11 @@ export const useLayers = defineStore('pult-layers', {
                 ? TEXTS.noGraphics
                 : undefined
         },
+        /** Почему ролики пока нельзя трогать: элементы над ними неизвестны и не поедут следом. `undefined` — можно. */
+        loadHint(): string | undefined {
+            if (this.loaded || this.blockHint) return undefined
+            return this.loadError ? TEXTS.layersMissing : TEXTS.layersLoading
+        },
         /** Время по часам канала на оси `layerTime`: по нему сервер показывает слои. `null` — неизвестно. */
         now: (): number | null => {
             const { today, plannedPosition } = useBroadcast()
@@ -672,7 +677,7 @@ export const useLayers = defineStore('pult-layers', {
                 return false
             }
             if (this.blockHint || !this.loaded) {
-                ui.say(this.blockHint ?? 'Элементы не загружены', true)
+                ui.say(this.blockHint ?? this.loadHint!, true)
                 return false
             }
             return true

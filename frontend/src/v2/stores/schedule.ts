@@ -210,7 +210,7 @@ export const useSchedule = defineStore('pult-schedule', {
         editHint(): string | undefined {
             if (useBroadcast().today === null) return TEXTS.disconnected
             if (!this.canWrite) return TEXTS.noRights
-            return usePultUi().timelineLocked ? TEXTS.locked : undefined
+            return usePultUi().timelineLocked ? TEXTS.locked : useLayers().loadHint
         },
         /** Почему эфиру сейчас нельзя дать команду. `undefined` — можно. */
         airHint(): string | undefined {
@@ -889,10 +889,18 @@ export const useSchedule = defineStore('pult-schedule', {
 
             return last && { clip: last, date: yesterday }
         },
+        /** Почему кнопка не поставит ролик, хотя он есть. `undefined` — причины нет. */
+        jumpHint(way: 'next' | 'back'): string | undefined {
+            const { loadHint } = useLayers()
+            if (loadHint) return loadHint
+            // Бронь эфира держит своё время: ведущий выйдет к нему.
+            return way === 'next' && this.jumpClip(way)?.clip.kind === 'live' ? TEXTS.nextIsLive : undefined
+        },
         canJump(way: 'next' | 'back'): boolean {
             const { today, running } = useBroadcast()
+            const allowed = running === true && !this.airHint && this.canWrite && !!this.days[today!]
 
-            return running === true && !this.airHint && this.canWrite && !!this.days[today!] && !!this.jumpClip(way)
+            return allowed && !!this.jumpClip(way) && !this.jumpHint(way)
         },
 
         /** Каким ролик был, пока его не оборвали кнопкой. `guess` — если браузер не помнит, судит по расписанию. */
@@ -1216,6 +1224,11 @@ export const useSchedule = defineStore('pult-schedule', {
             }
             if (!this.days[date]) {
                 ui.say('Расписание не загружено', true)
+                return false
+            }
+            const { loadHint } = useLayers()
+            if (loadHint) {
+                ui.say(loadHint, true)
                 return false
             }
             if (this.jumping) {
