@@ -27,7 +27,9 @@ const movedTo = ref<number | null>(null)
 
 const disabled = computed(() => !schedule.canEdit || schedule.isLocked(props.clip, date))
 /** Края ролика в эфире меняются, пока эфиру можно дать команду. */
-const airing = computed(() => schedule.isOnAir(props.clip, date) && removeHint.value === undefined)
+const airing = computed(
+    () => schedule.isOnAir(props.clip, date) && removeHint.value === undefined && schedule.editHint === undefined,
+)
 const edgesDisabled = computed(() => disabled.value && !airing.value)
 const removeHint = computed(() => schedule.removeHint(props.clip, date))
 const lockReason = computed(() => schedule.lockReason(props.clip, date))

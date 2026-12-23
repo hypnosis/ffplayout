@@ -118,6 +118,7 @@ let commands = 0
 let writing: Promise<boolean> = Promise.resolve(true)
 let sweeping: Promise<void> | null = null
 let stopWaiting: (() => void) | undefined
+let reloadTimer: ReturnType<typeof setTimeout> | undefined
 /** Когда последний раз искали лишние картинки. */
 let tidiedAt = 0
 /** С какого времени картинка нигде не стоит. */
@@ -293,7 +294,11 @@ export const useLayers = defineStore('pult-layers', {
                 else this.sweep(status)
             } catch (error) {
                 // О потере связи уже сообщает строка состояния.
-                if (own === session && !this.loaded) this.loadError = api.errorText(error)
+                if (own !== session || this.loaded) return
+                this.loadError = api.errorText(error)
+                // Без элементов ролики не двигаются, поэтому обычного обновления не ждём.
+                clearTimeout(reloadTimer)
+                reloadTimer = setTimeout(() => own === session && !this.loaded && void this.refresh(), RETRY_MS)
             }
         },
 

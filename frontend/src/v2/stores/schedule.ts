@@ -208,9 +208,13 @@ export const useSchedule = defineStore('pult-schedule', {
         },
         /** Почему расписание сейчас нельзя менять. `undefined` — можно. */
         editHint(): string | undefined {
+            return this.lockHint ?? useLayers().loadHint
+        },
+        /** То же для удаления роликов: элементы при нём остаются на месте, и знать их не нужно. */
+        lockHint(): string | undefined {
             if (useBroadcast().today === null) return TEXTS.disconnected
             if (!this.canWrite) return TEXTS.noRights
-            return usePultUi().timelineLocked ? TEXTS.locked : useLayers().loadHint
+            return usePultUi().timelineLocked ? TEXTS.locked : undefined
         },
         /** Почему эфиру сейчас нельзя дать команду. `undefined` — можно. */
         airHint(): string | undefined {
@@ -675,7 +679,7 @@ export const useSchedule = defineStore('pult-schedule', {
                 return place >= 0 && place < clip.duration ? clip.in + place : null
             }
             let clip = find()
-            if (!clip || !this.checkRemove(clip, date)) return
+            if (!clip || !this.checkLayers() || !this.checkRemove(clip, date)) return
             if (this.trimmed(clip, 'end', wanted, date).out === clip.out) return
 
             if (Math.abs(broadcast.shift) > SHIFT_LIMIT) {
@@ -728,7 +732,7 @@ export const useSchedule = defineStore('pult-schedule', {
         async seek(id: string, wanted: () => number, date: string) {
             const find = () => this.clipsOf(date).find((item) => item.id === id && this.isOnAir(item, date))
             const clip = find()
-            if (!clip || !this.checkRemove(clip, date)) return
+            if (!clip || !this.checkLayers() || !this.checkRemove(clip, date)) return
             const plan = this.airPlan(clip, date, wanted)
             if (!plan()) return this.refuseAir()
             const agreed = await usePultUi().ask({
@@ -1015,7 +1019,8 @@ export const useSchedule = defineStore('pult-schedule', {
 
                 return { date, clips, ...(aired?.date === date && { air }) }
             })
-            if (!this.changeDays(next, this.followed(next))) return false
+            const { loadHint, shown } = useLayers()
+            if (!this.changeDays(next, loadHint ? [...shown] : this.followed(next))) return false
             if (aired) void this.followSchedule(aired.date)
             this.selectClip(null)
             useHistory().offer(many ? `Удалено: ${clipCount(targets.length)}` : 'Ролик удалён')
@@ -1222,19 +1227,19 @@ export const useSchedule = defineStore('pult-schedule', {
             const { position } = useBroadcast()
             const reason = this.lockReason(clip, date)
 
-            if (this.editHint || position === null) return this.editHint ?? TEXTS.disconnected
+            if (this.lockHint || position === null) return this.lockHint ?? TEXTS.disconnected
             if (reason !== TEXTS.onAir) return reason || undefined
             return this.airHint
         },
         checkRemove(clip: Clip, date: string) {
             const onAir = this.lockReason(clip, date) === TEXTS.onAir
-            if (!this.checkEdit(onAir ? undefined : clip, date)) return false
+            if (!this.checkEdit(onAir ? undefined : clip, date, { removing: true })) return false
             const hint = this.removeHint(clip, date)
 
             if (hint) usePultUi().say(hint)
             return !hint
         },
-        checkEdit(clip?: Clip, day?: string) {
+        checkEdit(clip?: Clip, day?: string, { removing = false } = {}) {
             const date = day ?? this.date
             const ui = usePultUi()
 
@@ -1250,11 +1255,7 @@ export const useSchedule = defineStore('pult-schedule', {
                 ui.say('Расписание не загружено', true)
                 return false
             }
-            const { loadHint } = useLayers()
-            if (loadHint) {
-                ui.say(loadHint, true)
-                return false
-            }
+            if (!removing && !this.checkLayers()) return false
             if (this.jumping) {
                 ui.say(TEXTS.switching)
                 return false
@@ -1266,6 +1267,14 @@ export const useSchedule = defineStore('pult-schedule', {
                 return false
             }
             return true
+        },
+
+        /** Известны ли элементы, которые поедут за роликами. Нет — сообщает. */
+        checkLayers(): boolean {
+            const { loadHint } = useLayers()
+
+            if (loadHint) usePultUi().say(loadHint, true)
+            return !loadHint
         },
 
         patch(clip: Clip, date: string) {
