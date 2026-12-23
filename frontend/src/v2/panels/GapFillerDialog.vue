@@ -7,6 +7,7 @@ import { useBroadcast } from '../stores/broadcast'
 import { type MediaSelection, toClipSource, useMedia } from '../stores/media'
 import { TEXTS } from '../texts'
 import type { ClipSource } from '../types'
+import UploadLine from '../UploadLine.vue'
 import { useImageUpload } from '../useImageUpload'
 import FrameThumb from './FrameThumb.vue'
 import MediaList from './media/MediaList.vue'
@@ -133,12 +134,7 @@ onBeforeUnmount(() => (closed = true))
                     </template>
                 </MediaList>
             </section>
-            <p v-if="uploading" class="up" role="status">
-                <span>Загружаем «{{ uploadName }}»</span>
-                <progress :value="progress" aria-label="Ход загрузки" />
-                <button type="button" class="again" @click="cancel">Остановить</button>
-            </p>
-            <p v-else-if="problem" class="up bad" role="alert">{{ problem }}</p>
+            <UploadLine :name="uploadName" :progress="progress" :problem="problem" @stop="cancel" />
             <input ref="picker" type="file" hidden :accept="IMAGE_TYPES.join()" @change="pick" />
             <div>
                 <button type="button" class="pbtn add" :disabled="disabled || uploading" @click="picker?.click()">
@@ -154,24 +150,8 @@ onBeforeUnmount(() => (closed = true))
 </template>
 <style>
 .pult .fill-dlg {
-    .up {
-        display: flex;
-        gap: 8px;
-        align-items: center;
+    .upload {
         margin: 10px 0 0;
-    }
-    .up span {
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-    }
-    .up progress {
-        flex: 1 1 60px;
-        min-width: 60px;
-        accent-color: var(--sel);
-    }
-    .up.bad {
-        color: #ff8d97;
     }
     div:has(> .add) {
         flex-wrap: wrap;

@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { onClickOutside } from '@vueuse/core'
-import { computed, onMounted, useTemplateRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, useTemplateRef, watch } from 'vue'
 
 import { baseName, IMAGE_TYPES, isPicture } from '../../media'
 import { useBroadcast } from '../../stores/broadcast'
 import { useLayers } from '../../stores/layers'
 import { useMedia } from '../../stores/media'
 import { TEXTS } from '../../texts'
+import UploadLine from '../../UploadLine.vue'
 import { useImageUpload } from '../../useImageUpload'
 import MediaList from '../media/MediaList.vue'
 
@@ -39,7 +40,9 @@ async function pick(event: Event) {
 }
 
 // Нажатие мимо закрывает список, но не обрывает загрузку.
-onClickOutside(root, () => !uploading.value && close())
+onClickOutside(root, () => layers.closePicker())
+watch(uploading, (active) => (layers.uploading = active), { flush: 'sync' })
+onBeforeUnmount(() => (layers.uploading = false))
 onMounted(() => {
     void media.loadAll()
     root.value!.scrollIntoView({ block: 'nearest' })
@@ -64,13 +67,8 @@ onMounted(() => {
             </button>
             <button type="button" class="pbtn" @click="close">{{ TEXTS.cancel }}</button>
         </div>
-        <p v-if="uploading" class="up" role="status">
-            <span>Загружаем «{{ name }}»</span>
-            <progress :value="progress" aria-label="Ход загрузки" />
-            <button type="button" class="again" @click="cancel">Остановить</button>
-        </p>
-        <p v-else-if="problem" class="bad" role="alert">{{ problem }}</p>
-        <p v-else-if="uploadHint" class="stub" role="status">{{ uploadHint }}</p>
+        <UploadLine :name="name" :progress="progress" :problem="problem" @stop="cancel" />
+        <p v-if="!uploading && !problem && uploadHint" class="stub" role="status">{{ uploadHint }}</p>
         <section class="pick">
             <MediaList
                 :suits="isPicture"

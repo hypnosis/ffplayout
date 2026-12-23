@@ -134,7 +134,7 @@ export const useMedia = defineStore('pult-media', {
                 const shown = (file: MediaFile) =>
                     !isPicture(file) &&
                     (!extensions.length || extensions.some((item) => file.fileName.toLowerCase().endsWith(`.${item}`)))
-                const folders = content.folders.filter((folder) => folder.path !== OVERLAY_FOLDER)
+                const folders = content.folders.filter((folder) => !isInside(folder.path, OVERLAY_FOLDER))
                 const gone = (this.folders[path]?.folders ?? []).filter(
                     (old) => !folders.some((folder) => folder.path === old.path),
                 )
@@ -275,6 +275,11 @@ export const useMedia = defineStore('pult-media', {
             const parent = parentPath(to)
 
             if (from === to) return Promise.resolve(to)
+            if (isInside(OVERLAY_FOLDER, from)) {
+                const reason = `В «${baseName(from)}» лежат картинки слоёв, её нельзя переименовать или перенести`
+
+                return Promise.resolve(this.refuse(reason))
+            }
             return this.change(from, failure, async () => {
                 const schedule = useSchedule()
 

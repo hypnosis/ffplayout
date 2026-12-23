@@ -122,7 +122,7 @@ export function useTogether() {
     function moveTo(clip: Clip, wanted: number): boolean {
         if (!check()) return false
         const next = planFor(clip, wanted)
-        if (!next || !next.shift) return false
+        if (!next || !next.shift || !layers.hasRoom(next.layers)) return false
 
         history.group(() => {
             for (const { date, clips } of next.days) {

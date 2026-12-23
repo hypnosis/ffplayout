@@ -81,6 +81,8 @@ const ghost = computed(() => {
 })
 /** Урна стоит на том из выбранных, который нажали последним. */
 const bin = computed(() => (layers.card ? null : (layers.selected.at(-1) ?? null)))
+/** Какой по счёту сверху каждый слой. */
+const rows = computed(() => new Map(layers.tracks.map(({ id }, index) => [id, index])))
 const label = computed(() => {
     const { label: shown, action } = props.drag
     if (!shown.value) return null
@@ -89,14 +91,12 @@ const label = computed(() => {
     const x = timeToX(time, props.view.ribbon.value)
     const left = Math.max(props.view.scrollLeft.value + room, Math.min(x, viewRight.value - room))
 
-    return { text, style: { '--x': `${left}px`, '--index': indexOf(track) } }
+    return { text, style: { '--x': `${left}px`, '--index': rows.value.get(track) ?? 0 } }
 })
 const addHint = computed(
     () => layers.editHint ?? (layers.loadError ? `Элементы не загружены: ${layers.loadError}` : undefined),
 )
 
-const indexOf = (track: number) => layers.tracks.findIndex(({ id }) => id === track)
-const rowsBelow = (from: number) => (track: number) => indexOf(track) - indexOf(from)
 const laneOf = (track: number) => root.value?.querySelector<HTMLElement>(`[data-track="${track}"]`)
 const scroller = () => root.value?.closest<HTMLElement>('.sc')
 
@@ -134,7 +134,7 @@ function press(event: PointerEvent) {
     if (track === null) return
     pressedBy = event.pointerType
     hover.value = null
-    layers.picker = null
+    layers.closePicker()
     if (layer) return pressLayer(event, layer)
     if (withMod(event) || event.pointerType === 'touch') return
     const { clientX } = event
@@ -211,6 +211,8 @@ async function openMenu(place: LayerPlace, back: HTMLElement | null = null) {
     const { track, start } = place
 
     props.together.clear()
+    // Прокрутка закрывает меню, поэтому ждём, пока браузер сообщит о той, что уже была.
+    await new Promise(requestAnimationFrame)
     hover.value = { track, start, end: place.end }
     await nextTick()
     const anchor = laneOf(track)?.querySelector('.place')?.getBoundingClientRect()
@@ -242,11 +244,7 @@ async function placeByKey(track: number, lane: HTMLElement) {
     if (start === null) return ui.say('Здесь нет свободного места')
     const point = layerPoint(start)
 
-    if (!props.view.isVisible(point)) {
-        await props.view.show(point, false)
-        // Прокрутка закрывает меню, поэтому ждём, пока браузер о ней сообщит.
-        await new Promise(requestAnimationFrame)
-    }
+    if (!props.view.isVisible(point)) await props.view.show(point, false)
     await openMenu({ track, start }, lane)
 }
 
@@ -353,7 +351,7 @@ watch(
             :view-right="viewRight"
             :past="past"
             :moved="movedBy.get(track.id) ?? STILL"
-            :rows-below="rowsBelow(track.id)"
+            :rows="rows"
             :time-text="drag.timeText"
             :target="drag.targets.value.has(track.id)"
             :ghost="ghost?.track === track.id ? ghost : null"
@@ -624,10 +622,11 @@ watch(
         background: #000000b8;
         color: #fff;
     }
+    /* По бокам не шире самой урны: рядом край элемента, за который тянут. */
     .strip-lane .bin::after {
         content: '';
         position: absolute;
-        inset: -8px -4px;
+        inset: -8px 0;
     }
     .strip-lane .bin:hover:not(:disabled) {
         background: #b3202c;

@@ -4,17 +4,22 @@ import test from 'node:test'
 import { createLayerDrafts } from '../drafts.ts'
 import { blankPicture, type Layer, type LayerRecord, pictureLook, present, textLook, toAppointment } from '../layers.ts'
 import {
+    airProblem,
+    awaitsFile,
     changesOf,
     clearCommand,
     diffLayers,
     drawCommand,
     expiredLayers,
     forgetInSteps,
+    idlePictures,
+    isEdited,
     joinSteps,
     keepEmptied,
     type LayerCommand,
     type LayersState,
     mergeServer,
+    newestChanges,
     pendingTasks,
     readLayers,
     refusalText,
@@ -24,6 +29,7 @@ import {
     revertLayers,
     scheduleCommand,
     settleForeign,
+    stampChanges,
     takeChanges,
     taskFor,
 } from '../layerSync.ts'
@@ -245,10 +251,90 @@ test('черновик закрытого окна продолжает с то�
         ],
     )
 
-    const busy = { ...fresh, layers: [layer(1, 700), layer(2, 200)] }
-    assert.equal(takeChanges(busy, stored!.draft.changes).layers.find(({ id }) => id === 1)!.start, 700)
     mine.remove(1, 'w1')
     assert.equal(items.size, 0)
+})
+
+test('на один элемент из черновиков берётся самая новая правка', () => {
+    const change = (id: number, start: number, at?: number) => ({ id, want: layer(id, start), seen: null, at })
+    const starts = (changes: { want: Layer | null }[]) => changes.map(({ want }) => want?.start)
+    // Второе окно закрыли позже, но элемент 1 оно меняло раньше первого.
+    const drafts = [
+        { changes: [change(1, 500, 40)], savedAt: 40 },
+        { changes: [change(1, 300, 20), change(2, 700, 60)], savedAt: 60 },
+    ]
+
+    assert.deepEqual(starts(newestChanges(drafts, [])), [500, 700])
+    assert.deepEqual(starts(newestChanges([...drafts].reverse(), [])), [500, 700])
+    // Своя правка новее одной чужой и старее другой.
+    assert.deepEqual(starts(newestChanges(drafts, [change(1, 900, 50), change(2, 900, 50)])), [700])
+    // В черновике без времени правок есть только время записи.
+    assert.deepEqual(starts(newestChanges([{ changes: [change(1, 100)], savedAt: 10 }], [])), [100])
+
+    const taken = takeChanges(empty([layer(1, 900), layer(2, 200)]), [change(1, 500, 40)])
+    assert.deepEqual(starts(taken.layers.map((want) => ({ want }))), [200, 500])
+})
+
+test('время правки не меняется, пока не изменится сама правка', () => {
+    const known = stampChanges(changesOf(empty([layer(1), layer(2)])), [], 10)
+    const next = stampChanges(changesOf(empty([layer(1), layer(2, 300), layer(3)])), known, 20)
+
+    assert.deepEqual(
+        next.map(({ id, at }) => [id, at]),
+        [
+            [1, 10],
+            [2, 20],
+            [3, 20],
+        ],
+    )
+})
+
+test('файл ждёт только правок, которые на него ссылаются', () => {
+    const uses = (path: string) => (item: Layer, source: unknown) => item.look.picture?.path === path || source === path
+    const card = (id: number, path: string) => layer(id, 100, { look: pictureLook({ path, name: path }) })
+    const seen = { layer: card(1, 'a.png'), settings: { source: 'a.png' } }
+    const moved = { ...empty([card(1, 'b.png'), card(2, 'c.png')]), base: { 1: seen } }
+
+    for (const path of ['a.png', 'b.png', 'c.png']) assert.equal(awaitsFile(moved, uses(path)), true)
+    assert.equal(awaitsFile(moved, uses('d.png')), false)
+    // Удаление ещё не дошло до сервера, а записанный элемент не мешает.
+    assert.equal(awaitsFile({ ...empty(), base: { 1: seen } }, uses('a.png')), true)
+    assert.equal(awaitsFile({ ...empty([seen.layer]), base: { 1: seen } }, uses('a.png')), false)
+})
+
+test('лишняя картинка та, которой нет ни на сервере, ни у пульта', () => {
+    const files = ['o/1/a.png', 'o/1/b.png', 'o/1/c.png']
+    const record = { layer: 1, name: '', settings: { source: '/data/media/o/1/a.png' } }
+
+    assert.deepEqual(idlePictures(files, [record], new Set(['o/1/b.png']), '/data/media'), ['o/1/c.png'])
+})
+
+test('элемент без файла записывается заглушкой и в эфир не выходит', () => {
+    const server = createServer()
+    const gone = layer(1, 100, { look: pictureLook({ path: 'a.png', name: 'a.png' }), missing: true })
+
+    server.run(drawCommand(gone, undefined, blankPicture(gone.look)).command)
+    const [drawn] = Object.values(readLayers(server.records(), DAY_START))
+    assert.equal(taskFor(gone, drawn), 'schedule')
+    server.run(scheduleCommand(gone, drawn!, DAY_START).command)
+    const [shown] = Object.values(readLayers(server.records(), DAY_START))
+    assert.equal(taskFor(gone, shown), null)
+    assert.equal(server.records()[0]!.appointments![0]!.enabled, false)
+})
+
+test('карточка без своих правок не изменена', () => {
+    const origin = layer(1)
+
+    assert.equal(isEdited({ layer: { ...origin, look: { ...origin.look } }, origin }), false)
+    assert.equal(isEdited({ layer: { ...origin, look: { ...origin.look, text: 'Другой' } }, origin }), true)
+    assert.equal(isEdited({ layer: origin, origin: null }), true)
+})
+
+test('отказ сервера показать элемент написан словами', () => {
+    assert.match(airProblem('manual layer limit exceeded (32)'), /уже идут 32 элемента/)
+    assert.match(airProblem('graphics pixel byte budget exceeded'), /памяти/)
+    assert.match(airProblem('No such file'), /картинку/)
+    assert.equal(airProblem('Graphics preparation busy; retry shortly'), '')
 })
 
 test('отмена возвращает только слои шага, возврат отмены повторяет правку', () => {

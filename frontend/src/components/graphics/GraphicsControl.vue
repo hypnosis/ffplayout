@@ -66,7 +66,7 @@ onBeforeUnmount(() => {
         <p v-if="error" role="alert" class="text-error my-2">{{ error }}</p>
         <p v-if="status && !status.running" class="text-warning mb-3">{{ t('graphicsPage.stopped') }}</p>
         <div class="flex flex-wrap gap-2 mb-4">
-            <button class="btn btn-sm" :disabled="busy || !status || status.layers.length >= 8" @click="addLayer">
+            <button class="btn btn-sm" :disabled="busy || !status || status.layers.length >= 256" @click="addLayer">
                 {{ t('graphicsPage.addLayer') }}
             </button>
             <button

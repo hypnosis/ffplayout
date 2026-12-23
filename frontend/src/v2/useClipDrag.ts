@@ -1,4 +1,4 @@
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, ref, type Ref, watch } from 'vue'
 
 import type { ClipEdge } from './schedule'
 import type { Clip } from './types'
@@ -7,6 +7,9 @@ import type { Clip } from './types'
 const THRESHOLD = 4
 
 export interface SpanDragView {
+    /** Прокрутка ленты и слоёв, пиксели. */
+    scrollLeft: Readonly<Ref<number>>
+    scrollTop: Readonly<Ref<number>>
     timeAt: (clientX: number) => number
     edgeScroll: (clientX: number, onScroll: () => void, clientY?: number) => void
     stopEdgeScroll: () => void
@@ -37,6 +40,8 @@ export interface SpanDrag {
 /** Указатель при перетаскивании отрезка времени: ролика, элемента или пустого места на слое. */
 export function useSpanDrag(view: SpanDragView) {
     let stop: ((done: boolean) => void) | undefined
+    /** Пересчитывает место под указателем. Есть, пока тащат. */
+    let follow: (() => void) | undefined
 
     function start(event: PointerEvent, drag: SpanDrag) {
         stop?.(false)
@@ -49,7 +54,7 @@ export function useSpanDrag(view: SpanDragView) {
         let lastY = clientY
 
         stop = (done) => {
-            stop = undefined
+            stop = follow = undefined
             listeners.abort()
             view.stopEdgeScroll()
             if (moving) (done ? drag.drop : drag.cancel)()
@@ -66,6 +71,7 @@ export function useSpanDrag(view: SpanDragView) {
                 if (!moving && Math.hypot(move.clientX - clientX, move.clientY - clientY) < THRESHOLD) return
                 if (!moving && !drag.begin()) return stop?.(false)
                 moving = true
+                follow = update
                 lastX = move.clientX
                 lastY = move.clientY
                 update()
@@ -96,6 +102,9 @@ export function useSpanDrag(view: SpanDragView) {
             { signal, capture: true },
         )
     }
+
+    // Лента уехала под неподвижным указателем: её прокрутили колесом.
+    watch([view.scrollLeft, view.scrollTop], () => follow?.())
 
     const cancel = () => stop?.(false)
 

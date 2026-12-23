@@ -115,6 +115,18 @@ function grab(event: PointerEvent, action: 'move' | 'resize' | LineEnd) {
         },
         { signal },
     )
+    // Раньше карточки: этот Esc отменяет только перетаскивание.
+    window.addEventListener(
+        'keydown',
+        (key) => {
+            if (key.key !== 'Escape' || !moved) return
+            key.preventDefault()
+            key.stopPropagation()
+            listeners?.abort()
+            layers.editCard(grabbed)
+        },
+        { signal, capture: true },
+    )
     window.addEventListener('pointerup', stop, { signal })
     window.addEventListener('pointercancel', stop, { signal })
 }

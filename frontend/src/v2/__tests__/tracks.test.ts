@@ -58,8 +58,8 @@ test('под указателем полоса, а мимо всех — бли�
 })
 
 test('урна внутри длинного элемента, рядом с коротким и всегда на экране', () => {
-    assert.equal(binLeft({ left: 100, width: 100 }, 1000), 166)
-    assert.equal(binLeft({ left: 100, width: 5000 }, 1000), 966)
+    assert.equal(binLeft({ left: 100, width: 100 }, 1000), 156)
+    assert.equal(binLeft({ left: 100, width: 5000 }, 1000), 956)
     assert.equal(binLeft({ left: 100, width: 10 }, 1000), 114)
     assert.equal(binLeft({ left: 980, width: 10 }, 1000), 950)
 })

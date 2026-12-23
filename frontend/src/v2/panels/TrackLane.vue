@@ -28,8 +28,8 @@ const props = defineProps<{
     past: number
     /** Где сейчас элементы, которые тащат. */
     moved: ReadonlyMap<number, Layer>
-    /** На сколько слоёв ниже этого слой с таким номером. */
-    rowsBelow: (track: number) => number
+    /** Какой по счёту сверху слой с таким номером. */
+    rows: ReadonlyMap<number, number>
     timeText: (time: number) => string
     /** Сюда встанет элемент, который тащат. */
     target: boolean
@@ -52,7 +52,7 @@ const placed = computed(() =>
             layer: now,
             left,
             width,
-            drop: now.track === layer.track ? 0 : props.rowsBelow(now.track),
+            drop: (props.rows.get(now.track) ?? 0) - (props.rows.get(layer.track) ?? 0),
             dragged: now !== layer,
             time: `${props.timeText(now.start)}–${props.timeText(now.start + now.duration)}`,
             start: left / props.ribbon.pixels,
@@ -120,6 +120,7 @@ const ghostPlace = computed(() => {
                 :selected="layers.selected.includes(item.layer.id)"
                 :dragged="item.dragged"
                 :hint="hint"
+                :problem="layers.errors[item.layer.id]"
             />
             <RemoveButton
                 v-if="binPlace"

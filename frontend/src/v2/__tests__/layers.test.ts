@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import {
     firstSpot,
+    isCrowded,
     type Layer,
     layerCount,
     type LayerRecord,
@@ -10,6 +11,8 @@ import {
     layerPoint,
     moveLayers,
     newTrack,
+    OVERLAY_FOLDER,
+    overlayFolder,
     placeSpan,
     resizeLayer,
     shiftLayers,
@@ -128,4 +131,32 @@ test('число элементов', () => {
         '11 элементов',
         '21 элемент',
     ])
+})
+
+test('одновременно в эфире не больше 32 элементов', () => {
+    const one = (id: number, start: number, missing?: true): Layer => ({
+        id,
+        track: id,
+        name: '',
+        start,
+        duration: 30,
+        look: textLook(),
+        ...(missing && { missing }),
+    })
+    const full = Array.from({ length: 32 }, (_, index) => one(index + 1, 100))
+    const added = new Set([33])
+
+    assert.equal(isCrowded([...full, one(33, 129)], full, added), true)
+    // Встык и заглушка не мешают.
+    assert.equal(isCrowded([...full, one(33, 130)], full, added), false)
+    assert.equal(isCrowded([...full, one(33, 100, true)], full, added), false)
+    assert.equal(isCrowded([...full.slice(1), one(1, 100, true), one(33, 100)], full, added), false)
+    // Если тесно уже было, сдвиг в том же месте ничего не портит.
+    assert.equal(isCrowded([...full, one(33, 110)], [...full, one(33, 100)], added), false)
+    assert.equal(isCrowded([...full, one(33, 110)], [...full, one(33, 500)], added), true)
+})
+
+test('у каждого канала своя папка картинок', () => {
+    assert.notEqual(overlayFolder(1), overlayFolder(2))
+    assert.ok(overlayFolder(1).startsWith(`${OVERLAY_FOLDER}/`))
 })

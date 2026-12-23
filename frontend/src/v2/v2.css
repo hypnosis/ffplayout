@@ -530,6 +530,17 @@
         border: 2px dashed #b8b8b8;
         background: #555;
     }
+    /* Сервер не показывает элемент. */
+    .tl .item.failed {
+        border-bottom: 4px solid #ff5c5c;
+    }
+    .tl .item.failed svg {
+        width: 15px;
+        height: 15px;
+        margin-right: 5px;
+        fill: #ff9d9d;
+        vertical-align: -2px;
+    }
     .bar .pbtn[aria-pressed='true'] {
         background: #55501f;
         color: #ffe487;
@@ -1622,33 +1633,9 @@
         .pick .mlist {
             height: 196px;
         }
-        .bad,
-        .up {
-            margin: 0;
-            overflow-wrap: anywhere;
-        }
         .bad {
+            margin: 0;
             color: #ff9d9d;
-        }
-        .up {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
-        .up span {
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }
-        .up progress {
-            flex: 1 1 60px;
-            min-width: 60px;
-            accent-color: var(--sel);
-        }
-        .up .again {
-            min-height: 32px;
-            text-decoration: underline;
-            text-underline-offset: 2px;
         }
     }
     /* На телефоне карточка встаёт под плеером. */

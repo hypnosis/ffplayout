@@ -87,6 +87,7 @@ onMounted(() => {
         </div>
 
         <LayerFrame v-model:end="end" :layer="layer" />
+        <p v-if="layers.errors[layer.id]" class="bad" role="status">{{ layers.errors[layer.id] }}</p>
 
         <input
             v-if="look.kind === 'text'"

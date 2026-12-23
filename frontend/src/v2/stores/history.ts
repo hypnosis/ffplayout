@@ -92,6 +92,7 @@ export const useHistory = defineStore('pult-history', {
             if (day && !schedule.canRevert(day, schedule.changedOnAir(day))) return AIRED
             const reason = layers && useLayers().revertProblem(layers)
 
+            if (reason === 'crowded') return 'одновременно в эфире не больше 32 элементов'
             return reason === 'aired' ? AIRED : reason === 'busy' ? 'место на слое занято' : ''
         },
         /** Убирает шаги, которые выполнить нельзя, и сообщает почему. */

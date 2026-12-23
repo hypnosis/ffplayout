@@ -1,10 +1,12 @@
 import {
     type Appointment,
+    isCrowded,
     isOver,
     isOwn,
     type Layer,
     type LayerLook,
     type LayerRecord,
+    MAX_SHOWN,
     type PlacedPicture,
     present,
     showsPicture,
@@ -14,7 +16,14 @@ import {
     type Track,
 } from './layers.ts'
 import { baseName } from './media.ts'
-import { forgetInHistory, type HistoryStep, isInside, renameFillers, renameSources } from './schedule.ts'
+import {
+    forgetInHistory,
+    type HistoryStep,
+    isInside,
+    relativeSource,
+    renameFillers,
+    renameSources,
+} from './schedule.ts'
 
 const DAY = 86400
 /** Столько пульт хранит прошедшие слои. */
@@ -45,6 +54,8 @@ export interface LayerChange {
     want: Layer | null
     seen: SeenLayer | null
     sent?: SeenLayer | null
+    /** Когда её сделали, часы браузера в миллисекундах. */
+    at?: number
 }
 
 export type LayerCommand =
@@ -247,10 +258,37 @@ export function changesOf(state: LayersState): LayerChange[] {
     }))
 }
 
-/** Берёт правки из черновика. Слои, у которых уже есть свои правки, не трогает. */
-export function takeChanges(state: LayersState, changes: readonly LayerChange[]): LayersState {
-    const busy = new Set(pendingTasks(state).map(({ id }) => id))
-    const taken = changes.filter(({ id }) => !busy.has(id))
+/** Отмечает, когда сделана каждая правка. У тех, что не изменились с прошлого раза, время прежнее. */
+export function stampChanges(changes: readonly LayerChange[], known: readonly LayerChange[], now: number) {
+    return changes.map((change) => {
+        const old = known.find(({ id }) => id === change.id)
+
+        return { ...change, at: (old && isSame(old.want, change.want) && old.at) || now }
+    })
+}
+
+/** Правки из черновиков, которые пора взять: на один элемент — самая новая, и только если она новее своей. */
+export function newestChanges(
+    drafts: readonly { changes: readonly LayerChange[]; savedAt: number }[],
+    own: readonly LayerChange[],
+): LayerChange[] {
+    const times = new Map(own.map(({ id, at = 0 }) => [id, at]))
+    const newest = new Map<number, LayerChange>()
+
+    for (const { changes, savedAt } of drafts) {
+        for (const change of changes) {
+            const { id, at = savedAt } = change
+            if (at <= (times.get(id) ?? -Infinity)) continue
+
+            times.set(id, at)
+            newest.set(id, { ...change, at })
+        }
+    }
+    return [...newest.values()]
+}
+
+/** Берёт правки из черновика вместо того, что есть сейчас. */
+export function takeChanges(state: LayersState, taken: readonly LayerChange[]): LayersState {
     const ids = new Set(taken.map(({ id }) => id))
     const base = { ...state.base }
     const sent = { ...state.sent }
@@ -268,7 +306,30 @@ export function takeChanges(state: LayersState, changes: readonly LayerChange[])
     }
 }
 
+/** Ждёт ли отправки правка элемента, которому нужен файл. `uses` получает элемент и его картинку на сервере. */
+export function awaitsFile(state: LayersState, uses: (layer: Layer, source: unknown) => boolean): boolean {
+    return changesOf(state).some(
+        ({ want, seen, sent }) =>
+            (want && uses(want, '')) || [seen, sent].some((item) => item && uses(item.layer, item.settings.source)),
+    )
+}
+
+/** Человек что-то изменил в карточке. У нового элемента `origin` нет. */
+export const isEdited = ({ layer, origin }: { layer: Layer; origin: Layer | null }) => !origin || !isSame(layer, origin)
+
 // Уборка
+
+/** Картинки, которых нет ни у элементов на сервере, ни среди нужных пульту. */
+export function idlePictures(
+    files: readonly string[],
+    records: readonly LayerRecord[],
+    needed: ReadonlySet<string>,
+    root: string,
+): string[] {
+    const shown = new Set(records.map(({ settings }) => relativeSource(String(settings.source ?? ''), root)))
+
+    return files.filter((file) => !shown.has(file) && !needed.has(file))
+}
 
 export interface SweepOptions {
     /** Время эфира на оси слоёв. */
@@ -309,6 +370,14 @@ export function refusalText(status: number, message: string) {
     return status === 404 ? 'картинки элемента нет на сервере' : 'сервер не принял элемент'
 }
 
+/** Почему сервер не показывает элемент. Пусто — он просто ещё не готов. */
+export function airProblem(message: string) {
+    if (/busy|stopped/i.test(message)) return ''
+    if (/limit exceeded/i.test(message)) return `Не выходит в эфир: одновременно уже идут ${MAX_SHOWN} элемента`
+    if (/budget|memory/i.test(message)) return 'Не выходит в эфир: серверу не хватает памяти'
+    return 'Не выходит в эфир: сервер не смог показать картинку'
+}
+
 // Отмена
 
 /** Какие слои изменила правка. */
@@ -322,13 +391,13 @@ export function diffLayers(before: readonly Layer[], after: readonly Layer[]): L
 
 /**
  * Слои после отмены. Остальные слои не меняются. `aired` — слой уже вышел, и переставлять его поздно, `busy` — его
- * место занято.
+ * место занято, `crowded` — одновременно вышло бы слишком много.
  */
 export function revertLayers(
     layers: readonly Layer[],
     changes: LayersStep['layers'],
     now: number,
-): Layer[] | 'aired' | 'busy' {
+): Layer[] | 'aired' | 'busy' | 'crowded' {
     const ids = new Set(changes.map(({ id }) => id))
     const rest = layers.filter(({ id }) => !ids.has(id))
     const current = byId(layers)
@@ -347,7 +416,9 @@ export function revertLayers(
         // Дорожку могли переименовать в другом окне.
         returned.push({ ...before, name: row[0]?.name ?? before.name })
     }
-    return [...rest, ...returned]
+    const next = [...rest, ...returned]
+
+    return isCrowded(next, layers, ids) ? 'crowded' : next
 }
 
 /** Шаг, который вернёт слои из того, к чему ведёт `step`, обратно к тому, что есть сейчас. */

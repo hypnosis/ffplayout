@@ -209,7 +209,8 @@ function onSearchKeydown(event: KeyboardEvent) {
         event.stopPropagation()
         search.value = ''
     } else if (event.key === 'ArrowDown') focusNext(null, 0)
-    else return
+    // Ввод отправил бы форму окна, в котором стоит список.
+    else if (event.key !== 'Enter') return
     event.preventDefault()
 }
 

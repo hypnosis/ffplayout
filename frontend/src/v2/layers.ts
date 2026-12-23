@@ -10,8 +10,12 @@ export const NEW_LAYER_SECONDS = 30
 export const PLACE_STEP = 5
 export const MAX_NAME_LENGTH = 60
 export const MAX_TEXT_LENGTH = 60
+/** Столько элементов сервер показывает одновременно. */
+export const MAX_SHOWN = 32
 /** Папка картинок, которые пульт рисует для слоёв сам. */
 export const OVERLAY_FOLDER = '00-assets/overlays'
+/** Картинки одного канала: хранилище у каналов бывает общее. */
+export const overlayFolder = (channel: number) => `${OVERLAY_FOLDER}/${channel}`
 
 const DAY = 86400
 /** Начало оси, по которой считаются времена слоёв. */
@@ -392,6 +396,22 @@ export function moveLayers(
     }
 
     return nearest(allowed) ?? (allowed ? nearest(0) : null)
+}
+
+/** Больше всего элементов одновременно, пока идёт хотя бы один из `ids`. Заглушки в эфир не выходят. */
+function busiest(layers: readonly Layer[], ids: ReadonlySet<number>): number {
+    const live = layers.filter(({ missing }) => !missing)
+    const own = live.filter(({ id }) => ids.has(id))
+    const times = live.map(({ start }) => start).filter((time) => own.some((layer) => isShown(layer, time)))
+
+    return Math.max(0, ...times.map((time) => live.filter((layer) => isShown(layer, time)).length))
+}
+
+/** Элементам `ids` не хватает места в эфире. Если раньше было не свободнее, правка ничего не портит. */
+export function isCrowded(next: readonly Layer[], before: readonly Layer[], ids: ReadonlySet<number>): boolean {
+    const peak = busiest(next, ids)
+
+    return peak > MAX_SHOWN && peak > busiest(before, ids)
 }
 
 // Вид

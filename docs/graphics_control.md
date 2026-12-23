@@ -31,7 +31,8 @@ prepared on demand. **Clear** removes the layer immediately. **Show/hide**
 uses its configured fade-in/fade-out, preserving the source clock and finite
 lifetime. Reversing a visibility fade continues from its current opacity. Status
 reports requested visibility separately from frames still active during fade-out.
-Layout updates also preserve the source clock. At most eight manual layers are kept.
+Layout updates also preserve the source clock. At most 256 manual layers are stored
+per channel, and at most 32 of them are shown at the same time.
 
 Manual layer definitions, names and requested running/visibility states are saved
 per channel. **Save settings** is available while the channel is stopped and does

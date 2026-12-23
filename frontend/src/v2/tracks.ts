@@ -15,7 +15,8 @@ import type { Clip } from './types.ts'
 const EPSILON = 0.001
 /** Уже этого элемента урна внутрь не помещается. */
 const BIN_ROOM = 74
-const BIN_INSIDE = 34
+/** От правого края элемента: там ручка, за которую его тянут. */
+const BIN_INSIDE = 44
 const BIN_BESIDE = 4
 const BIN_WIDTH = 30
 

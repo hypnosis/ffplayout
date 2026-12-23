@@ -287,6 +287,13 @@ async function toFile({ size, paint }: Sketch) {
     return new File([image], overlayName(print), { type: image.type })
 }
 
+/** Файла картинки больше нет в «Медиа». */
+export class PictureGone extends Error {
+    constructor(name: string) {
+        super(`файла «${name}» больше нет на сервере`)
+    }
+}
+
 async function drawPicture(
     look: LayerLook,
     canvas: Size,
@@ -295,7 +302,7 @@ async function drawPicture(
     if (!look.picture) throw new Error('картинка не выбрана')
     const { path, name } = look.picture
     const answer = await fetch(await open(path))
-    if (answer.status === 404) throw new Error(`файла «${name}» больше нет на сервере`)
+    if (answer.status === 404) throw new PictureGone(name)
     if (!answer.ok) throw new Error(`картинка «${name}» не открылась`)
     const source = await answer.blob()
     const bytes = new Uint8Array(await source.arrayBuffer())

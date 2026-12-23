@@ -246,11 +246,14 @@ function showNow() {
     scroller.value?.focus({ preventScroll: true })
 }
 
+/** Ролик убирают из выбранных. */
+let unselecting = false
+
 watch(
     () => schedule.selectedClip,
     () => {
         const { clip, selectedDate } = schedule
-        if (!clip || !selectedDate || draft.value) return
+        if (!clip || !selectedDate || draft.value || unselecting) return
         const middle = clip.start + Math.min(clip.duration, view.width.value / pixels.value) / 2
 
         if (!view.isVisible({ date: selectedDate, seconds: middle }))
@@ -440,15 +443,22 @@ function press(event: PointerEvent) {
     const clip = findClip(target?.dataset.id)
 
     // Полоса «Эфир» — тоже нажатие мимо карточки: её правки сохраняются.
-    layers.picker = null
-    if (layers.card && (event.target as HTMLElement).closest('.lane') && !layers.closeCard()) return
+    layers.closePicker()
+    const saves = layers.card && !layers.uploading && (event.target as HTMLElement).closest('.lane')
+
+    if (saves && !layers.closeCard()) return
     const mod = withMod(event)
 
     if (clip && mod) {
         const chosen = schedule.selectedClips.includes(clip.id)
 
         together.join(() => schedule.toggleClip(clip.id))
-        if (chosen) return
+        if (chosen) {
+            // Главным стал другой ролик, но показывать его не просили.
+            unselecting = true
+            void nextTick(() => (unselecting = false))
+            return
+        }
         return startClipDrag(event, clip, 'move', () => {})
     }
     const action = ((event.target as HTMLElement).dataset.grip ?? 'move') as ClipAction
