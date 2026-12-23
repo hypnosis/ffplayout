@@ -93,6 +93,11 @@ const label = computed(() => {
 
     return { text, style: { '--x': `${left}px`, '--index': rows.value.get(track) ?? 0 } }
 })
+const lineLeft = computed(() => {
+    const time = props.drag.line.value
+
+    return time === null ? null : `${timeToX(time, props.view.ribbon.value)}px`
+})
 const addHint = computed(
     () => layers.editHint ?? (layers.loadError ? `Элементы не загружены: ${layers.loadError}` : undefined),
 )
@@ -355,6 +360,7 @@ watch(
             :items="byTrack.get(track.id) ?? NONE"
             :ribbon="view.ribbon.value"
             :range="view.range.value"
+            :view-left="view.scrollLeft.value"
             :view-right="viewRight"
             :past="past"
             :moved="movedBy.get(track.id) ?? STILL"
@@ -369,6 +375,7 @@ watch(
         <div class="track air">
             <div class="head"><TrackName :name="layers.mainTitle" @rename="layers.renameMain($event)" /></div>
         </div>
+        <i v-if="lineLeft" class="snap" :style="{ '--x': lineLeft }" />
         <b v-if="label" class="tag num" :style="label.style">{{ label.text }}</b>
     </div>
     <LayerMenu v-if="menu" :anchor="menu.anchor" @choose="choose" @close="closeMenu" />
@@ -554,7 +561,6 @@ watch(
         z-index: 2;
         display: flex;
         align-items: center;
-        overflow: clip;
         border-radius: 5px;
         transform: translateY(calc(var(--drop) * var(--row)));
         color: #fff;
@@ -597,26 +603,39 @@ watch(
         z-index: 5;
         cursor: grabbing;
     }
+    /* Зона захвата: `--in` внутри элемента, `--out` снаружи. */
     .edge-grip {
         position: absolute;
-        inset: 0 auto 0 0;
+        inset: 0 auto 0 calc(-1 * var(--out));
         z-index: 1;
+        width: calc(var(--in) + var(--out));
         cursor: ew-resize;
         touch-action: none;
     }
     .edge-grip.end {
-        inset: 0 0 0 auto;
+        inset: 0 calc(-1 * var(--out)) 0 auto;
+    }
+    /* Пальцем рядом с узким элементом прокручивают ленту, поэтому наружу зоны выходят только у выбранного. */
+    @media (hover: none) {
+        .item:not(.sel) .edge-grip {
+            --out: 0px !important;
+        }
     }
     .item:hover .edge-grip::after,
     .item.sel .edge-grip::after {
         content: '';
         position: absolute;
-        inset: 0 auto 0 0;
-        width: 6px;
+        /* Внутри элемента, а сколько не поместилось — сразу за его краем. */
+        --bar: min(6px, var(--in) + var(--out));
+        --side: calc(var(--out) + min(6px, var(--in)) - var(--bar));
+        inset: 0 auto 0 var(--side);
+        width: var(--bar);
+        border-radius: 5px 0 0 5px;
         background: var(--sel);
     }
     .item .edge-grip.end::after {
-        inset: 0 0 0 auto;
+        inset: 0 var(--side) 0 auto;
+        border-radius: 0 5px 5px 0;
     }
     .strip-lane .tools {
         position: absolute;
@@ -684,6 +703,15 @@ watch(
         right: calc(100% + 6px);
         left: auto;
     }
+    /* Край прилип: линия через все слои. */
+    .snap {
+        position: absolute;
+        inset: var(--ruler) auto var(--foot) calc(var(--names) + var(--x));
+        z-index: 12;
+        width: 1px;
+        background: var(--sel);
+        pointer-events: none;
+    }
     .tag {
         position: absolute;
         top: calc(var(--ruler) + var(--row) * var(--index) - 4px);
@@ -727,11 +755,6 @@ watch(
         width: 22px;
         height: 22px;
         fill: currentColor;
-    }
-    .more {
-        width: 14px;
-        height: 14px;
-        margin-left: auto;
     }
 }
 </style>

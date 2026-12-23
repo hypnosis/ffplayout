@@ -7,7 +7,7 @@ import RemoveButton from '../RemoveButton.vue'
 import { useLayers } from '../stores/layers'
 import { TEXTS } from '../texts'
 import { inRange, MIN_CLIP_WIDTH, type Ribbon, type TimeRange } from '../timeline'
-import { stageOf, timeToX, toolsLeft } from '../tracks'
+import { gripsOf, stageOf, timeToX, toolsLeft } from '../tracks'
 import LayerItem from './LayerItem.vue'
 import TrackName from './TrackName.vue'
 
@@ -23,7 +23,8 @@ const props = defineProps<{
     ribbon: Ribbon
     /** Что рисовать, секунды ленты. */
     range: TimeRange
-    /** Правый край экрана, пиксели ленты. */
+    /** Края экрана, пиксели ленты. */
+    viewLeft: number
     viewRight: number
     /** Сколько пикселей ленты уже прошло. */
     past: number
@@ -43,16 +44,28 @@ const emit = defineEmits<{ remove: []; duplicate: [] }>()
 
 const layers = useLayers()
 
-const placed = computed(() =>
+/** Место каждого элемента на ленте. */
+const spots = computed(() =>
     props.items.map((layer) => {
         const now = props.moved.get(layer.id) ?? layer
         const left = timeToX(now.start, props.ribbon)
         const width = Math.max(MIN_CLIP_WIDTH - 2, now.duration * props.ribbon.pixels)
 
+        return { layer, now, left, width, right: left + width }
+    }),
+)
+const placed = computed(() =>
+    spots.value.map(({ layer, now, left, width, right }, index, all) => {
+        const before = left - (all[index - 1]?.right ?? -Infinity)
+        const after = (all[index + 1]?.left ?? Infinity) - right
+
         return {
             layer: now,
             left,
             width,
+            before,
+            after,
+            grips: gripsOf({ width, before, after }),
             drop: (props.rows.get(now.track) ?? 0) - (props.rows.get(layer.track) ?? 0),
             dragged: now !== layer,
             time: `${props.timeText(now.start)}–${props.timeText(now.start + now.duration)}`,
@@ -72,7 +85,10 @@ const hint = computed(() => layers.editHint)
 const toolsPlace = computed(() => {
     const item = props.tools === null ? undefined : placed.value.find(({ layer }) => layer.id === props.tools)
 
-    return item && !item.dragged ? `${toolsLeft(item, props.viewRight)}px` : null
+    if (!item || item.dragged) return null
+    const others = placed.value.filter((other) => other !== item)
+
+    return `${toolsLeft(item, others, { left: props.viewLeft, right: props.viewRight })}px`
 })
 const ghostPlace = computed(() => {
     if (!props.ghost) return null
@@ -115,6 +131,7 @@ const ghostPlace = computed(() => {
                 :layer="item.layer"
                 :left="item.left"
                 :width="item.width"
+                :grips="item.grips"
                 :drop="item.drop"
                 :time="item.time"
                 :stage="stage(item.layer)"

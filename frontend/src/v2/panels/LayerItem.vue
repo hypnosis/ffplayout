@@ -4,17 +4,18 @@ import { computed } from 'vue'
 import { type Layer, layerTitle } from '../layers'
 import PultIcon from '../PultIcon.vue'
 import { TEXTS } from '../texts'
-import type { Stage } from '../tracks'
+import type { Grip, Stage } from '../tracks'
 
-/** На более узком элементе нет ни ручек, ни подписи: его не за что было бы тащить. */
-const TRIM_WIDTH = 36
-const GRIP_WIDTH = 14
+/** На более узком элементе подпись не прочитать. */
+const TITLE_WIDTH = 36
 
 /** Элемент на слое: картинка, текст или фигура. */
 const props = defineProps<{
     layer: Layer
     left: number
     width: number
+    /** Зоны захвата у краёв. */
+    grips: { start: Grip; end: Grip }
     /** На сколько слоёв ниже своего его сейчас держат. */
     drop: number
     /** Время начала и конца. */
@@ -35,11 +36,8 @@ const reason = computed(
 /** Подсказка: время и почему элемент не выходит или не двигается. */
 const about = computed(() => [props.time, props.problem, reason.value].filter(Boolean).join('. '))
 const canMove = computed(() => !props.hint && props.stage === 'future')
-/** Ширина зоны захвата у края, 0 — край не тянуть. */
-const grip = computed(() => {
-    if (props.hint || props.stage === 'past') return 0
-    return props.width >= TRIM_WIDTH || props.dragged ? Math.min(GRIP_WIDTH, props.width / 3) : 0
-})
+const canStretch = computed(() => !props.hint && props.stage !== 'past')
+const gripStyle = ({ inside, outside }: Grip) => ({ '--in': `${inside}px`, '--out': `${outside}px` })
 </script>
 <template>
     <div
@@ -54,8 +52,8 @@ const grip = computed(() => {
         :title="about"
         :style="{ left: `${left}px`, width: `${width}px`, '--drop': drop }"
     >
-        <i v-if="grip && canMove" class="edge-grip" data-edge="start" :style="{ width: `${grip}px` }" />
-        <span v-if="width >= TRIM_WIDTH"><PultIcon v-if="problem" name="warning" />{{ title }}</span>
-        <i v-if="grip" class="edge-grip end" data-edge="end" :style="{ width: `${grip}px` }" />
+        <i v-if="canMove" class="edge-grip" data-edge="start" :style="gripStyle(grips.start)" />
+        <span v-if="width >= TITLE_WIDTH"><PultIcon v-if="problem" name="warning" />{{ title }}</span>
+        <i v-if="canStretch" class="edge-grip end" data-edge="end" :style="gripStyle(grips.end)" />
     </div>
 </template>

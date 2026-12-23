@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { useEventListener } from '@vueuse/core'
-import { nextTick, onMounted, ref, useTemplateRef } from 'vue'
+import { onMounted, ref, useTemplateRef } from 'vue'
 
-import { type LayerLook, shapeLook, SHAPES, textLook } from '../layers'
+import { type LayerLook, shapeLook, textLook } from '../layers'
 import PultIcon from '../PultIcon.vue'
 
 const GAP = 8
@@ -16,7 +16,6 @@ const props = defineProps<{
 const emit = defineEmits<{ choose: [look: LayerLook | null]; close: [byKey: boolean] }>()
 
 const root = useTemplateRef('root')
-const shapes = ref(false)
 const place = ref({ left: '0', top: '0' })
 
 const buttons = () => [...(root.value?.querySelectorAll('button') ?? [])]
@@ -31,12 +30,6 @@ function settle() {
 
     place.value = { left: `${x}px`, top: `${y}px` }
     buttons()[0]?.focus({ preventScroll: true })
-}
-
-async function openShapes() {
-    shapes.value = true
-    await nextTick()
-    settle()
 }
 
 onMounted(settle)
@@ -71,28 +64,15 @@ useEventListener(
     <!-- Внутри пульта меню считало бы место от его рамки, а не от окна. -->
     <Teleport to=".pult">
         <div ref="root" class="layer-menu" role="menu" aria-label="Что поставить" :style="place">
-            <template v-if="shapes">
-                <button
-                    v-for="{ kind, name } in SHAPES"
-                    :key="kind"
-                    type="button"
-                    role="menuitem"
-                    @click="emit('choose', shapeLook(kind))"
-                >
-                    <PultIcon :name="kind" />{{ name }}
-                </button>
-            </template>
-            <template v-else>
-                <button type="button" role="menuitem" @click="emit('choose', null)">
-                    <PultIcon name="graphic" />Графика
-                </button>
-                <button type="button" role="menuitem" @click="emit('choose', textLook())">
-                    <PultIcon name="text" />Текст
-                </button>
-                <button type="button" role="menuitem" aria-haspopup="menu" @click="openShapes">
-                    <PultIcon name="shape" />Фигура<PultIcon class="more" name="caretRight" />
-                </button>
-            </template>
+            <button type="button" role="menuitem" @click="emit('choose', null)">
+                <PultIcon name="graphic" />Графика
+            </button>
+            <button type="button" role="menuitem" @click="emit('choose', textLook())">
+                <PultIcon name="text" />Текст
+            </button>
+            <button type="button" role="menuitem" @click="emit('choose', shapeLook('rect'))">
+                <PultIcon name="shape" />Фигура
+            </button>
         </div>
     </Teleport>
 </template>

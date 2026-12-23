@@ -18,7 +18,12 @@ const TOOLS_ROOM = 104
 /** От правого края элемента: там ручка, за которую его тянут. */
 const TOOLS_INSIDE = 74
 const TOOLS_BESIDE = 4
-const TOOLS_WIDTH = 60
+/** Две кнопки с промежутком. */
+const TOOLS_WIDTH = 56
+/** Зона у края, за которую тянут. */
+const GRIP = 14
+/** Столько от середины узкого элемента остаётся для переноса. */
+const MIDDLE = 12
 
 /** Место времени элемента на ленте, пиксели от её начала. */
 export const timeToX = (time: number, ribbon: Ribbon) => pointToX(layerPoint(time), ribbon)
@@ -48,12 +53,66 @@ export function nearestRow(y: number, rows: readonly { top: number; bottom: numb
     return best
 }
 
-/** Где кнопки выбранного элемента: внутри, а у короткого рядом. `viewRight` — правый край экрана на ленте. */
-export function toolsLeft({ left, width }: { left: number; width: number }, viewRight: number) {
-    const right = left + width
+/** Зона захвата у края: сколько её внутри элемента и сколько снаружи. */
+export interface Grip {
+    inside: number
+    outside: number
+}
 
-    if (width >= TOOLS_ROOM) return Math.max(left + TOOLS_BESIDE, Math.min(right, viewRight) - TOOLS_INSIDE)
-    return right + TOOLS_WIDTH < viewRight ? right + TOOLS_BESIDE : left - TOOLS_WIDTH
+/** Элемент на ленте и свободное место до соседей по слою, пиксели. */
+export interface ItemPlace {
+    left: number
+    width: number
+    before: number
+    after: number
+}
+
+/** Зона у края рядом с местом `room`. Треть зазора остаётся пустой: туда ставят новый элемент. */
+function gripAt(width: number, room: number): Grip {
+    const own = Math.min(GRIP, Math.max(0, (width - MIDDLE) / 2))
+    const outside = Math.min(GRIP - own, Math.max(0, room) / 3)
+
+    return { inside: Math.max(own, Math.min(GRIP - outside, width / 3)), outside }
+}
+
+/** За что тянут края. У узкого элемента зоны выходят наружу, у соседа вплотную место не отнимают. */
+export const gripsOf = ({ width, before, after }: Pick<ItemPlace, 'width' | 'before' | 'after'>) => ({
+    start: gripAt(width, before),
+    end: gripAt(width, after),
+})
+
+/**
+ * Где кнопки выбранного элемента: внутри, а у короткого — на ближайшем месте рядом, где они не закрывают края соседей
+ * `others`. `view` — что видно на экране.
+ */
+export function toolsLeft(place: ItemPlace, others: readonly ItemPlace[], view: { left: number; right: number }) {
+    const { left, width } = place
+    const right = left + width
+    if (width >= TOOLS_ROOM) return Math.max(left + TOOLS_BESIDE, Math.min(right, view.right) - TOOLS_INSIDE)
+
+    const { start, end } = gripsOf(place)
+    const own = { from: left - start.outside - TOOLS_BESIDE, to: right + end.outside + TOOLS_BESIDE }
+    const edges = others.flatMap((item) => {
+        const grips = gripsOf(item)
+        const until = item.left + item.width
+
+        return [
+            { from: item.left - grips.start.outside, to: item.left + grips.start.inside },
+            { from: until - grips.end.inside, to: until + grips.end.outside },
+        ]
+    })
+    const taken = [own, ...edges].filter(({ from, to }) => to > view.left && from < view.right)
+    const isFree = (x: number) =>
+        x >= view.left &&
+        x + TOOLS_WIDTH <= view.right &&
+        taken.every(({ from, to }) => x >= to || x + TOOLS_WIDTH <= from)
+    const distance = (x: number) => Math.abs(x + TOOLS_WIDTH / 2 - (left + right) / 2)
+    const [nearest] = [...taken.map(({ to }) => to), ...taken.map(({ from }) => from - TOOLS_WIDTH)]
+        .filter(isFree)
+        .sort((a, b) => distance(a) - distance(b))
+
+    // На экране всё занято краями: остаёмся рядом со своим элементом.
+    return nearest ?? (own.to + TOOLS_WIDTH <= view.right ? own.to : own.from - TOOLS_WIDTH)
 }
 
 /** Пока выбирали в меню, LIVE мог уйти дальше начала места: тогда оно начинается сразу за LIVE. */

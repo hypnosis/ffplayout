@@ -1,5 +1,7 @@
 import { clockText, daysBetween, shiftDay } from './format.ts'
+import type { IconName } from './icons.ts'
 import { isInside } from './schedule.ts'
+import { snapsOf } from './snap.ts'
 import type { RibbonPoint } from './timeline.ts'
 
 /** Короче слой не сделать. */
@@ -31,6 +33,8 @@ const MAIN_NAME = 'Эфир'
  */
 export type LayerKind = 'graphic' | 'text' | 'shape'
 export type ShapeKind = 'rect' | 'circle' | 'line'
+/** На чём стоит текст. */
+export type PlateKind = 'rect' | 'circle' | 'none'
 export type LineTip = 'none' | 'arrow' | 'dot'
 
 /** Концы линии в процентах кадра. Толщина в единицах, которых в ширине кадра 160. */
@@ -56,6 +60,8 @@ export interface LayerLook {
     h: number
     color: string | null
     text: string | null
+    /** Нет — прямоугольник. Фигуру `shape` текст не трогает: она вернётся вместе с типом. */
+    plate?: PlateKind
     shape: ShapeKind | null
     line: LayerLine | null
     /** Картинка из «Медиа»: путь от корня хранилища и имя файла. */
@@ -321,9 +327,52 @@ export function spotAt(
     return room && room.to - start >= MIN_LAYER_SECONDS ? start : null
 }
 
+/** Куда прилипают элементы: края остальных элементов на всех слоях и границы роликов. */
+export const snapTargets = (rest: readonly Layer[], spans: Spans): number[] => [
+    ...rest.flatMap((layer) => [layer.start, end(layer)]),
+    ...spans.flatMap(({ from, to }) => [from, to]),
+]
+
+/** Время, к которому прилип край: его вели в `wanted`, а встал он в `placed`. `null` — не прилип. */
+export function snappedTo(
+    wanted: readonly number[],
+    placed: readonly number[],
+    targets: readonly number[],
+    tolerance: number,
+): number | null {
+    const known = new Set(targets)
+    const stuck = placed.flatMap((time, index) => (known.has(time) ? snapsOf([wanted[index]!], [time], tolerance) : []))
+
+    return stuck.sort((a, b) => Math.abs(a.shift) - Math.abs(b.shift))[0]?.target ?? null
+}
+
+/** Ближайшая к `time` цель внутри `room`. `null` — рядом ничего нет. */
+export const snapInside = (time: number, { from, to }: TimeLimits, targets: readonly number[], tolerance: number) =>
+    snapsOf([time], targets, tolerance).find(({ target }) => target >= from && target <= to)?.target ?? null
+
+/** Линия прилипания у места, которое протягивают до `time`. `stuck` — цель, к которой прилипло место нажатия. */
+export function stretchLine(
+    span: { start: number; end: number },
+    time: number,
+    stuck: number | null,
+    targets: readonly number[],
+    tolerance: number,
+): number | null {
+    const edges = [span.start, span.end]
+
+    return snappedTo([time, time], edges, targets, tolerance) ?? edges.find((edge) => edge === stuck) ?? null
+}
+
 /** Отрезок, который протянули от `anchor` до `time` по свободному месту `room`. */
-export function stretchTo(anchor: number, time: number, room: TimeLimits): { start: number; end: number } {
-    const other = clamp(Math.round(time / PLACE_STEP) * PLACE_STEP, room.from, room.to)
+export function stretchTo(
+    anchor: number,
+    time: number,
+    room: TimeLimits,
+    targets: readonly number[] = [],
+    tolerance = 0,
+): { start: number; end: number } {
+    const step = clamp(Math.round(time / PLACE_STEP) * PLACE_STEP, room.from, room.to)
+    const other = snapInside(time, room, targets, tolerance) ?? step
     const start = Math.min(anchor, other)
     const finish = Math.max(anchor, other)
 
@@ -367,7 +416,7 @@ export function placeSpan(
 
 export interface Borders {
     spans?: Spans
-    /** Ближе стольких секунд элемент прилипает к границе ролика. */
+    /** Ближе стольких секунд элемент прилипает к другим элементам и границам роликов. */
     tolerance?: number
 }
 
@@ -382,15 +431,16 @@ export function resizeLayer(
 ): Layer {
     const layer = cropToSpan(own, spans)
     const span = spanOf(layer, spans)
-    const border = edge === 'start' ? span.from : span.to
-    const row = on(layers, layer.track).filter(({ id }) => id !== layer.id)
+    const rest = layers.filter(({ id }) => id !== layer.id)
+    const row = on(rest, layer.track)
     const finish = end(layer)
-    const time = Math.abs(wanted - border) <= tolerance ? border : Math.round(wanted)
+    const place = (from: number, to: number) =>
+        snapInside(wanted, { from, to }, snapTargets(rest, spans), tolerance) ?? clamp(Math.round(wanted), from, to)
 
     if (edge === 'start') {
         if (layer.start < limits.from) return layer
         const from = Math.max(limits.from, span.from, ...row.filter((item) => end(item) <= layer.start).map(end))
-        const start = Math.ceil(clamp(time, from, finish - MIN_LAYER_SECONDS))
+        const start = Math.ceil(place(from, finish - MIN_LAYER_SECONDS))
 
         return { ...layer, start, duration: finish - start }
     }
@@ -399,7 +449,7 @@ export function resizeLayer(
     const from = Math.ceil(Math.max(layer.start, limits.from)) + MIN_LAYER_SECONDS
 
     // Идущему слою могло остаться меньше пяти секунд: укоротить его уже нельзя, продлить можно.
-    return { ...layer, duration: clamp(time, Math.min(from, finish), to) - layer.start }
+    return { ...layer, duration: place(Math.min(from, finish), to) - layer.start }
 }
 
 export interface LayerMove {
@@ -488,12 +538,17 @@ export function moveLayers(
     const rest = layers.filter(({ id }) => !moving.has(id))
     const first = Math.ceil(limits.from) - Math.min(...group.map(({ start }) => start))
     const last = limits.to - Math.max(...group.map(end))
+    const pulled = clamp(shift, first, last)
     const wanted = clamp(Math.round(shift), first, last)
+    const sticky = snapsOf(
+        group.flatMap((layer) => [layer.start + pulled, end(layer) + pulled]),
+        snapTargets(rest, spans),
+        tolerance,
+    ).map((snap) => Math.round(pulled + snap.shift))
     const borders = group.flatMap((layer) =>
         spansNear(spans, layer.start + wanted).flatMap(({ from, to }) => [from - layer.start, to - end(layer)]),
     )
     const byDistance = (a: number, b: number) => Math.abs(a - wanted) - Math.abs(b - wanted)
-    const [sticky = wanted] = borders.filter((edge) => Math.abs(edge - wanted) <= tolerance).sort(byDistance)
     const nearest = (height: number) => {
         const rowOf = (layer: Layer) => tracks[tracks.findIndex(({ id }) => id === layer.track) - height]?.id
         const edges = group.flatMap((layer) =>
@@ -502,7 +557,7 @@ export function moveLayers(
                 .flatMap((item) => [end(item) - layer.start, item.start - end(layer)]),
         )
 
-        for (const next of [sticky, ...[wanted, ...edges, ...borders].sort(byDistance)]) {
+        for (const next of [...sticky, ...[wanted, ...edges, ...borders].sort(byDistance)]) {
             const moved = shiftLayers(group, { shift: next, rows: height }, layers, tracks, limits, spans)
             if (moved) return moved
         }
@@ -545,11 +600,19 @@ const LIGHT: readonly string[] = [LAYER_COLORS[3].value, LAYER_COLORS[4].value]
 /** На белой и жёлтой плашке буквы чёрные. */
 export const inkOn = (color: string | null) => (LIGHT.includes(color ?? '') ? '#111111' : '#ffffff')
 
-export const SHAPES: { kind: ShapeKind; name: string }[] = [
-    { kind: 'rect', name: 'Прямоугольник' },
-    { kind: 'circle', name: 'Круг' },
-    { kind: 'line', name: 'Линия' },
+export const SHAPES: { kind: ShapeKind; name: string; icon: IconName }[] = [
+    { kind: 'rect', name: 'Прямоугольник', icon: 'rect' },
+    { kind: 'circle', name: 'Круг', icon: 'circle' },
+    { kind: 'line', name: 'Линия', icon: 'line' },
 ]
+
+export const PLATES: { kind: PlateKind; name: string; icon: IconName }[] = [
+    { kind: 'rect', name: 'Прямоугольник', icon: 'rect' },
+    { kind: 'circle', name: 'Круг', icon: 'circle' },
+    { kind: 'none', name: 'Без фигуры', icon: 'text' },
+]
+
+export const plateOf = ({ plate }: LayerLook): PlateKind => plate ?? 'rect'
 
 const SHAPE_SIZE: Record<ShapeKind, { w: number; h: number }> = {
     rect: { w: 30, h: 28 },

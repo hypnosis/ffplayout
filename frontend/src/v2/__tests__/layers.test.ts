@@ -16,6 +16,7 @@ import {
     OVERLAY_FOLDER,
     overlayFolder,
     placeSpan,
+    plateOf,
     resizeLayer,
     roomAt,
     shiftLayers,
@@ -135,7 +136,7 @@ test('элемент не ставится и не растягивается ч
     assert.equal(resizeLayer(layer(1, 220, 30), 'start', 100, [], limits, { spans }).start, 201)
 })
 
-test('край прилипает к границе ролика, но не к соседнему элементу', () => {
+test('край прилипает к границе ролика', () => {
     const borders = { spans, tolerance: 8 }
     const layers = [layer(1, 100, 30), layer(2, 140, 10)]
     const to = (shift: number) => starts(moveLayers([layers[0]!], { shift, rows: 0 }, layers, tracks, limits, borders))
@@ -169,6 +170,29 @@ test('после смены типа прежний текст возвраща�
     const look = { ...textLook(), text: 'Скидка' }
 
     assert.equal(withKind(withKind(look, 'shape'), 'text').text, 'Скидка')
+})
+
+test('фигура под текстом и сама фигура помнятся отдельно', () => {
+    const look = { ...textLook(), plate: 'none' as const, shape: 'circle' as const }
+    const shape = withKind(look, 'shape')
+
+    assert.equal(shape.shape, 'circle')
+    assert.equal(plateOf(withKind(shape, 'text')), 'none')
+})
+
+test('старый текст без выбора фигуры стоит в прямоугольнике, выбранная читается обратно', () => {
+    const read = (own: Layer) => {
+        const settings = JSON.parse(
+            JSON.stringify(toSettings(own, { source: 'a.png', position: [0, 0], size: [2, 2] })),
+        )
+
+        return toLayer({ layer: own.id, name: own.name, settings, appointments: [toAppointment(own, 0)] }, 0)!.look
+    }
+    const own = layer(1, 100, 30)
+
+    // Раньше этот текст был кругом: на его вид это не влияет.
+    assert.equal(plateOf(read({ ...own, look: { ...textLook(), shape: 'circle' } })), 'rect')
+    assert.equal(plateOf(read({ ...own, look: { ...textLook(), plate: 'circle' } })), 'circle')
 })
 
 test('число элементов', () => {

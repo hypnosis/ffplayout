@@ -3,7 +3,17 @@ import test from 'node:test'
 
 import { type Layer, layerTime, textLook } from '../layers.ts'
 import { edgeDepth } from '../timeline.ts'
-import { nearestRow, placeAfterLive, shiftAlong, shiftClips, stageOf, timeToX, toolsLeft, xToTime } from '../tracks.ts'
+import {
+    gripsOf,
+    nearestRow,
+    placeAfterLive,
+    shiftAlong,
+    shiftClips,
+    stageOf,
+    timeToX,
+    toolsLeft,
+    xToTime,
+} from '../tracks.ts'
 import type { Clip } from '../types.ts'
 
 const limits = { from: 50, to: 600 }
@@ -58,10 +68,61 @@ test('под указателем полоса, а мимо всех — бли�
 })
 
 test('кнопки внутри длинного элемента, рядом с коротким и всегда на экране', () => {
-    assert.equal(toolsLeft({ left: 100, width: 110 }, 1000), 136)
-    assert.equal(toolsLeft({ left: 100, width: 5000 }, 1000), 926)
-    assert.equal(toolsLeft({ left: 100, width: 10 }, 1000), 114)
-    assert.equal(toolsLeft({ left: 980, width: 10 }, 1000), 920)
+    const at = (left: number, width: number) =>
+        toolsLeft({ left, width, before: Infinity, after: Infinity }, [], { left: 0, right: 1000 })
+
+    assert.equal(at(100, 110), 136)
+    assert.equal(at(100, 5000), 926)
+    // Рядом с коротким — за зоной захвата его края.
+    assert.equal(at(100, 10), 128)
+    assert.equal(at(980, 10), 906)
+})
+
+test('кнопки не закрывают края соседей при любом зазоре', () => {
+    const TOOLS = 56
+
+    for (const gap of [0, 5, 30, 70, 80]) {
+        for (const size of [6, 10, 40, 300]) {
+            for (const own of [6, 10, 60]) {
+                const items = [
+                    { left: 400 - gap - size, width: size, before: Infinity, after: gap },
+                    { left: 400, width: own, before: gap, after: gap },
+                    { left: 400 + own + gap, width: size, before: gap, after: Infinity },
+                ]
+                const x = toolsLeft(items[1]!, [items[0]!, items[2]!], { left: 0, right: 1000 })
+
+                for (const item of items) {
+                    const { start, end } = gripsOf(item)
+                    const right = item.left + item.width
+                    const zones = [
+                        [item.left - start.outside, item.left + start.inside],
+                        [right - end.inside, right + end.outside],
+                    ]
+
+                    for (const [from, to] of zones) {
+                        assert.ok(x >= to! || x + TOOLS <= from!, `зазор ${gap}, сосед ${size}, свой ${own}`)
+                    }
+                }
+                assert.ok(x >= 0 && x + TOOLS <= 1000)
+            }
+        }
+    }
+})
+
+test('края тянутся при любой ширине, а середина остаётся для переноса', () => {
+    for (const width of [6, 12, 20, 36, 300]) {
+        for (const room of [Infinity, 9, 0, -4]) {
+            const { start, end } = gripsOf({ width, before: room, after: Infinity })
+
+            assert.ok(start.inside + start.outside >= 2 && end.inside + end.outside === 14)
+            assert.ok(width - start.inside - end.inside >= Math.min(width / 3, 12) - 1e-9)
+            assert.ok(start.outside <= Math.max(0, room) / 3)
+        }
+    }
+    assert.deepEqual(gripsOf({ width: 6, before: 0, after: Infinity }), {
+        start: { inside: 2, outside: 0 },
+        end: { inside: 0, outside: 14 },
+    })
 })
 
 test('место начинается за LIVE, если LIVE успел уйти', () => {

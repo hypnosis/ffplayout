@@ -901,6 +901,8 @@
     /* Отступы прокрутки: выбранное с клавиатуры не прячется под названиями, шкалой и временем маркера. */
     .sc {
         overflow: auto hidden;
+        /* Сведение пальцев меняет масштаб таймлайна, а не страницы. */
+        touch-action: pan-x pan-y;
         isolation: isolate;
         scroll-padding: var(--ruler) 0 var(--foot) var(--names);
         background: var(--bg);
@@ -915,6 +917,8 @@
         position: relative;
         width: calc(var(--names) + var(--length));
         height: var(--full);
+        /* Ролик последней ночи уходит за край ленты. */
+        overflow-x: clip;
     }
     .tk > .day,
     .tk > .over {
@@ -1475,6 +1479,20 @@
             box-shadow:
                 0 0 0 2px #1d1700,
                 0 0 0 5px var(--sel);
+        }
+        /* Направляющая: элемент прилип к краю или центру. */
+        .guide {
+            position: absolute;
+            inset: 0 auto;
+            width: 1px;
+            background: var(--sel);
+            box-shadow: 0 0 0 1px #0006;
+            pointer-events: none;
+        }
+        .guide.flat {
+            inset: auto 0;
+            width: auto;
+            height: 1px;
         }
         .when {
             position: absolute;

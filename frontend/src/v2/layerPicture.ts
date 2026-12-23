@@ -1,4 +1,14 @@
-import { LAYER_COLORS, inkOn, type LayerLine, type LayerLook, layerTitle, type LineTip, overlayName } from './layers.ts'
+import {
+    LAYER_COLORS,
+    inkOn,
+    type LayerLine,
+    type LayerLook,
+    layerTitle,
+    type LineTip,
+    overlayName,
+    type PlateKind,
+    plateOf,
+} from './layers.ts'
 import { toPng, withPicture } from './picture.ts'
 import { sha256 } from './sha256.ts'
 
@@ -94,13 +104,31 @@ export function shapeBox(look: LayerLook, canvas: Size) {
     return boxAt(look, canvas, wide, look.shape === 'circle' ? wide : (look.h / 100) * canvas[1])
 }
 
-/** Плашка с текстом. `length` — ширина строки в долях размера букв. */
+/** Место текста вместе с фигурой под ним. `length` — ширина строки в долях размера букв. */
 export function textBox(look: LayerLook, canvas: Size, length: number) {
     const letters = (look.w / LETTER_SHARE / 100) * canvas[0]
-    const width = letters * (length + 2 * PAD_X)
-    const height = letters * (LINE_HEIGHT + 2 * PAD_Y)
+    const isRound = plateOf(look) === 'circle'
+    // Строка вписана в круг углами.
+    const across = Math.hypot(length, LINE_HEIGHT) + 2 * PAD_Y
+    const width = letters * (isRound ? across : length + 2 * PAD_X)
+    const height = letters * (isRound ? across : LINE_HEIGHT + 2 * PAD_Y)
 
     return { ...boxAt(look, canvas, width, height), letters: letters * limitScale(width, height) }
+}
+
+/** Меняет фигуру под текстом. Буквы остаются на месте, а круг, если помещается, — внутри кадра. */
+export function replate(look: LayerLook, plate: PlateKind, canvas: Size, length: number): LayerLook {
+    const next = { ...look, plate }
+    const before = textBox(look, canvas, length)
+    const after = textBox(next, canvas, length)
+    const place = (axis: 0 | 1) => {
+        const start = before.position[axis] + (before.size[axis] - after.size[axis]) / 2
+        const inside = Math.max(0, Math.min(start, canvas[axis] - after.size[axis]))
+
+        return ((plate === 'circle' ? inside : start) / canvas[axis]) * 100
+    }
+
+    return before.size[1] === after.size[1] ? next : { ...next, x: place(0), y: place(1) }
 }
 
 export function lineParts(line: LayerLine, canvas: Size): LineParts {
@@ -175,8 +203,12 @@ function textLength(text: string) {
     return ruler.measureText(text).width / MEASURE_PIXELS
 }
 
+export const withPlate = (look: LayerLook, plate: PlateKind, canvas: Size) =>
+    replate(look, plate, canvas, textLength(layerTitle(look)))
+
 function sketchText(look: LayerLook, canvas: Size): Sketch {
     const text = layerTitle(look)
+    const plate = plateOf(look)
     const { letters, position, size } = textBox(look, canvas, textLength(text))
 
     return {
@@ -184,10 +216,12 @@ function sketchText(look: LayerLook, canvas: Size): Sketch {
         size,
         paint(context) {
             context.fillStyle = colorOf(look)
-            context.beginPath()
-            context.roundRect(0, 0, ...size, letters * RADIUS)
-            context.fill()
-            context.fillStyle = inkOn(look.color)
+            if (plate !== 'none') {
+                context.beginPath()
+                context.roundRect(0, 0, ...size, plate === 'circle' ? size[0] / 2 : letters * RADIUS)
+                context.fill()
+                context.fillStyle = inkOn(look.color)
+            }
             context.font = fontOf(letters)
             context.textAlign = 'center'
             const { fontBoundingBoxAscent: above, fontBoundingBoxDescent: below } = context.measureText(text)

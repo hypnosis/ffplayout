@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, useTemplateRef } from 'vue'
 
+import { withPlate } from '../../layerPicture'
 import {
     type Layer,
     LAYER_COLORS,
@@ -9,6 +10,8 @@ import {
     type LayerLook,
     layerTitle,
     MAX_TEXT_LENGTH,
+    plateOf,
+    PLATES,
     SHAPES,
     withKind,
     withShape,
@@ -19,6 +22,7 @@ import { useLayers } from '../../stores/layers'
 import { TEXTS } from '../../texts'
 import LayerFrame from './LayerFrame.vue'
 import LineEnds from './LineEnds.vue'
+import ShapeButtons from './ShapeButtons.vue'
 import { isLine, LINE_ENDS, type LineEnd } from './placement'
 
 const KINDS: { kind: LayerKind; name: string }[] = [
@@ -45,6 +49,15 @@ const endTitle = computed(() => LINE_ENDS.find(({ name }) => name === end.value)
 const tip = computed({
     get: () => line.value![end.value],
     set: (kind) => editLine({ [end.value]: kind }),
+})
+
+const shape = computed({
+    get: () => look.value.shape ?? 'rect',
+    set: (kind) => kind !== look.value.shape && layers.editCard(withShape(look.value, kind)),
+})
+const plate = computed({
+    get: () => plateOf(look.value),
+    set: (kind) => kind !== plateOf(look.value) && layers.editCard(withPlate(look.value, kind, layers.canvas)),
 })
 
 const edit = (change: Partial<LayerLook>) => layers.editCard({ ...look.value, ...change })
@@ -89,35 +102,25 @@ onMounted(() => {
         <LayerFrame v-model:end="end" :layer="layer" />
         <p v-if="layers.errors[layer.id]" class="bad" role="status">{{ layers.errors[layer.id] }}</p>
 
-        <input
-            v-if="look.kind === 'text'"
-            ref="field"
-            type="text"
-            class="words"
-            aria-label="Текст"
-            autocomplete="off"
-            :maxlength="MAX_TEXT_LENGTH"
-            :value="look.text"
-            @input="edit({ text: valueOf($event) })"
-        />
+        <template v-if="look.kind === 'text'">
+            <input
+                ref="field"
+                type="text"
+                class="words"
+                aria-label="Текст"
+                autocomplete="off"
+                :maxlength="MAX_TEXT_LENGTH"
+                :value="look.text"
+                @input="edit({ text: valueOf($event) })"
+            />
+            <ShapeButtons v-model="plate" label="Фигура под текстом" :shapes="PLATES" />
+        </template>
         <div v-else-if="look.kind === 'graphic'" class="row">
             <b class="file" :title="look.picture?.name">{{ look.picture?.name }}</b>
             <button type="button" class="pbtn" @click="layers.picker = 'replace'">Заменить</button>
         </div>
         <template v-else>
-            <div class="row shapes" role="group" aria-label="Фигура">
-                <button
-                    v-for="{ kind, name } in SHAPES"
-                    :key="kind"
-                    type="button"
-                    :aria-label="name"
-                    :title="name"
-                    :aria-pressed="look.shape === kind"
-                    @click="look.shape !== kind && layers.editCard(withShape(look, kind))"
-                >
-                    <PultIcon :name="kind" />
-                </button>
-            </div>
+            <ShapeButtons v-model="shape" label="Фигура" :shapes="SHAPES" />
             <div v-if="line" class="row">
                 <b class="end">{{ endTitle }}</b>
                 <LineEnds v-model="tip" :end="end" />

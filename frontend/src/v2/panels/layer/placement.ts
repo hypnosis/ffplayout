@@ -1,7 +1,11 @@
-import { FRAME_UNITS, type Size } from '../../layerPicture.ts'
+import { FRAME_UNITS, type LayerBox, type Size } from '../../layerPicture.ts'
 import type { LayerLine, LayerLook } from '../../layers.ts'
+import { snapsOf } from '../../snap.ts'
 
 const MIN_WIDTH = 6
+const MAX_WIDTH = 100
+const MIN_HEIGHT = 1
+const MAX_HEIGHT = 100
 /** Текст растёт медленнее указателя: вместе с буквами растёт и вся строка. */
 const TEXT_RATE = 0.9
 /** Ближе этого к ровной линии конец встаёт ровно, единицы кадра. */
@@ -40,12 +44,18 @@ export function moveLook(look: LayerLook, by: FramePoint): LayerLook {
     return { ...look, line: { ...look.line, x1: x1 + x, y1: y1 + y, x2: x2 + x, y2: y2 + y } }
 }
 
+/** Ширина и высота прямоугольника меняются отдельно, остальные элементы сохраняют форму. */
+const isFree = ({ kind, shape }: LayerLook) => kind === 'shape' && shape !== 'circle'
+
+/** Элемент другой ширины той же формы. */
+const withWidth = (look: LayerLook, w: number, canvas: Size): LayerLook =>
+    look.kind === 'shape' && look.shape === 'circle' ? { ...look, w, h: (w * canvas[0]) / canvas[1] } : { ...look, w }
+
 /** Тянет правый нижний угол. Картинка, текст и круг сохраняют форму. */
 export function resizeLook(look: LayerLook, by: FramePoint, canvas: Size): LayerLook {
-    const w = clamp(look.w + by.x * (look.kind === 'text' ? TEXT_RATE : 1), MIN_WIDTH, 100)
+    const w = clamp(look.w + by.x * (look.kind === 'text' ? TEXT_RATE : 1), MIN_WIDTH, MAX_WIDTH)
 
-    if (look.kind !== 'shape') return { ...look, w }
-    return { ...look, w, h: look.shape === 'circle' ? (w * canvas[0]) / canvas[1] : clamp(look.h + by.y, 1, 100) }
+    return isFree(look) ? { ...look, w, h: clamp(look.h + by.y, MIN_HEIGHT, MAX_HEIGHT) } : withWidth(look, w, canvas)
 }
 
 /** Ставит конец линии в `to`. `straight` — только под углом, кратным 45°. */
@@ -94,4 +104,143 @@ export function endHandle(line: LayerLine, end: LineEnd, canvas: Size): FramePoi
         x: clamp(own.x + ((dx / length) * HANDLE_GAP) / units.x, 3, 97),
         y: clamp(own.y + ((dy / length) * HANDLE_GAP) / units.y, 5, 95),
     }
+}
+
+// Прилипание
+
+/** Меньше этого — погрешность дробных чисел, проценты кадра. */
+const EPSILON = 1e-6
+const CENTER = 50
+
+/** Прямоугольник на кадре в процентах. */
+export interface FrameBox {
+    left: number
+    top: number
+    width: number
+    height: number
+}
+
+/** Места по каждой оси, к которым прилипают края и центр. */
+export interface FrameTargets {
+    x: number[]
+    y: number[]
+}
+
+/** Где показать направляющие. `null` — по этой оси ничего не прилипло. */
+export interface Guides {
+    x: number | null
+    y: number | null
+}
+
+export const NO_GUIDES: Guides = { x: null, y: null }
+
+export interface Snapped {
+    look: LayerLook
+    guides: Guides
+}
+
+export const toFrameBox = ({ position, size }: LayerBox, [width, height]: Size): FrameBox => ({
+    left: (position[0] / width) * 100,
+    top: (position[1] / height) * 100,
+    width: (size[0] / width) * 100,
+    height: (size[1] / height) * 100,
+})
+
+const edgesX = ({ left, width }: FrameBox) => [left, left + width / 2, left + width]
+const edgesY = ({ top, height }: FrameBox) => [top, top + height / 2, top + height]
+
+/** Края и центры остальных элементов и центр кадра. */
+export const frameTargets = (others: readonly FrameBox[]): FrameTargets => ({
+    x: [CENTER, ...others.flatMap(edgesX)],
+    y: [CENTER, ...others.flatMap(edgesY)],
+})
+
+/** Направляющая видна, только если край и правда встал на цель. */
+const guideAt = (target: number | undefined, place: number) =>
+    target !== undefined && Math.abs(target - place) < EPSILON ? target : null
+
+/** Двигает элемент, который занимал `box`. `near` — допуск по осям в процентах кадра. */
+export function snapMove(
+    look: LayerLook,
+    by: FramePoint,
+    box: FrameBox,
+    targets: FrameTargets,
+    near: FramePoint,
+): Snapped {
+    const shifted = { ...box, left: box.left + by.x, top: box.top + by.y }
+    const [x] = snapsOf(edgesX(shifted), targets.x, near.x)
+    const [y] = snapsOf(edgesY(shifted), targets.y, near.y)
+    const to = { x: by.x + (x?.shift ?? 0), y: by.y + (y?.shift ?? 0) }
+    const next = moveLook(look, to)
+    const cornerOf = (item: LayerLook) => (isLine(item) ? endsOf(item.line).start : item)
+    // Элемент мог упереться в край кадра и до цели не дойти.
+    const passed = (axis: 'x' | 'y') => cornerOf(next)[axis] - cornerOf(look)[axis]
+
+    return {
+        look: next,
+        guides: {
+            x: guideAt(x?.target, (x?.target ?? 0) - to.x + passed('x')),
+            y: guideAt(y?.target, (y?.target ?? 0) - to.y + passed('y')),
+        },
+    }
+}
+
+/**
+ * Тянет правый нижний угол: прилипают правый и нижний край. `box` — где элемент сейчас, при ширине `width`. Если
+ * элемент сохраняет форму, размер задаёт та ось, где цель ближе.
+ */
+export function snapResize(
+    look: LayerLook,
+    by: FramePoint,
+    { box, width }: { box: FrameBox; width: number },
+    canvas: Size,
+    targets: FrameTargets,
+    near: FramePoint,
+): Snapped {
+    const free = resizeLook(look, by, canvas)
+    const isRect = isFree(look)
+    /** Во сколько раз сторона больше `w`. */
+    const share = { x: box.width / width, y: box.height / width }
+    const sidesOf = ({ w, h }: LayerLook) => (isRect ? { x: w, y: h } : { x: share.x * w, y: share.y * w })
+    const sides = sidesOf(free)
+    const fits = (size: number, min: number, max: number) => size >= min && size <= max
+    const x = snapsOf([box.left + sides.x], targets.x, near.x).find(({ target }) =>
+        fits((target - box.left) / (isRect ? 1 : share.x), MIN_WIDTH, MAX_WIDTH),
+    )
+    const y = snapsOf([box.top + sides.y], targets.y, near.y).find(({ target }) =>
+        isRect
+            ? fits(target - box.top, MIN_HEIGHT, MAX_HEIGHT)
+            : fits((target - box.top) / share.y, MIN_WIDTH, MAX_WIDTH),
+    )
+    let next = free
+
+    if (isRect) next = { ...free, w: x ? x.target - box.left : free.w, h: y ? y.target - box.top : free.h }
+    else if (x && (!y || Math.abs(x.shift) / near.x <= Math.abs(y.shift) / near.y))
+        next = withWidth(free, (x.target - box.left) / share.x, canvas)
+    else if (y) next = withWidth(free, (y.target - box.top) / share.y, canvas)
+
+    const placed = sidesOf(next)
+
+    return {
+        look: next,
+        guides: { x: guideAt(x?.target, box.left + placed.x), y: guideAt(y?.target, box.top + placed.y) },
+    }
+}
+
+/** Ставит конец линии. С `straight` важнее ровный угол: тогда конец не прилипает. */
+export function snapEnd(
+    look: LayerLook & { line: LayerLine },
+    end: LineEnd,
+    to: FramePoint,
+    straight: boolean,
+    canvas: Size,
+    targets: FrameTargets,
+    near: FramePoint,
+): Snapped {
+    const [x] = straight ? [] : snapsOf([to.x], targets.x, near.x)
+    const [y] = straight ? [] : snapsOf([to.y], targets.y, near.y)
+    const line = moveEnd(look.line, end, { x: x?.target ?? to.x, y: y?.target ?? to.y }, straight, canvas)
+    const placed = endsOf(line)[end]
+
+    return { look: { ...look, line }, guides: { x: guideAt(x?.target, placed.x), y: guideAt(y?.target, placed.y) } }
 }

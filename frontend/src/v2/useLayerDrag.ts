@@ -1,7 +1,20 @@
 import { computed, ref, shallowRef } from 'vue'
 
 import { clockText, timer } from './format'
-import { type Layer, type LayerPlace, layerPoint, moveLayers, resizeLayer, roomAt, stretchTo } from './layers'
+import {
+    end as endOf,
+    type Layer,
+    type LayerPlace,
+    layerPoint,
+    moveLayers,
+    resizeLayer,
+    roomAt,
+    snapInside,
+    snappedTo,
+    snapTargets,
+    stretchLine,
+    stretchTo,
+} from './layers'
 import { useBroadcast } from './stores/broadcast'
 import { newLayerIds } from './layerSync'
 import { useLayers } from './stores/layers'
@@ -39,6 +52,8 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
     const label = shallowRef<DragLabel | null>(null)
     /** Место, которое протягивают. */
     const place = shallowRef<Required<LayerPlace> | null>(null)
+    /** Время, к которому прилип край. */
+    const line = ref<number | null>(null)
     /** Слои, куда встанут элементы. */
     const targets = computed(
         () => new Set(action.value === 'move' ? [...moved.value.values()].map(({ track }) => track) : []),
@@ -55,8 +70,11 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
     function finish() {
         show([])
         copies.value = []
-        action.value = label.value = place.value = null
+        action.value = label.value = place.value = line.value = null
     }
+
+    /** Допуск прилипания в секундах. */
+    const reach = () => SNAP_PIXELS / view.pixels.value
 
     /** Почему элементы не тащат: замок, нет прав или уже поздно. */
     function check(group: readonly Layer[], kind: LayerAction | 'copy', silent: boolean): boolean {
@@ -90,7 +108,15 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
         const next = ({ shift, clientY }: DragPoint) => {
             const { shown, tracks, limits } = layers
             if (!limits) return null
-            const borders = { spans: schedule.spans, tolerance: SNAP_PIXELS / view.pixels.value }
+            const { spans } = schedule
+            const borders = { spans, tolerance: reach() }
+            const targets = snapTargets(
+                shown.filter(({ id }) => !group.some((item) => item.id === id)),
+                spans,
+            )
+            /** Показывает линию, если края встали на цель. */
+            const mark = (wanted: number[], placed: number[]) =>
+                (line.value = snappedTo(wanted, placed, targets, borders.tolerance))
 
             if (kind === 'move') {
                 const row = nearestRow(
@@ -98,11 +124,21 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
                     rows().map((element) => element.getBoundingClientRect()),
                 )
 
-                return moveLayers(group, { shift, rows: from - row }, shown, tracks, limits, borders)
-            }
-            const edge = kind === 'start' ? layer.start : layer.start + layer.duration
+                const result = moveLayers(group, { shift, rows: from - row }, shown, tracks, limits, borders)
+                const edges = (list: readonly Layer[]) => list.flatMap((item) => [item.start, endOf(item)])
 
-            return [resizeLayer(layer, kind, edge + shift, shown, limits, borders)]
+                mark(
+                    edges(group).map((time) => time + shift),
+                    edges(result ?? []),
+                )
+                return result
+            }
+            const edgeOf = (item: Layer) => (kind === 'start' ? item.start : endOf(item))
+            const wanted = edgeOf(layer) + shift
+            const result = resizeLayer(layer, kind, wanted, shown, limits, borders)
+
+            mark([wanted], [edgeOf(result)])
+            return [result]
         }
 
         pointer.start(event, {
@@ -142,7 +178,12 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
         { done, tap }: { done: (place: LayerPlace) => void; tap: () => void },
     ) {
         const { limits } = layers
-        const room = anchor === null || !limits ? null : roomAt(layers.shown, track, anchor, limits, schedule.spans)
+        const { spans } = schedule
+        const room = anchor === null || !limits ? null : roomAt(layers.shown, track, anchor, limits, spans)
+        const targets = snapTargets(layers.shown, spans)
+        const pressed = timeAt(event.clientX)
+        const stuck = room && snapInside(pressed, room, targets, reach())
+        const from = stuck ?? anchor
 
         pointer.start(event, {
             begin: () => {
@@ -151,8 +192,10 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
                 return true
             },
             move: ({ clientX }) => {
-                const span = stretchTo(anchor!, timeAt(clientX), room!)
+                const time = timeAt(clientX)
+                const span = stretchTo(from!, time, room!, targets, reach())
 
+                line.value = stretchLine(span, time, stuck, targets, reach())
                 place.value = { track, ...span }
                 label.value = {
                     text: `${timeText(span.start)}–${timeText(span.end)}`,
@@ -177,6 +220,7 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
         action,
         label,
         place,
+        line,
         targets,
         show,
         timeAt,

@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
 
-import { isServerPng, lineBox, lineParts, pictureBox, shapeBox, textBox } from '../layerPicture.ts'
-import { type LayerLine, pictureLook, shapeLook, textLook } from '../layers.ts'
+import { isServerPng, lineBox, lineParts, pictureBox, replate, shapeBox, textBox } from '../layerPicture.ts'
+import { type LayerLine, type LayerLook, pictureLook, shapeLook, textLook } from '../layers.ts'
 import { endHandle, moveEnd, moveLook, resizeLook } from '../panels/layer/placement.ts'
 import { plainSha256, sha256 } from '../sha256.ts'
 
@@ -44,6 +44,35 @@ test('плашка текста: размер букв следует из ши�
 
     assert.equal(long.size[0], 8192)
     assert.ok(long.letters * 41.2 <= 8193)
+})
+
+test('круг вокруг текста круглый и вмещает строку целиком', () => {
+    for (const frame of [canvas, square]) {
+        for (const length of [0.6, 5, 40]) {
+            const { letters, size } = textBox({ ...textLook(), plate: 'circle' }, frame, length)
+
+            assert.equal(size[0], size[1])
+            assert.ok(size[0] > Math.hypot(length, 1.15) * letters)
+        }
+    }
+})
+
+test('при смене фигуры буквы на месте, а круг не уходит за кадр', () => {
+    const centerOf = (look: LayerLook) => {
+        const { position, size } = textBox(look, canvas, 5)
+
+        return position.map((start, axis) => start + size[axis]! / 2)
+    }
+    const near = (one: number[], other: number[]) => one.every((value, axis) => Math.abs(value - other[axis]!) <= 2)
+    const middle = { ...textLook(), x: 30, y: 40 }
+    const round = replate(middle, 'circle', canvas, 5)
+
+    assert.ok(near(centerOf(round), centerOf(middle)))
+    assert.ok(near(centerOf(replate(round, 'none', canvas, 5)), centerOf(middle)))
+
+    const low = textBox(replate(textLook(), 'circle', canvas, 5), canvas, 5)
+
+    assert.ok(low.position[1] + low.size[1] <= canvas[1] + 2)
 })
 
 test('линия помещается в свой прямоугольник вместе с наконечниками', () => {
