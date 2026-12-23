@@ -4,11 +4,12 @@ import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
 
 import { clockText, dayName, lengthText, timer } from '../format'
 import PultIcon from '../PultIcon.vue'
-import { type ClipEdge, edgeTime, resizeLive } from '../schedule'
+import { placeOnAir } from '../onAir'
+import { type ClipEdge, createClip, cutByNext, edgeTime, resizeLive } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
 import { useHistory } from '../stores/history'
 import { useLayers } from '../stores/layers'
-import { useSchedule } from '../stores/schedule'
+import { type DayChange, useSchedule } from '../stores/schedule'
 import { usePultUi } from '../stores/ui'
 import { TEXTS } from '../texts'
 import {
@@ -26,6 +27,7 @@ import { useCardSync } from '../useCardSync'
 import { useLayerDrag } from '../useLayerDrag'
 import { drag, type DragItem, type DropPoint, refreshDrag, useDropTarget } from '../useDrag'
 import { useMarker } from '../useMarker'
+import { usePinch } from '../usePinch'
 import { useRibbon } from '../useRibbon'
 import { useTogether, withMod } from '../useTogether'
 import HoverFrame from './media/HoverFrame.vue'
@@ -47,7 +49,8 @@ const PUFF_MS = 500
 const LABEL_ROOM = 80
 /** В самой последней секунде файла кадра уже может не быть. */
 const LAST_FRAME = 0.1
-const NONE: readonly Clip[] = []
+const NO_CHANGE: readonly DayChange[] = []
+const NO_CLIPS: ReadonlySet<string> = new Set()
 
 const broadcast = useBroadcast()
 const schedule = useSchedule()
@@ -89,11 +92,19 @@ async function dragOut(id: string, { x, y }: { x: number; y: number }) {
     puff.value = { id, left: `${x - left}px`, top: `${y - top}px` }
 }
 
+/** Какими станут дни, если ролик станет таким. */
+function replaced(next: Clip): DayChange[] {
+    const date = schedule.dateOf(next.id)
+
+    return schedule.cut(
+        schedule.clipsOf(date).map((item) => (item.id === next.id ? next : item)),
+        date,
+    )
+}
+
 /** Показывает, куда поедут элементы, если ролик станет таким. `false` — им нет места. */
-function showFollowed(clip: Clip, next: Clip): boolean {
-    const date = schedule.dateOf(clip.id)
-    const clips = schedule.clipsOf(date).map((item) => (item.id === clip.id ? next : item))
-    const followed = schedule.followed([{ date, clips }])
+function showFollowed(next: Clip): boolean {
+    const followed = schedule.followed(replaced(next))
 
     layerDrag.show(followed?.filter((layer) => !layers.shown.includes(layer)) ?? [])
     return followed !== null
@@ -101,7 +112,7 @@ function showFollowed(clip: Clip, next: Clip): boolean {
 
 function trim(clip: Clip, edge: ClipEdge, shift: number): ClipDraft {
     const next = schedule.snappedTrim(clip, edge, edgeTime(clip, edge) + shift, tolerance.value)
-    showFollowed(clip, next)
+    showFollowed(next)
     const at = edge === 'start' ? next.in : Math.max(next.in, next.out - LAST_FRAME)
 
     return { id: clip.id, start: next.start, duration: next.duration, edge, at }
@@ -140,15 +151,15 @@ const {
             return { id, start: air, duration, air: kind }
         }
         const start = schedule.snappedSlotFor(wanted, duration, tolerance.value, date, id) ?? clip.start
-        const fits = showFollowed(clip, { ...clip, start })
+        const next = cutByNext({ ...clip, start }, schedule.lineOf(date))
 
-        return { id, start: fits ? start : clip.start, duration }
+        return showFollowed(next) ? { id, start, duration: next.duration } : { id, start: clip.start, duration }
     },
     resize: (clip, shift) => {
         const wanted = Math.round((clip.duration + shift) / RESIZE_STEP) * RESIZE_STEP
         const duration = schedule.lengthFor(clip, wanted)
 
-        showFollowed(clip, resizeLive(clip, duration))
+        showFollowed(resizeLive(clip, duration))
         return { id: clip.id, start: clip.start, duration }
     },
     trimStart: (clip, shift) => trim(clip, 'start', shift),
@@ -205,6 +216,25 @@ function airText(clip: Clip, start: number, air: AirMove) {
 
 /** День клипа, который тащат. */
 const draftDate = computed(() => (shownDraft.value ? schedule.dateOf(shownDraft.value.id) : ''))
+/** Какими станут дни, если отпустить то, что тащат. */
+const preview = computed(() => {
+    if (together.plan.value) return together.plan.value.days
+    const change = shownDraft.value
+    const clip = findClip(change?.id)
+    if (!change || !clip) return NO_CHANGE
+    const { start, duration, air } = change
+    if (air) return schedule.cut(placeOnAir(schedule.clipsOf(draftDate.value), clip, start), draftDate.value)
+
+    return replaced({ ...clip, start, duration, out: clip.in + duration })
+})
+/** Ролики, которые тащат. У того, что в эфире с прошлого дня, вышедшая часть при перемотке отделяется. */
+const draggedIds = computed(() => {
+    const { value: change } = shownDraft
+    if (!change) return NO_CLIPS
+    const ids = together.plan.value ? schedule.selectedClips : [change.id]
+
+    return new Set(ids.flatMap((id) => [id, ...(schedule.wholes.get(id)?.parts ?? []).map((part) => part.id)]))
+})
 const headX = computed(() =>
     broadcast.today && position.value !== null && view.ribbon.value.count
         ? view.xOf({ date: broadcast.today, seconds: position.value })
@@ -257,6 +287,15 @@ watch(
         cancelClipDrag()
         layerDrag.cancel()
         leaveDrop()
+    },
+)
+
+// В полночь ролик в эфире переходит в новый день, и его время считается уже от него.
+watch(
+    () => broadcast.today,
+    () => {
+        cancelClipDrag()
+        if (schedule.selectedClip !== null) schedule.selectedDate = schedule.dateOf(schedule.selectedClip)
     },
 )
 
@@ -313,6 +352,15 @@ function zoomBySlider(event: Event) {
     void view.zoom(sliderToScale(Number((event.target as HTMLInputElement).value)), anchor())
 }
 
+usePinch(scroller, view, (touch) => {
+    if (marker.held.value || drag.item) return false
+    if (!touch && (shownDraft.value || layerDrag.action.value)) return false
+    // Второй палец — это жест: то, что успел сдвинуть первый, возвращается.
+    cancelClipDrag()
+    layerDrag.cancel()
+    return true
+})
+
 /** Раскрывает пачку роликов: приближает её вокруг указателя. */
 function openPack(pack: HTMLElement, clientX: number) {
     const { left, right, width } = pack.getBoundingClientRect()
@@ -324,7 +372,7 @@ function openPack(pack: HTMLElement, clientX: number) {
 
 // Ролик из «Медиа»
 
-const dropPlace = ref<{ date: string; media: ClipSource; start: number } | null>(null)
+const dropPlace = ref<{ date: string; media: ClipSource; start: number; duration: number } | null>(null)
 
 function placeFor(item: DragItem, { clientX }: DropPoint) {
     if (item.type === 'folder' || !schedule.canEdit || item.clip.duration <= 0) return null
@@ -333,7 +381,10 @@ function placeFor(item: DragItem, { clientX }: DropPoint) {
     if (!schedule.days[date]) return null
     const start = schedule.snappedSlotFor(seconds, item.clip.duration, tolerance.value, date)
 
-    return start === null ? null : { date, media: item.clip, start }
+    if (start === null) return null
+    const { duration } = cutByNext(createClip(item.clip, start), schedule.lineOf(date))
+
+    return { date, media: item.clip, start, duration }
 }
 
 function leaveDrop() {
@@ -457,7 +508,8 @@ function findClip(id: string | undefined) {
 let pressedBy = ''
 
 function press(event: PointerEvent) {
-    if (event.button !== 0 || (event.target as HTMLElement).closest('button, .rows, .corner')) return
+    if (event.button !== 0 || !event.isPrimary || (event.target as HTMLElement).closest('button, .rows, .corner'))
+        return
     if (marker.onScrollbar(event)) return
     pressedBy = event.pointerType
     if ((event.target as HTMLElement).closest('.mk')) return marker.grab(event, true)
@@ -567,7 +619,7 @@ function pressKey(event: KeyboardEvent) {
 
             if (gap !== undefined) schedule.selectGap(Number(gap), dateOf(target))
             else schedule.selectClip(id ?? null)
-            if (start !== undefined) schedule.marker = { date: dateOf(target), seconds: start }
+            if (start !== undefined) schedule.marker = { date: dateOf(target), seconds: Math.max(0, start) }
         }
         return
     }
@@ -636,7 +688,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
             </button>
             <TimelineEdit
                 v-if="schedule.clip && schedule.selectedDate && !together.isGroup.value"
-                :key="schedule.clip.id"
+                :key="`${schedule.selectedDate} ${schedule.clip.id}`"
                 :clip="schedule.clip"
                 :date="schedule.selectedDate"
             />
@@ -740,9 +792,10 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                         :seen="day.seen"
                         :view-width="view.width.value"
                         :head-x="day.headX"
-                        :draft="day.date === draftDate ? shownDraft : null"
+                        :preview="preview"
+                        :dragged="draggedIds"
+                        :lifted="draft?.lift !== undefined"
                         :drop="day.date === dropPlace?.date ? dropPlace : null"
-                        :along="together.plan.value?.days.find(({ date }) => date === day.date)?.clips ?? NONE"
                         :style="day.place"
                     />
                     <TimelineTracks

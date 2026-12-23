@@ -36,9 +36,9 @@ export function useRibbon(scroller: Ref<HTMLElement | null>, held: () => boolean
     const dayWidth = computed(() => broadcast.dayLength * pixels.value)
     const length = computed(() => ribbon.value.count * dayWidth.value)
     const maxScroll = computed(() => Math.max(0, length.value - width.value))
-    /** Дни, которые надо рисовать. */
+    /** Дни, которые надо рисовать, и соседние: ролик через полночь может прийти из них. */
     const drawn = computed(() =>
-        daysInView(range.value.from * pixels.value, range.value.to * pixels.value, ribbon.value),
+        daysInView(range.value.from * pixels.value, range.value.to * pixels.value, ribbon.value, 1),
     )
     const near = computed(() => daysInView(scrollLeft.value, scrollLeft.value + width.value, ribbon.value, 1))
     /** День в середине экрана. У края ленты середина до последнего дня может не дойти. */

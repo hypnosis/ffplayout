@@ -4,6 +4,8 @@ import { byStart, isInside, MIN_CLIP_SECONDS, nextId, resizeLive } from './sched
 import type { Clip } from './types.ts'
 
 const EPSILON = 0.001
+/** Настолько могут не сойтись ролики, которые стоят вплотную: сервер складывает длины дробными числами. */
+const SEAM = 0.01
 /** Более короткий остаток сервер пропускает. */
 const MIN_REST_SECONDS = 1
 /** Столько оборванных роликов помнит браузер. */
@@ -17,9 +19,14 @@ const roundMs = (seconds: number) => Math.round(seconds * 1000) / 1000
 /** Начало ролика, который ставят под LIVE: сервер хранит время до миллисекунд. */
 export const jumpStart = roundMs
 
-/** Первый ролик после LIVE. */
-export const nextClip = (clips: readonly Clip[], position: number) =>
-    byStart(clips).find(({ start }) => start > position) ?? null
+/** Первый ролик после LIVE. Завтрашний, то есть после `length`, — только вплотную за тем, что идёт. */
+export function nextClip(clips: readonly Clip[], position: number, length = Infinity): Clip | null {
+    const next = byStart(clips).find(({ start }) => start > position) ?? null
+    if (!next || next.start < length - EPSILON) return next
+    const current = clips.find((clip) => clip.start <= position && end(clip) > position)
+
+    return current && next.start - end(current) <= SEAM ? next : null
+}
 
 /** Последний ролик перед тем, что идёт. Заставки и прямые эфиры пропускает: повторять в них нечего. */
 export function previousClip(clips: readonly Clip[], position: number): Clip | null {

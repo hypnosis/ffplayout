@@ -134,7 +134,8 @@ function follow(event: PointerEvent) {
 }
 
 function press(event: PointerEvent) {
-    if (layers.blockHint || event.button !== 0 || (event.target as HTMLElement).closest('button, input')) return
+    if (layers.blockHint || event.button !== 0 || !event.isPrimary) return
+    if ((event.target as HTMLElement).closest('button, input')) return
     const { layer, track } = find(event.target)
     if (track === null) return
     pressedBy = event.pointerType

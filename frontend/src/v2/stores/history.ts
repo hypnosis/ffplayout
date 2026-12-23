@@ -1,7 +1,16 @@
 import { defineStore } from 'pinia'
 
 import type { Layer } from '../layers'
-import { forgetInSteps, joinSteps, type LayersStep, type PultStep, renameInSteps, type RevertMode } from '../layerSync'
+import {
+    diffLayers,
+    forgetInSteps,
+    joinSteps,
+    lastSteps,
+    type LayersStep,
+    type PultStep,
+    renameInSteps,
+    type RevertMode,
+} from '../layerSync'
 import { type HistoryStep, reverseStep } from '../schedule'
 import { useLayers } from './layers'
 import { useSchedule } from './schedule'
@@ -47,7 +56,7 @@ export const useHistory = defineStore('pult-history', {
                 grouped.push(step)
                 return
             }
-            this.done = [...this.done, step].slice(-LIMIT)
+            this.done = lastSteps([...this.done, step], LIMIT)
             this.undone = []
             usePultUi().withdraw()
         },
@@ -97,6 +106,11 @@ export const useHistory = defineStore('pult-history', {
                 if (reason) return this.refuse(from, steps, reason)
             }
             for (let left = steps.length; left > 0; left--) if (!(await this.turnStep(from))) return
+            if (steps.length < 2) return
+            // Шаги легли задом наперёд, а возвращать их надо в том же порядке: сначала то, о чём спрашиваем.
+            const to = from === 'done' ? 'undone' : 'done'
+
+            this[to] = [...this[to].slice(0, -steps.length), ...this[to].slice(-steps.length).reverse()]
         },
         canTurn({ day, layers }: PultStep) {
             return (!day || useSchedule().checkEdit(undefined, day.date)) && (!layers || useLayers().checkEdit())
@@ -165,13 +179,20 @@ export const useHistory = defineStore('pult-history', {
             }
             const to = from === 'done' ? 'undone' : 'done'
             const mode = this.modeOf(day)
+            const days = this[from].flatMap((item) =>
+                item.day && (item === step || (group && item.group === group)) ? [item.day] : [],
+            )
 
             this[from] = this[from].filter((item) => item !== step)
             ui.withdraw()
-            this[to] = [...this[to], reverse].slice(-LIMIT)
-            if (day && mode === 'jump') schedule.rememberSplit(day)
+            this[to] = lastSteps([...this[to], reverse], LIMIT)
+            if (day && mode === 'jump') schedule.rememberSplit(day, days)
+            schedule.linkDays(days.map(({ date }) => date))
+            const { shown } = layers
+
             if (above) layers.revert(above, mode, day?.date)
-            if (day) schedule.revert(day, onAir)
+            if (day && group) schedule.linkLayers(day.date, diffLayers(shown, layers.shown))
+            if (day) schedule.revert(day, onAir, days, group !== undefined)
             return true
         },
 
@@ -183,13 +204,22 @@ export const useHistory = defineStore('pult-history', {
             this.undone = change(this.undone)
             if (this.done.at(-1) !== last) usePultUi().withdraw()
         },
+        /** Убирает шаги с такими днями целиком: половина правки хуже, чем ничего. */
+        forgetDays(isGone: (date: string) => boolean) {
+            this.rewrite((steps) => {
+                const gone = steps.filter(({ day }) => day && isGone(day.date))
+                const groups = new Set(gone.flatMap(({ group }) => group ?? []))
+
+                return steps.filter((step) => !gone.includes(step) && !(step.group && groups.has(step.group)))
+            })
+        },
         /** Убирает шаги дня, версию которого заменили: они описывают прежнюю. */
         forgetDay(date: string) {
-            this.rewrite((steps) => steps.filter(({ day }) => day?.date !== date))
+            this.forgetDays((day) => day === date)
         },
         /** Оставляет только шаги дней, которые ещё загружены. Шаги слоёв остаются. */
         keepDays(dates: string[]) {
-            this.rewrite((steps) => steps.filter(({ day }) => !day || dates.includes(day.date)))
+            this.forgetDays((day) => !dates.includes(day))
         },
         /** Убирает шаги слоёв, которые изменились не здесь. */
         forgetLayers(ids: number[]) {

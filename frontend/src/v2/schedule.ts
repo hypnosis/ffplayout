@@ -24,7 +24,7 @@ const MIN_LIVE_SECONDS = 300
 /** Короче ролик не обрезать: на таймлайне его уже не найти. */
 export const MIN_CLIP_SECONDS = 5
 /** Более короткий остаток сервер пропускает, поэтому рядом с пределом край встаёт ровно на предел. */
-const MIN_REST_SECONDS = 1
+export const MIN_REST_SECONDS = 1
 /** К этим отметкам прилипает край ролика. */
 const EDGE_STEP = 300
 const LIVE_SOURCE = /^(rtmps?|rtp|rtsp|srt|udp|tcp|rist):\/\//i
@@ -32,7 +32,7 @@ const LIVE_SOURCE = /^(rtmps?|rtp|rtsp|srt|udp|tcp|rist):\/\//i
 let lastId = 0
 
 export const nextId = () => `clip-${++lastId}`
-const roundMs = (seconds: number) => Math.round(seconds * 1000) / 1000
+export const roundMs = (seconds: number) => Math.round(seconds * 1000) / 1000
 const end = (segment: Segment) => segment.start + segment.duration
 
 /** Те же ролики под новыми номерами. */
@@ -202,6 +202,15 @@ export function resizeLive(clip: Clip, duration: number): Clip {
     return { ...clip, duration, out, raw: { ...clip.raw, duration: out } }
 }
 
+/** Ролик, который кончается у следующего, если целиком до него не помещается. */
+export function cutByNext(clip: Clip, clips: readonly Clip[]): Clip {
+    const starts = clips.filter(({ id, start }) => id !== clip.id && start >= clip.start - EPSILON)
+    const duration = roundMs(Math.min(...starts.map(({ start }) => start)) - clip.start)
+
+    if (duration >= clip.duration - EPSILON) return clip
+    return clip.kind === 'live' ? resizeLive(clip, duration) : { ...clip, duration, out: roundMs(clip.in + duration) }
+}
+
 export type ClipEdge = 'start' | 'end'
 
 export const edgeTime = (clip: Segment, edge: ClipEdge) => (edge === 'start' ? clip.start : end(clip))
@@ -225,7 +234,7 @@ export function trimClip(
     if (edge === 'start') {
         const busy = others.filter((item) => item.start < clip.start).map(end)
         // Ролик может уже стоять раньше `from`: тогда назад его не растянуть, но и с места он не сдвинется.
-        const first = Math.min(clip.start, Math.max(clip.start - clip.in, from, 0, ...busy))
+        const first = Math.min(clip.start, Math.max(clip.start - clip.in, from, ...busy))
         const start = wanted - first < MIN_REST_SECONDS ? first : roundMs(Math.min(wanted, until - shortest))
 
         return { ...clip, start, in: roundMs(clip.in + start - clip.start), duration: roundMs(until - start) }
@@ -303,40 +312,57 @@ export function segmentIndexAt(list: readonly Segment[], position: number) {
 export interface SlotOptions {
     /** Раньше этого времени ставить нельзя: там прошлое или ролик в эфире. */
     from: number
+    /** Здесь ролик должен кончиться. */
     length?: number
     ignoreId?: string
+    /** Длина дня. Ролику, который начался до полуночи, хватит и неполного места: после неё он обрывается на следующем. */
+    dayLength?: number
+    /** Здесь ролик уже должен идти. */
+    before?: number
 }
 
 /** Ближайшее к желаемому свободное место или `null`, если ролик никуда не помещается. */
 export function findSlot(wanted: number, duration: number, clips: readonly Clip[], options: SlotOptions) {
-    const { length = DAY_SECONDS, ignoreId } = options
+    const { length = DAY_SECONDS, ignoreId, dayLength, before = Infinity } = options
+    const shortest = Math.min(MIN_CLIP_SECONDS, duration)
     const busy = byStart(clips).filter((clip) => clip.id !== ignoreId && end(clip) > options.from)
     let from = options.from
     let best: number | null = null
+    /** Предлагает начало в свободном месте, не позже `last`. */
+    const offer = (last: number) => {
+        const latest = Math.min(last, before - shortest)
+        const start = Math.max(from, Math.min(wanted, latest))
+
+        if (latest < from - EPSILON) return
+        if (best === null || Math.abs(start - wanted) < Math.abs(best - wanted)) best = start
+    }
 
     for (const next of [
         ...busy.map((clip) => ({ start: clip.start, end: end(clip) })),
         { start: length, end: length },
     ]) {
-        if (next.start - from >= duration - EPSILON) {
-            const start = Math.max(from, Math.min(Math.max(wanted, from), next.start - duration))
-            if (best === null || Math.abs(start - wanted) < Math.abs(best - wanted)) best = start
+        if (next.start - from >= duration - EPSILON) offer(next.start - duration)
+        if (dayLength) {
+            const midnight = Math.floor(Math.min(next.start, length - EPSILON) / dayLength) * dayLength
+
+            if (midnight > from && wanted < midnight) offer(midnight - shortest)
         }
         from = Math.max(from, next.end)
     }
     return best
 }
 
-/** Первое свободное место не раньше `wanted`. `null` — до конца дня его нет. */
+/** Первое свободное место не раньше `wanted`. `null` — до конца дня его нет. С `dayLength` ролик может уйти за полночь. */
 export function slotAfter(wanted: number, duration: number, clips: readonly Clip[], options: SlotOptions) {
-    const { from, length = DAY_SECONDS } = options
+    const { from, length = DAY_SECONDS, dayLength } = options
     let start = Math.max(wanted, from)
 
     for (const clip of byStart(clips)) {
         if (end(clip) <= start + EPSILON) continue
-        if (clip.start - start >= duration - EPSILON) break
+        if (clip.start - start >= duration - EPSILON || (dayLength && clip.start >= dayLength)) break
         start = end(clip)
     }
+    if (dayLength) return start <= dayLength - Math.min(MIN_CLIP_SECONDS, duration) ? start : null
     return length - start >= duration - EPSILON ? start : null
 }
 
@@ -345,10 +371,10 @@ export function whyMoved(
     wanted: number,
     duration: number,
     clips: readonly Clip[],
-    { position, length }: { position: number; length?: number },
+    { position, ...limits }: { position: number; length?: number; dayLength?: number },
 ) {
     if (wanted < position) return 'Это время прошло'
-    return slotAfter(wanted, duration, clips, { from: 0, length }) === wanted ? 'Слишком скоро' : 'Занято'
+    return slotAfter(wanted, duration, clips, { from: 0, ...limits }) === wanted ? 'Слишком скоро' : 'Занято'
 }
 
 /** Шаг ровного времени для масштаба, где `tolerance` секунд почти не видны. */
@@ -377,7 +403,7 @@ export function snapStart(
             }
         }
     }
-    return Math.max(0, best)
+    return best
 }
 
 /**
@@ -537,7 +563,7 @@ export const isSameFiller = (one: Segment | undefined, other: Segment | undefine
     one?.kind === 'filler' && other?.kind === 'filler' && one.source === other.source
 
 /**
- * Отрезок расписания до смены в эфире: заставка через полночь продолжается. Секунды от начала сегодняшнего дня, завтра —
+ * Отрезок расписания до смены в эфире: ролик и заставка через полночь продолжаются. Секунды от начала сегодняшнего дня, завтра —
  * больше `length`. `end: null` — когда смена, неизвестно.
  */
 export function airInterval(
@@ -550,9 +576,9 @@ export function airInterval(
     const slot = today[index]
     if (!slot) return null
     const { start } = slot
+    if (slot.kind !== 'filler') return { start, end: Math.min(end(slot), today[index + 1]?.start ?? Infinity) }
     let until: number | null = Math.min(end(slot), today[index + 1]?.start ?? length)
 
-    if (slot.kind !== 'filler') return { start, end: until }
     if (until >= length - EPSILON) {
         const first = next?.[0]
 

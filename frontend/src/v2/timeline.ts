@@ -177,6 +177,19 @@ export function edgeDepth(position: number, from: number, to: number, edge: numb
     return depth > 0 ? Math.sign(after - before) * depth : 0
 }
 
+/** Тачпад шлёт сведение мелкими шагами, мышь — крупными: дальше стольких пикселей шаг не растёт. */
+const WHEEL_MAX = 30
+const WHEEL_ZOOM = 0.01
+/** Сколько пикселей в строке и в странице, если колесо считает ими. */
+const WHEEL_UNITS = [1, 16, 400]
+
+/** Во сколько раз колесо с Ctrl меняет масштаб. От себя — крупнее. */
+export function wheelZoom({ deltaY, deltaMode }: Pick<WheelEvent, 'deltaY' | 'deltaMode'>) {
+    const pixels = deltaY * (WHEEL_UNITS[deltaMode] ?? 1)
+
+    return Math.exp(-Math.min(WHEEL_MAX, Math.max(-WHEEL_MAX, pixels)) * WHEEL_ZOOM)
+}
+
 export function clampScale(scale: number) {
     return Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale))
 }

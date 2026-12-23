@@ -15,8 +15,8 @@ test('a clip can be on air from its start to five seconds before its end', () =>
     const own = clip('a', 5 * HOUR)
 
     assert.deepEqual(airRange(own, [own], at(3 * HOUR)), { from: 2 * HOUR + 5, to: 3 * HOUR })
-    // Не раньше начала эфирного дня.
-    assert.deepEqual(airRange(own, [own], at(600)), { from: 0, to: 600 })
+    // Сразу после полуночи — как будто начался вчера.
+    assert.deepEqual(airRange(own, [own], at(600)), { from: 605 - HOUR, to: 600 })
 })
 
 test('the next clip limits it, a clip on air forbids it, a passed one does not matter', () => {

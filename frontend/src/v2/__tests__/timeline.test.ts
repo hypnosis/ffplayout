@@ -12,6 +12,7 @@ import {
     sliderToScale,
     ticks,
     toBlocks,
+    wheelZoom,
     xToPoint,
 } from '../timeline.ts'
 
@@ -139,4 +140,14 @@ test('the marker steps over midnight', () => {
 
     assert.deepEqual(shiftPoint(point, 60, 20 * HOUR), { date: '2027-01-01', seconds: 30 })
     assert.deepEqual(shiftPoint({ date: '2027-01-01', seconds: 30 }, -60, 20 * HOUR), point)
+})
+
+test('сведение пальцев и колесо с Ctrl меняют масштаб плавно', () => {
+    const zoom = (deltaY: number, deltaMode = 0) => wheelZoom({ deltaY, deltaMode })
+
+    assert.ok(zoom(-4) > 1 && zoom(4) < 1)
+    assert.ok(Math.abs(zoom(-4) * zoom(4) - 1) < 1e-9)
+    // Щелчок колеса — один шаг, сколько бы пикселей или строк он ни дал.
+    assert.equal(zoom(120), zoom(100))
+    assert.equal(zoom(3, 1), zoom(100))
 })

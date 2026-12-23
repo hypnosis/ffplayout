@@ -122,7 +122,7 @@ test('a dragged clip sticks to a neighbour or to five minutes', () => {
     assert.equal(snapStart(10 * HOUR + 1200, 600, clips, 60), 10 * HOUR + 1234)
     assert.equal(snapStart(10 * HOUR - 630, 600, clips, 60), 10 * HOUR - 600)
     assert.equal(snapStart(5 * HOUR + 160, 600, clips, 60), 5 * HOUR + 300)
-    assert.equal(snapStart(-500, 600, clips, 60), 0)
+    assert.equal(snapStart(-500, 600, clips, 60), -600)
 })
 
 test('the past and the clip on air cannot be edited', () => {

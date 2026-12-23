@@ -2,15 +2,12 @@
 import { computed } from 'vue'
 
 import { dayName } from '../format'
-import { followGaps } from '../gapFiller'
-import { placeOnAir } from '../onAir'
-import { gapsOf, segmentIndexAt, segments } from '../schedule'
+import { segmentIndexAt } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
-import { useSchedule } from '../stores/schedule'
+import { type DayChange, useSchedule } from '../stores/schedule'
 import { TEXTS } from '../texts'
 import { type Block, clipId, inRange, MIN_CLIP_WIDTH, ticks, type TimeRange, toBlocks } from '../timeline'
 import type { Clip, ClipSource } from '../types'
-import type { ClipDraft } from '../useClipDrag'
 import TimelineClip from './TimelineClip.vue'
 
 /** Где подпись линии «сейчас» закрыла бы час на шкале. */
@@ -35,12 +32,14 @@ const props = defineProps<{
     viewWidth: number
     /** Где линия «сейчас», пиксели от начала этого дня. */
     headX: number | null
-    /** Клип этого дня, который тащат. */
-    draft: ClipDraft | null
-    /** Остальные выбранные ролики этого дня, которые едут вместе с ним. */
-    along: readonly Clip[]
+    /** Какими станут дни, если отпустить то, что тащат. */
+    preview: readonly DayChange[]
+    /** Ролики, которые тащат. */
+    dragged: ReadonlySet<string>
+    /** Их копия идёт за указателем, на дорожке пустое место. */
+    lifted: boolean
     /** Куда встанет ролик из «Медиа». */
-    drop: { media: ClipSource; start: number } | null
+    drop: { media: ClipSource; start: number; duration: number } | null
 }>()
 
 const broadcast = useBroadcast()
@@ -60,24 +59,8 @@ const name = computed(() => {
 /** Новая заставка из настроек выйдет только после перезапуска, до него эфир крутит прежнюю. */
 const filler = computed(() => broadcast.airFiller || broadcast.fillerSource)
 
-/** Отрезки дня. Пока клип тащат, он уже стоит на новом месте. */
-const shown = computed(() => {
-    const change = props.draft
-    if (!change && !props.along.length) return schedule.segmentsOf(props.date)
-    const own = schedule.clipsOf(props.date)
-    const dragged = own.find(({ id }) => id === change?.id)
-    const clips =
-        change?.air && dragged
-            ? placeOnAir(own, dragged, change.start)
-            : own.map((clip) =>
-                  clip.id === change?.id
-                      ? { ...clip, start: change.start, duration: change.duration }
-                      : (props.along.find(({ id }) => id === clip.id) ?? clip),
-              )
-    const { dayLength } = broadcast
-
-    return segments(clips, dayLength, followGaps(schedule.fillersOf(props.date), gapsOf(clips, dayLength)))
-})
+/** Отрезки дня. Пока клип тащат, он уже стоит на новом месте. Ролик через полночь рисует только один из дней. */
+const shown = computed(() => schedule.segmentsAfter(props.preview, props.date, { own: true }))
 /** Секунды эфира без долей: чаще пересчитывать незачем. */
 const position = computed(() => {
     const { today, position: seconds } = broadcast
@@ -110,9 +93,9 @@ const marks = computed(() => {
 
 const dropBlock = computed<Block | null>(() => {
     if (!props.drop) return null
-    const { media, start } = props.drop
+    const { media, start, duration } = props.drop
 
-    return { key: 'drop', segment: { ...media, start }, start, duration: media.duration, state: 'future', count: 1 }
+    return { key: 'drop', segment: { ...media, start }, start, duration, state: 'future', count: 1 }
 })
 const hint = computed(() => {
     if (!day.value || day.value.clips.length || props.drop) return ''
@@ -153,8 +136,7 @@ const isRemovable = ({ segment, count, state }: Block) =>
     state === 'now' &&
     segment.kind !== 'filler' &&
     schedule.removeHint(segment as Clip, props.date) === undefined
-const isHeld = ({ segment }: Block) => props.draft !== null && clipId(segment) === props.draft.id
-const isDragged = (block: Block) => isHeld(block) || props.along.some(({ id }) => id === clipId(block.segment))
+const isDragged = ({ segment }: Block) => props.dragged.has(clipId(segment))
 const isLocked = (block: Block) =>
     !schedule.canEdit || (block.segment.kind !== 'filler' && schedule.isLocked(block.segment, props.date))
 </script>
@@ -186,7 +168,7 @@ const isLocked = (block: Block) =>
                 :locked="isLocked(block)"
                 :removable="isRemovable(block)"
                 :dragged="isDragged(block)"
-                :class="{ lifted: isHeld(block) && draft?.lift !== undefined }"
+                :class="{ lifted: lifted && isDragged(block) }"
                 :played="played(block)"
             />
             <TimelineClip

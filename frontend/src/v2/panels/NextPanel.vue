@@ -48,8 +48,8 @@ const todayRows = computed(() =>
 )
 const tomorrowRows = computed(() => {
     const [first, ...rest] = tomorrow.value
-    // Заставка через полночь — один пункт, а не два.
-    const joined = isSameFiller(first, today.value.at(-1))
+    // Ролик и заставка через полночь — один пункт, а не два.
+    const joined = isSameFiller(first, today.value.at(-1)) || (first?.start ?? 0) < 0
 
     return (joined ? rest : tomorrow.value).map((segment) => toRow(segment, segment.start))
 })

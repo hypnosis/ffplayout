@@ -76,10 +76,8 @@ export function useTimelineView(scroller: Ref<HTMLElement | null>) {
         return x >= 0 && x <= width.value
     }
 
-    /** Меняет масштаб так, чтобы `anchor` остался на своём месте экрана. */
-    async function zoom(next: number, anchor: number) {
-        const x = anchor * pixels.value - scrollLeft.value
-
+    /** Меняет масштаб так, чтобы `anchor` оказался в `x` пикселях от края. Без `x` он остаётся на своём месте экрана. */
+    async function zoom(next: number, anchor: number, x = anchor * pixels.value - scrollLeft.value) {
         scale.value = clampScale(next)
         await nextTick()
         scrollTo(anchor * pixels.value - x)

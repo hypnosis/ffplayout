@@ -50,8 +50,11 @@ const channel = computed(() => config.channels[config.i]?.id)
 /** Дни, которые видны на экране: сегодня, завтра и те, что рядом на таймлайне. */
 const visibleDays = computed(() => {
     const { today } = broadcast
+    const { near, lastDate } = schedule
+    // Ролик последней ночи уходит в день, которого на ленте уже нет.
+    const beyond = near.includes(lastDate) ? [shiftDay(lastDate, 1)] : []
 
-    return today ? [...new Set([shiftDay(today, -1), today, shiftDay(today, 1), ...schedule.near])] : []
+    return today ? [...new Set([shiftDay(today, -1), today, shiftDay(today, 1), ...near, ...beyond])] : []
 })
 
 watch(

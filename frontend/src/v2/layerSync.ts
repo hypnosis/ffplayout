@@ -536,6 +536,14 @@ function joinLayers(one: LayersStep | undefined, other: LayersStep | undefined):
     }
 }
 
+/** Последние шаги, не больше `limit`. Правка нескольких дней остаётся или уходит целиком. */
+export function lastSteps(steps: readonly PultStep[], limit: number): PultStep[] {
+    const kept = steps.slice(-limit)
+    const cut = steps.at(-limit - 1)?.group
+
+    return cut === undefined ? kept : kept.filter(({ group }) => group !== cut)
+}
+
 /** Собирает правки в один шаг, а правки разных дней — в шаги с общим номером `group`. */
 export function joinSteps(steps: readonly PultStep[], group: number): PultStep[] {
     const result: PultStep[] = []

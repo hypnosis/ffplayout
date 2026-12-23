@@ -1,8 +1,8 @@
 import { end, isOver, type Layer, layerTime, MIN_LAYER_SECONDS, mostUnder, overlap, type TimeLimits } from './layers.ts'
 import { shiftDay } from './format.ts'
 import type { LayersStep } from './layerSync.ts'
+import { type Days, joinDays } from './midnight.ts'
 import { gapsOf } from './schedule.ts'
-import type { Clip } from './types.ts'
 
 /** Короче миллисекунды — погрешность дробных чисел. */
 const EPSILON = 0.001
@@ -19,11 +19,13 @@ export interface Slot {
     anchor: number
 }
 
-type Days = Readonly<Record<string, { clips: readonly Clip[] }>>
-
-/** Все ролики и заставки подряд. Заставка тянется через полночь, незагруженный день считается пустым. */
-export function slotsOf(days: Days, length: number): Slot[] {
+/**
+ * Все ролики и заставки подряд. Через полночь они тянутся одним куском, незагруженный день считается пустым. Ролик,
+ * который зашёл в день `apart`, делится в полночь: его начало уже вышло, а продолжение меняют отдельно.
+ */
+export function slotsOf(days: Days, length: number, apart?: string): Slot[] {
     const dates = Object.keys(days).sort()
+    const joined = joinDays(days, length, apart)
     const slots: Slot[] = []
     if (!dates.length) return slots
     const last = shiftDay(dates.at(-1)!, 1)
@@ -32,12 +34,16 @@ export function slotsOf(days: Days, length: number): Slot[] {
         const clips = days[date]?.clips ?? []
         const day = layerTime({ date, seconds: 0 })
         const own: Slot[] = [
-            ...clips.map(({ id, start, duration, in: from }) => ({
-                id,
-                start: day + start,
-                end: day + start + duration,
-                anchor: day + start - from,
-            })),
+            ...joined
+                .filter((whole) => whole.date === date)
+                .map(({ clip: { id, start, duration, in: from }, parts }) => ({
+                    id,
+                    start: day + start,
+                    end:
+                        layerTime({ date: parts.at(-1)!.date, seconds: start + duration }) -
+                        (parts.length - 1) * length,
+                    anchor: day + start - from,
+                })),
             ...gapsOf(clips, length).map((gap) => ({
                 id: null,
                 start: day + gap.start,

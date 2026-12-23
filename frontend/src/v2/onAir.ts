@@ -11,8 +11,8 @@ export interface Range {
 }
 
 /**
- * Где может стоять начало ролика, чтобы он шёл в эфире прямо сейчас. Накрывать можно только прошедшее. `null` — сейчас
- * идёт другой ролик или до следующего нет места.
+ * Где может стоять начало ролика, чтобы он шёл в эфире прямо сейчас. Накрывать можно только прошедшее. С минусом —
+ * начался бы вчера. `null` — сейчас идёт другой ролик или до следующего нет места.
  */
 export function airRange(
     clip: Clip,
@@ -22,7 +22,7 @@ export function airRange(
     const others = clips.filter((item) => item.id !== clip.id && end(item) > position + EPSILON)
     if (others.some((item) => item.start <= position)) return null
     const next = Math.min(length, ...others.map(({ start }) => start))
-    const from = Math.max(0, position - clip.duration + MIN_CLIP_SECONDS)
+    const from = position - clip.duration + MIN_CLIP_SECONDS
     const to = Math.min(position, next - clip.duration)
 
     return from <= to ? { from, to } : null

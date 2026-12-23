@@ -5,7 +5,7 @@ import type { Layer } from './layers'
 import { findSlot, snapStart } from './schedule'
 import { useBroadcast } from './stores/broadcast'
 import { useLayers } from './stores/layers'
-import { useSchedule } from './stores/schedule'
+import { type DayChange, useSchedule } from './stores/schedule'
 import { usePultUi } from './stores/ui'
 import { TEXTS } from './texts'
 import { shiftAlong, shiftClips, stageOf } from './tracks'
@@ -19,7 +19,7 @@ export const withMod = (event: MouseEvent | KeyboardEvent) => (isMac ? event.met
 /** Куда встанет всё выбранное, если сдвинуть. */
 export interface GroupPlan {
     shift: number
-    days: { date: string; clips: Clip[] }[]
+    days: DayChange[]
     /** Элементы, которые при этом сдвинутся или изменят длину. */
     layers: Layer[]
     /** Все элементы на новых местах. */
@@ -67,23 +67,19 @@ export function useTogether() {
         schedule.selectClip(null)
     }
 
-    /** Выбранные ролики по дням. */
-    function chosenDays() {
-        const ids = new Set(schedule.selectedClips)
-
-        return Object.values(schedule.days).flatMap(({ date, clips }) => {
-            const group = clips.filter(({ id }) => ids.has(id))
-
-            return group.length ? [{ date, group }] : []
-        })
-    }
-
     /** Можно ли двигать всё выбранное. Если нет, сообщает почему. */
     function check(): boolean {
         const chosen = chosenLayers()
         const { limits } = layers
-        if (!chosenDays().every(({ date, group }) => group.every((clip) => schedule.checkEdit(clip, date))))
-            return false
+        const free = schedule.selectedClips.every((id) => {
+            const date = schedule.dateOf(id)
+
+            return schedule.checkEdit(
+                schedule.clipsOf(date).find((clip) => clip.id === id),
+                date,
+            )
+        })
+        if (!free) return false
         if (!chosen.length) return true
         if (!layers.checkEdit() || !limits) return false
         const stuck = chosen.map((layer) => stageOf(layer, limits.from)).find((stage) => stage !== 'future')
@@ -97,25 +93,22 @@ export function useTogether() {
      * столько же. `null` — кто-то упёрся.
      */
     function planFor(clip: Clip, wanted: number, tolerance?: number): GroupPlan | null {
-        const { dayLength: length } = broadcast
         const date = schedule.dateOf(clip.id)
         const ids = new Set(schedule.selectedClips)
-        const rest = schedule.clipsOf(date).filter(({ id }) => !ids.has(id))
+        // Время всех роликов — от начала дня, где тот, за который взялись.
+        const line = schedule.lineOf(date)
+        const rest = line.filter(({ id }) => !ids.has(id))
+        const { from, length } = schedule.limitsOf(date)
+        const before = schedule.horizonEnd(date)
         const target = tolerance === undefined ? wanted : snapStart(wanted, clip.duration, rest, tolerance)
-        const start = findSlot(target, clip.duration, rest, { from: schedule.earliest(date), length })
+        const start = findSlot(target, clip.duration, rest, { from, length, before })
         if (start === null) return null
         const shift = start - clip.start
-        const days: GroupPlan['days'] = []
-
-        for (const day of chosenDays()) {
-            const from = schedule.earliest(day.date)
-            const clips = shiftClips(day.group, shift, schedule.clipsOf(day.date), { from, length })
-            if (!clips) return null
-            const moved = new Map(clips.map((item) => [item.id, item]))
-
-            days.push({ date: day.date, clips: schedule.clipsOf(day.date).map((item) => moved.get(item.id) ?? item) })
-        }
-        const slots = slotsOf(schedule.days, length)
+        const group = line.filter(({ id }) => ids.has(id))
+        const shifted = shiftClips(group, shift, line, { from, length })
+        if (!shifted || shifted.some((item) => item.start >= before)) return null
+        const days = schedule.cut([...rest, ...shifted], date, line)
+        const slots = slotsOf(schedule.days, broadcast.dayLength)
         // Элементы над выбранными роликами едут за ними сами.
         const free = chosenLayers().filter((layer) => !ids.has(slotOf(layer, slots)?.id ?? ''))
         const followed = schedule.followed(days, { layers: layers.shown.filter((layer) => !free.includes(layer)) })

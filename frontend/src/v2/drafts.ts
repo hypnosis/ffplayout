@@ -1,3 +1,4 @@
+import type { DayLink } from './dayLink.ts'
 import { followGaps } from './gapFiller.ts'
 import type { LayerChange, LayersStep } from './layerSync.ts'
 import type { SyncState } from './playlistSync.ts'
@@ -12,6 +13,13 @@ export interface Draft extends SyncState {
     channelName: string
     /** Правки элементов, которые поехали за роликами и ждут записи дня. */
     follows?: LayersStep['layers']
+    /** Правка изменила и другие дни. */
+    link?: DayLink | null
+    /**
+     * Отпечаток дня, который пишется перед этим и своего черновика не имеет. На сервере другой список — эта правка не
+     * нужна.
+     */
+    needs?: string | null
     savedAt: number
 }
 
