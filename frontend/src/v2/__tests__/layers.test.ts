@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+    copySpot,
+    cropToSpan,
     firstSpot,
     isCrowded,
     type Layer,
@@ -15,6 +17,7 @@ import {
     overlayFolder,
     placeSpan,
     resizeLayer,
+    roomAt,
     shiftLayers,
     spotAt,
     stretchTo,
@@ -115,6 +118,51 @@ test('группа сохраняет расстояние, а вместе с �
         [210, 2],
     ])
     assert.equal(shiftLayers(group, { shift: 80, rows: 0 }, layers, tracks, limits), null)
+})
+
+const spans = [
+    { from: 0, to: 200 },
+    { from: 201, to: 260 },
+    { from: 260, to: 600 },
+]
+
+test('элемент не ставится и не растягивается через границу ролика', () => {
+    assert.equal(spotAt([], 1, 198, limits, spans), 195)
+    assert.deepEqual(placeSpan([], { track: 1, start: 190 }, limits, spans), { start: 190, duration: 10 })
+    assert.equal(roomAt([], 1, 200, limits, spans), null)
+    assert.equal(firstSpot([layer(1, 50, 150)], 1, limits, spans), 201)
+    assert.equal(resizeLayer(layer(1, 100, 30), 'end', 400, [], limits, { spans }).duration, 100)
+    assert.equal(resizeLayer(layer(1, 220, 30), 'start', 100, [], limits, { spans }).start, 201)
+})
+
+test('край прилипает к границе ролика, но не к соседнему элементу', () => {
+    const borders = { spans, tolerance: 8 }
+    const layers = [layer(1, 100, 30), layer(2, 140, 10)]
+    const to = (shift: number) => starts(moveLayers([layers[0]!], { shift, rows: 0 }, layers, tracks, limits, borders))
+
+    assert.equal(resizeLayer(layer(3, 100, 30), 'end', 194, [], limits, borders).duration, 100)
+    assert.deepEqual(to(65), [[170, 1]])
+    assert.deepEqual(to(-3), [[97, 1]])
+    assert.deepEqual(to(80), [[170, 1]])
+})
+
+test('старый элемент через границу обрезается при первой правке', () => {
+    const old = layer(1, 150, 80)
+
+    assert.deepEqual(cropToSpan(old, spans), { ...old, duration: 50 })
+    assert.deepEqual(moveLayers([old], { shift: -10, rows: 0 }, [old], tracks, limits, { spans }), [
+        { ...old, start: 140, duration: 50 },
+    ])
+})
+
+test('копия встаёт следом, потом в начало следующего ролика, а занято — дальше', () => {
+    const at = (own: Layer, ...others: Layer[]) => copySpot(own, [own, ...others], limits, spans)
+
+    assert.deepEqual(at(layer(1, 100, 30)), { start: 130, duration: 30 })
+    assert.deepEqual(at(layer(1, 180, 20)), { start: 201, duration: 20 })
+    assert.deepEqual(at(layer(1, 100, 100)), { start: 201, duration: 59 })
+    assert.deepEqual(at(layer(1, 100, 30), layer(2, 140, 20)), { start: 160, duration: 30 })
+    assert.equal(at(layer(1, 580, 20)), null)
 })
 
 test('после смены типа прежний текст возвращается', () => {

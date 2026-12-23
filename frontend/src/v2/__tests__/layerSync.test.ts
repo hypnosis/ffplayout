@@ -30,6 +30,7 @@ import {
     scheduleCommand,
     settleForeign,
     stampChanges,
+    switchLayers,
     takeChanges,
     taskFor,
 } from '../layerSync.ts'
@@ -358,6 +359,30 @@ test('отменить нельзя: место занято или слой у�
     assert.equal(typeof revertLayers([layer(1, 300), layer(2, 130)], moved, 129), 'object')
     // Удалённый слой вернуть можно, даже если его время кончилось, пока плашка была на экране.
     assert.deepEqual(revertLayers([], diffLayers([layer(1)], []), 500), [layer(1)])
+})
+
+test('после «Следующий» отмена возвращает будущее, показанный кусок остаётся', () => {
+    // Элемент уехал с 300 на 100, на 110 передумали. Другой оборвали на 100, а он шёл бы до 125.
+    const before = [layer(1, 300), layer(2, 95, { track: 2 }), layer(3, 200)]
+    const after = [layer(1, 100), layer(2, 95, { track: 2, duration: 5 })]
+    const undone = switchLayers(after, diffLayers(before, after), 110, () => 9) as Layer[]
+    let id = 20
+
+    assert.equal(Array.isArray(undone), true)
+    assert.deepEqual(
+        undone.map((item) => [item.id, item.start, item.duration]).sort((a, b) => a[1]! - b[1]!),
+        [
+            [9, 95, 5],
+            [9, 100, 10],
+            [2, 110, 15],
+            [3, 200, 30],
+            [1, 300, 30],
+        ],
+    )
+    assert.equal(
+        switchLayers([...after, layer(7, 310)], diffLayers(before, after), 110, () => id++),
+        'busy',
+    )
 })
 
 test('сдвиг ролика вместе со слоями — один шаг', () => {
