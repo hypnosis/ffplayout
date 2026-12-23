@@ -9,6 +9,8 @@ export const NEW_LAYER_SECONDS = 30
 /** Шаг, с которым слой ставят и протягивают. */
 export const PLACE_STEP = 5
 export const MAX_NAME_LENGTH = 60
+/** Во скольких роликах в каждую сторону ищем свободное место для элемента, который тащат. */
+const NEAR_SPANS = 6
 export const MAX_TEXT_LENGTH = 60
 /** Столько элементов сервер показывает одновременно. */
 export const MAX_SHOWN = 32
@@ -129,7 +131,7 @@ export interface PlacedPicture {
 
 // Время
 
-const end = ({ start, duration }: Pick<Layer, 'start' | 'duration'>) => start + duration
+export const end = ({ start, duration }: Pick<Layer, 'start' | 'duration'>) => start + duration
 
 /** Время места на ленте. Времена разных дней можно сравнивать и вычитать. */
 export function layerTime({ date, seconds }: RibbonPoint) {
@@ -253,22 +255,61 @@ export const mainTrackName = (name: string | null) => name || MAIN_NAME
 const on = (layers: readonly Layer[], track: number) => layers.filter((layer) => layer.track === track)
 const clamp = (value: number, from: number, to: number) => Math.min(to, Math.max(from, value))
 
-/** Свободный отрезок дорожки вокруг `time`. `null` — там стоит слой. */
-export function roomAt(layers: readonly Layer[], track: number, time: number, limits: TimeLimits): TimeLimits | null {
-    const row = on(layers, track)
+/** Границы роликов для элементов. Пустой список — границ нет. */
+export type Spans = readonly TimeLimits[]
 
-    if (time < limits.from || time >= limits.to) return null
+/** Ролик, над которым это время. На стыке роликов с долями секунды — следующий, после всех границ нет. */
+const spanAt = (spans: Spans, time: number): TimeLimits =>
+    spans.find(({ to }) => time < to) ?? { from: -Infinity, to: Infinity }
+
+/** Ролик элемента: стоит через границу — тот, где его больше. */
+function spanOf(layer: Layer, spans: Spans): TimeLimits {
+    const size = ({ from, to }: TimeLimits) => Math.min(end(layer), to) - Math.max(layer.start, from)
+    const [best] = spans.filter((span) => size(span) > 0).sort((a, b) => size(b) - size(a))
+
+    return best ?? { from: -Infinity, to: Infinity }
+}
+
+/** Элемент, обрезанный по границе своего ролика. */
+export function cropToSpan(layer: Layer, spans: Spans): Layer {
+    const { from, to } = spanOf(layer, spans)
+    const start = Math.max(layer.start, from)
+    const duration = Math.min(end(layer), to) - start
+
+    return duration === layer.duration || duration < MIN_LAYER_SECONDS ? layer : { ...layer, start, duration }
+}
+
+/** Свободный отрезок дорожки вокруг `time` в границах ролика. `null` — там стоит слой. */
+export function roomAt(
+    layers: readonly Layer[],
+    track: number,
+    time: number,
+    limits: TimeLimits,
+    spans: Spans = [],
+): TimeLimits | null {
+    const row = on(layers, track)
+    const span = spanAt(spans, time)
+
+    if (time < limits.from || time >= limits.to || time < span.from) return null
     if (row.some((layer) => layer.start <= time && end(layer) > time)) return null
     return {
-        from: Math.max(limits.from, ...row.filter((layer) => end(layer) <= time).map(end)),
-        to: Math.min(limits.to, ...row.filter(({ start }) => start > time).map(({ start }) => start)),
+        from: Math.max(limits.from, span.from, ...row.filter((layer) => end(layer) <= time).map(end)),
+        to: Math.min(limits.to, span.to, ...row.filter(({ start }) => start > time).map(({ start }) => start)),
     }
 }
 
 /** Куда встанет слой, если нажать на `time`. `null` — ставить нельзя. */
-export function spotAt(layers: readonly Layer[], track: number, time: number, limits: TimeLimits): number | null {
-    const start = Math.min(Math.round(time / PLACE_STEP) * PLACE_STEP, limits.to - MIN_LAYER_SECONDS)
-    const room = roomAt(layers, track, start, limits)
+export function spotAt(
+    layers: readonly Layer[],
+    track: number,
+    time: number,
+    limits: TimeLimits,
+    spans: Spans = [],
+): number | null {
+    const { from, to } = spanAt(spans, time)
+    const step = Math.round(time / PLACE_STEP) * PLACE_STEP
+    const start = Math.max(from, Math.min(step, to - MIN_LAYER_SECONDS, limits.to - MIN_LAYER_SECONDS))
+    const room = roomAt(layers, track, start, limits, spans)
 
     return room && room.to - start >= MIN_LAYER_SECONDS ? start : null
 }
@@ -285,46 +326,69 @@ export function stretchTo(anchor: number, time: number, room: TimeLimits): { sta
 }
 
 /** Первое свободное место дорожки, `null` — его нет. */
-export function firstSpot(layers: readonly Layer[], track: number, limits: TimeLimits): number | null {
+export function firstSpot(
+    layers: readonly Layer[],
+    track: number,
+    limits: TimeLimits,
+    spans: Spans = [],
+): number | null {
     const up = (time: number) => Math.ceil(time / PLACE_STEP) * PLACE_STEP
-    const candidates = [limits.from, ...on(layers, track).map(end)].map(up).sort((a, b) => a - b)
+    const candidates = [
+        ...[limits.from, ...on(layers, track).map(end)].map(up),
+        ...spans.map(({ from }) => from).filter((from) => from >= limits.from),
+    ].sort((a, b) => a - b)
 
     for (const start of candidates) {
-        const room = roomAt(layers, track, start, limits)
+        const room = roomAt(layers, track, start, limits, spans)
         if (room && room.to - start >= MIN_LAYER_SECONDS) return start
     }
     return null
 }
 
 /** Отрезок нового слоя: длина из выбранного места, но не дальше соседа. */
-export function placeSpan(layers: readonly Layer[], { track, start, end: until }: LayerPlace, limits: TimeLimits) {
-    const room = roomAt(layers, track, start, limits)
+export function placeSpan(
+    layers: readonly Layer[],
+    { track, start, end: until }: LayerPlace,
+    limits: TimeLimits,
+    spans: Spans = [],
+) {
+    const room = roomAt(layers, track, start, limits, spans)
     const finish = Math.min(until ?? start + NEW_LAYER_SECONDS, room?.to ?? start)
 
     return room && finish - start >= MIN_LAYER_SECONDS ? { start, duration: finish - start } : null
 }
 
-/** Слой, у которого край `edge` поставили на `wanted`. У идущего слоя меняется только конец. */
+export interface Borders {
+    spans?: Spans
+    /** Ближе стольких секунд элемент прилипает к границе ролика. */
+    tolerance?: number
+}
+
+/** Слой, у которого край `edge` поставили на `wanted`, в границах ролика. У идущего слоя меняется только конец. */
 export function resizeLayer(
-    layer: Layer,
+    own: Layer,
     edge: 'start' | 'end',
     wanted: number,
     layers: readonly Layer[],
     limits: TimeLimits,
+    { spans = [], tolerance = 0 }: Borders = {},
 ): Layer {
+    const layer = cropToSpan(own, spans)
+    const span = spanOf(layer, spans)
+    const border = edge === 'start' ? span.from : span.to
     const row = on(layers, layer.track).filter(({ id }) => id !== layer.id)
     const finish = end(layer)
-    const time = Math.round(wanted)
+    const time = Math.abs(wanted - border) <= tolerance ? border : Math.round(wanted)
 
     if (edge === 'start') {
         if (layer.start < limits.from) return layer
-        const from = Math.max(limits.from, ...row.filter((item) => end(item) <= layer.start).map(end))
+        const from = Math.max(limits.from, span.from, ...row.filter((item) => end(item) <= layer.start).map(end))
         const start = Math.ceil(clamp(time, from, finish - MIN_LAYER_SECONDS))
 
         return { ...layer, start, duration: finish - start }
     }
     if (finish <= limits.from) return layer
-    const to = Math.min(limits.to, ...row.filter(({ start }) => start >= finish).map(({ start }) => start))
+    const to = Math.min(limits.to, span.to, ...row.filter(({ start }) => start >= finish).map(({ start }) => start))
     const from = Math.ceil(Math.max(layer.start, limits.from)) + MIN_LAYER_SECONDS
 
     // Идущему слою могло остаться меньше пяти секунд: укоротить его уже нельзя, продлить можно.
@@ -338,27 +402,63 @@ export interface LayerMove {
     rows: number
 }
 
-/** Слои группы на новых местах. `null` — место занято или за пределами. */
+/** Слои группы на новых местах. `null` — место занято, за пределами или через границу ролика. */
 export function shiftLayers(
     group: readonly Layer[],
     { shift, rows }: LayerMove,
     layers: readonly Layer[],
     tracks: readonly Track[],
     limits: TimeLimits,
+    spans: Spans = [],
 ): Layer[] | null {
     const moving = new Set(group.map(({ id }) => id))
     const rest = layers.filter(({ id }) => !moving.has(id))
+    const crosses = (layer: Layer) => {
+        const { from, to } = spanAt(spans, layer.start)
+
+        return layer.start < from || end(layer) > to
+    }
     const result: Layer[] = []
 
     for (const layer of group) {
         const track = tracks[tracks.findIndex(({ id }) => id === layer.track) - rows]
         const moved = { ...layer, start: layer.start + shift, track: track?.id ?? 0, name: track?.name ?? '' }
 
-        if (!track || moved.start < limits.from || end(moved) > limits.to) return null
+        if (!track || moved.start < limits.from || end(moved) > limits.to || crosses(moved)) return null
         if (on(rest, moved.track).some((item) => item.start < end(moved) && end(item) > moved.start)) return null
         result.push(moved)
     }
     return result
+}
+
+/** Ролики вокруг этого времени: место рядом ищем только в них. */
+function spansNear(spans: Spans, time: number) {
+    const index = spans.findIndex(({ to }) => to > time)
+
+    return spans.slice(Math.max(0, index - NEAR_SPANS), index + NEAR_SPANS + 1)
+}
+
+/**
+ * Место копии: сразу следом на том же слое, ролик кончился — в начале следующего, а если занято — ближайшее свободное
+ * дальше. Копия длиннее ролика обрезается по нему. `null` — места нет.
+ */
+export function copySpot(
+    layer: Layer,
+    layers: readonly Layer[],
+    limits: TimeLimits,
+    spans: Spans = [],
+): Pick<Layer, 'start' | 'duration'> | null {
+    const first = Math.ceil(Math.max(end(layer), limits.from))
+    const starts = [first, ...on(layers, layer.track).map(end), ...spans.map(({ from }) => from)]
+
+    for (const start of starts.filter((time) => time >= first).sort((a, b) => a - b)) {
+        const span = spanAt(spans, start)
+        const duration = Math.min(layer.duration, span.to - span.from)
+        const room = roomAt(layers, layer.track, start, limits, spans)
+
+        if (room && duration >= MIN_LAYER_SECONDS && room.to - start >= duration) return { start, duration }
+    }
+    return null
 }
 
 /**
@@ -366,13 +466,15 @@ export function shiftLayers(
  * остаются на своих дорожках. `null` — места нет нигде.
  */
 export function moveLayers(
-    group: readonly Layer[],
+    whole: readonly Layer[],
     { shift, rows }: LayerMove,
     layers: readonly Layer[],
     tracks: readonly Track[],
     limits: TimeLimits,
+    { spans = [], tolerance = 0 }: Borders = {},
 ): Layer[] | null {
-    if (!group.length) return null
+    if (!whole.length) return null
+    const group = whole.map((layer) => cropToSpan(layer, spans))
     const indexes = group.map((layer) => tracks.findIndex(({ id }) => id === layer.track))
     const allowed = clamp(rows, Math.max(...indexes) - tracks.length + 1, Math.min(...indexes))
     const moving = new Set(group.map(({ id }) => id))
@@ -380,6 +482,11 @@ export function moveLayers(
     const first = Math.ceil(limits.from) - Math.min(...group.map(({ start }) => start))
     const last = limits.to - Math.max(...group.map(end))
     const wanted = clamp(Math.round(shift), first, last)
+    const borders = group.flatMap((layer) =>
+        spansNear(spans, layer.start + wanted).flatMap(({ from, to }) => [from - layer.start, to - end(layer)]),
+    )
+    const byDistance = (a: number, b: number) => Math.abs(a - wanted) - Math.abs(b - wanted)
+    const [sticky = wanted] = borders.filter((edge) => Math.abs(edge - wanted) <= tolerance).sort(byDistance)
     const nearest = (height: number) => {
         const rowOf = (layer: Layer) => tracks[tracks.findIndex(({ id }) => id === layer.track) - height]?.id
         const edges = group.flatMap((layer) =>
@@ -388,8 +495,8 @@ export function moveLayers(
                 .flatMap((item) => [end(item) - layer.start, item.start - end(layer)]),
         )
 
-        for (const next of [wanted, ...edges].sort((a, b) => Math.abs(a - wanted) - Math.abs(b - wanted))) {
-            const moved = shiftLayers(group, { shift: next, rows: height }, layers, tracks, limits)
+        for (const next of [sticky, ...[wanted, ...edges, ...borders].sort(byDistance)]) {
+            const moved = shiftLayers(group, { shift: next, rows: height }, layers, tracks, limits, spans)
             if (moved) return moved
         }
         return null

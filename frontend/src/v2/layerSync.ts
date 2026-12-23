@@ -1,5 +1,6 @@
 import {
     type Appointment,
+    end,
     isCrowded,
     isOver,
     isOwn,
@@ -73,6 +74,11 @@ export interface LayersStep {
     tracks?: { before: Track[]; after: Track[] }
     mainName?: { before: string | null; after: string | null }
 }
+
+/**
+ * Как возвращать элементы: сами по себе, вместе с роликами дня, с роликом в эфире или после «Следующий» и «Предыдущий».
+ */
+export type RevertMode = 'layers' | 'day' | 'air' | 'jump'
 
 /** Одно действие человека: правка дня, слоёв или того и другого сразу. */
 export interface PultStep {
@@ -342,6 +348,12 @@ export interface SweepOptions {
 }
 
 export const newLayerId = () => Date.now() * 1000 + Math.floor(Math.random() * 1000)
+/** Номера для нескольких новых слоёв сразу: случайные могли бы совпасть. */
+export function newLayerIds(): () => number {
+    let next = newLayerId()
+
+    return () => next++
+}
 
 /** Слои пульта, которые пора убрать: давно прошли или остались без показа после сбоя. */
 export function expiredLayers(records: readonly LayerRecord[], { now, clock, dayStart, skip }: SweepOptions): number[] {
@@ -391,12 +403,14 @@ export function diffLayers(before: readonly Layer[], after: readonly Layer[]): L
 
 /**
  * Слои после отмены. Остальные слои не меняются. `aired` — слой уже вышел, и переставлять его поздно, `busy` — его
- * место занято, `crowded` — одновременно вышло бы слишком много.
+ * место занято, `crowded` — одновременно вышло бы слишком много. `onAir` — элементы ехали за роликом в эфире, и можно ли
+ * его вернуть, уже решило расписание.
  */
 export function revertLayers(
     layers: readonly Layer[],
     changes: LayersStep['layers'],
     now: number,
+    { onAir = false } = {},
 ): Layer[] | 'aired' | 'busy' | 'crowded' {
     const ids = new Set(changes.map(({ id }) => id))
     const rest = layers.filter(({ id }) => !ids.has(id))
@@ -409,7 +423,7 @@ export function revertLayers(
         const moved = layer && (layer.start !== before.start || layer.duration !== before.duration)
         const row = rest.filter(({ track }) => track === before.track)
 
-        if (moved && (isOver(layer, now) || isOver(before, now))) return 'aired'
+        if (moved && !onAir && (isOver(layer, now) || isOver(before, now))) return 'aired'
         if (row.some((item) => item.start < before.start + before.duration && !isOver(item, before.start))) {
             return 'busy'
         }
@@ -419,6 +433,50 @@ export function revertLayers(
     const next = [...rest, ...returned]
 
     return isCrowded(next, layers, ids) ? 'crowded' : next
+}
+
+/**
+ * То же для шага «поставили ролик под LIVE»: меняется только будущее. Что элемент уже показал к `at`, остаётся на слое
+ * отдельным элементом с новым номером из `newId`.
+ */
+export function switchLayers(
+    layers: readonly Layer[],
+    changes: LayersStep['layers'],
+    at: number,
+    newId: () => number,
+): Layer[] | 'busy' {
+    const time = Math.ceil(at)
+    const ids = new Set(changes.map(({ id }) => id))
+    const rest = layers.filter(({ id }) => !ids.has(id))
+    const current = byId(layers)
+    const shown: Layer[] = []
+    const future: Layer[] = []
+
+    for (const { id, before } of changes) {
+        const layer = current.get(id)
+        const returns = before && end(before) > time
+        const started = layer && layer.start < time
+
+        if (returns) {
+            const start = Math.max(before.start, time)
+
+            // Элемент шёл и продолжает идти: делить его не на что.
+            if (started && end(layer) >= time && layer.start === before.start) {
+                future.push({ ...before, name: layer.name })
+                continue
+            }
+            future.push({ ...before, start, duration: end(before) - start })
+        }
+        if (started) {
+            shown.push({ ...layer, id: returns ? newId() : id, duration: Math.min(end(layer), time) - layer.start })
+        }
+    }
+    const taken = [...rest, ...shown]
+    const busy = future.some((layer) =>
+        taken.some((item) => item.track === layer.track && item.start < end(layer) && end(item) > layer.start),
+    )
+
+    return busy ? 'busy' : [...taken, ...future]
 }
 
 /** Шаг, который вернёт слои из того, к чему ведёт `step`, обратно к тому, что есть сейчас. */

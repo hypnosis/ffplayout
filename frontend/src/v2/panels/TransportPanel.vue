@@ -3,10 +3,12 @@ import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
 
 import PultIcon from '../PultIcon.vue'
 import { useBroadcast } from '../stores/broadcast'
+import { useSchedule } from '../stores/schedule'
 import { usePultUi } from '../stores/ui'
 import { TEXTS } from '../texts'
 
 const broadcast = useBroadcast()
+const schedule = useSchedule()
 const ui = usePultUi()
 const asking = ref(false)
 const lock = useTemplateRef('lock')
@@ -24,6 +26,7 @@ const blocked = computed(
         !broadcast.online ||
         !broadcast.canControl ||
         broadcast.busy !== null ||
+        schedule.jumping ||
         broadcast.running === null,
 )
 const hint = computed(() => {
@@ -88,8 +91,8 @@ watch(
                 type="button"
                 aria-label="Предыдущий ролик"
                 :title="hint ?? 'Предыдущий'"
-                :disabled="blocked || !broadcast.canBack"
-                @click="broadcast.back()"
+                :disabled="blocked || !schedule.canJump('back')"
+                @click="schedule.jump('back')"
             >
                 <PultIcon name="previous" />
             </button>
@@ -107,8 +110,8 @@ watch(
                 type="button"
                 aria-label="Следующий ролик"
                 :title="hint ?? 'Следующий'"
-                :disabled="blocked || !broadcast.canNext"
-                @click="broadcast.next()"
+                :disabled="blocked || !schedule.canJump('next')"
+                @click="schedule.jump('next')"
             >
                 <PultIcon name="next" />
             </button>

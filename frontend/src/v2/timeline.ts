@@ -7,6 +7,8 @@ export const MAX_SCALE = 7200
 export const DEFAULT_SCALE = 88
 /** Уже этого клип не рисуем: несколько таких подряд показываем одной полосой. */
 export const MIN_CLIP_WIDTH = 8
+/** Ближе стольких пикселей ролик или элемент прилипает к соседнему краю. */
+export const SNAP_PIXELS = 8
 
 const HOUR = 3600
 const MIN_TICK_WIDTH = 58

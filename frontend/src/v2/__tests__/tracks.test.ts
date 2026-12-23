@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import { type Layer, layerTime, textLook } from '../layers.ts'
 import { edgeDepth } from '../timeline.ts'
-import { binLeft, nearestRow, placeAfterLive, shiftAlong, shiftClips, stageOf, timeToX, xToTime } from '../tracks.ts'
+import { nearestRow, placeAfterLive, shiftAlong, shiftClips, stageOf, timeToX, toolsLeft, xToTime } from '../tracks.ts'
 import type { Clip } from '../types.ts'
 
 const limits = { from: 50, to: 600 }
@@ -57,11 +57,11 @@ test('под указателем полоса, а мимо всех — бли�
     assert.equal(nearestRow(10, []), -1)
 })
 
-test('урна внутри длинного элемента, рядом с коротким и всегда на экране', () => {
-    assert.equal(binLeft({ left: 100, width: 100 }, 1000), 156)
-    assert.equal(binLeft({ left: 100, width: 5000 }, 1000), 956)
-    assert.equal(binLeft({ left: 100, width: 10 }, 1000), 114)
-    assert.equal(binLeft({ left: 980, width: 10 }, 1000), 950)
+test('кнопки внутри длинного элемента, рядом с коротким и всегда на экране', () => {
+    assert.equal(toolsLeft({ left: 100, width: 110 }, 1000), 136)
+    assert.equal(toolsLeft({ left: 100, width: 5000 }, 1000), 926)
+    assert.equal(toolsLeft({ left: 100, width: 10 }, 1000), 114)
+    assert.equal(toolsLeft({ left: 980, width: 10 }, 1000), 920)
 })
 
 test('место начинается за LIVE, если LIVE успел уйти', () => {

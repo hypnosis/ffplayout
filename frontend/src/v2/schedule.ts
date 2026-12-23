@@ -31,7 +31,7 @@ const LIVE_SOURCE = /^(rtmps?|rtp|rtsp|srt|udp|tcp|rist):\/\//i
 
 let lastId = 0
 
-const nextId = () => `clip-${++lastId}`
+export const nextId = () => `clip-${++lastId}`
 const roundMs = (seconds: number) => Math.round(seconds * 1000) / 1000
 const end = (segment: Segment) => segment.start + segment.duration
 
@@ -300,18 +300,6 @@ export function segmentIndexAt(list: readonly Segment[], position: number) {
     return list.findIndex((item) => position >= item.start && position < end(item))
 }
 
-/**
- * Есть ли отрезок до и после текущего. Общая заставка в хвосте дня не в счёт: для сервера это не элемент списка. Повторы
- * своей заставки сервер переключает как один ролик.
- */
-export function neighboursAt(list: readonly Segment[], position: number) {
-    const index = segmentIndexAt(list, position)
-    const tail = list.at(-1)
-    const last = list.length - (tail?.kind === 'filler' && !tail.own ? 2 : 1)
-
-    return { back: index > 0, next: index >= 0 && index < last }
-}
-
 export interface SlotOptions {
     /** Раньше этого времени ставить нельзя: там прошлое или ролик в эфире. */
     from: number
@@ -368,15 +356,15 @@ export function snapStep(tolerance: number) {
     return SNAP_STEPS.find((seconds) => seconds <= tolerance * 10) ?? SNAP_STEPS.at(-1)!
 }
 
-/** Притягивает к краям соседей, а если они дальше `tolerance` секунд — к ровному времени. */
+/** Притягивает к краям соседей, а если они дальше `tolerance` секунд — к ровному времени с шагом `step`. */
 export function snapStart(
     wanted: number,
     duration: number,
     clips: readonly Clip[],
     tolerance: number,
     ignoreId?: string,
+    step = snapStep(tolerance),
 ) {
-    const step = snapStep(tolerance)
     let best = Math.round(wanted / step) * step
     let distance = tolerance
 
@@ -429,7 +417,7 @@ export interface HistoryStep {
     clips: Clip[]
     fillers: GapFiller[]
     /** Шаг изменил то, что в эфире: как и у каких роликов. Пока это в эфире, шаг можно вернуть. `redo` — это возврат. */
-    air?: { action: 'remove' | 'trim' | 'play'; ids: string[]; redo?: boolean }
+    air?: { action: 'remove' | 'trim' | 'play' | 'jump'; ids: string[]; redo?: boolean }
 }
 
 /** Шаг, который вернёт день из того, к чему ведёт `step`, обратно к `now`. */
@@ -459,7 +447,7 @@ export function airOfStep({ clips, air }: HistoryStep, now: readonly Clip[], pos
 /** Надо ли спросить перед шагом, который меняет эфир. `shifted` — эфир идёт со сдвигом и прыгнет на другое место. */
 export function asksOnAir({ air }: HistoryStep, shifted: boolean) {
     if (air?.action === 'remove') return air.redo === true
-    return air?.action === 'play' || shifted
+    return air?.action === 'play' || air?.action === 'jump' || shifted
 }
 
 export interface RevertOptions {

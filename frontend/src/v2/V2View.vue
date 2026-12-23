@@ -49,7 +49,7 @@ const channel = computed(() => config.channels[config.i]?.id)
 const visibleDays = computed(() => {
     const { today } = broadcast
 
-    return today ? [...new Set([today, shiftDay(today, 1), ...schedule.near])] : []
+    return today ? [...new Set([shiftDay(today, -1), today, shiftDay(today, 1), ...schedule.near])] : []
 })
 
 watch(

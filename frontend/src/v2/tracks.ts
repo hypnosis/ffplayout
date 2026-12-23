@@ -7,18 +7,18 @@ import {
     PLACE_STEP,
     shiftLayers,
 } from './layers.ts'
-import type { TimeLimits, Track } from './layers.ts'
+import type { Spans, TimeLimits, Track } from './layers.ts'
 import { pointToX, type Ribbon, xToPoint } from './timeline.ts'
 import type { Clip } from './types.ts'
 
 /** Короче миллисекунды — погрешность дробных чисел, а не наложение. */
 const EPSILON = 0.001
-/** Уже этого элемента урна внутрь не помещается. */
-const BIN_ROOM = 74
+/** Уже этого элемента кнопки «Дублировать» и «Удалить» внутрь не помещаются. */
+const TOOLS_ROOM = 104
 /** От правого края элемента: там ручка, за которую его тянут. */
-const BIN_INSIDE = 44
-const BIN_BESIDE = 4
-const BIN_WIDTH = 30
+const TOOLS_INSIDE = 74
+const TOOLS_BESIDE = 4
+const TOOLS_WIDTH = 60
 
 /** Место времени элемента на ленте, пиксели от её начала. */
 export const timeToX = (time: number, ribbon: Ribbon) => pointToX(layerPoint(time), ribbon)
@@ -48,12 +48,12 @@ export function nearestRow(y: number, rows: readonly { top: number; bottom: numb
     return best
 }
 
-/** Где урна выбранного элемента: внутри, а у короткого рядом. `viewRight` — правый край экрана на ленте. */
-export function binLeft({ left, width }: { left: number; width: number }, viewRight: number) {
+/** Где кнопки выбранного элемента: внутри, а у короткого рядом. `viewRight` — правый край экрана на ленте. */
+export function toolsLeft({ left, width }: { left: number; width: number }, viewRight: number) {
     const right = left + width
 
-    if (width >= BIN_ROOM) return Math.max(left + BIN_BESIDE, Math.min(right, viewRight) - BIN_INSIDE)
-    return right + BIN_WIDTH < viewRight ? right + BIN_BESIDE : left - BIN_WIDTH
+    if (width >= TOOLS_ROOM) return Math.max(left + TOOLS_BESIDE, Math.min(right, viewRight) - TOOLS_INSIDE)
+    return right + TOOLS_WIDTH < viewRight ? right + TOOLS_BESIDE : left - TOOLS_WIDTH
 }
 
 /** Пока выбирали в меню, LIVE мог уйти дальше начала места: тогда оно начинается сразу за LIVE. */
@@ -94,7 +94,8 @@ export function shiftAlong(
     layers: readonly Layer[],
     tracks: readonly Track[],
     limits: TimeLimits,
+    spans: Spans = [],
 ): Layer[] | null {
     if (group.some((layer) => stageOf(layer, limits.from) !== 'future')) return null
-    return shiftLayers(group, { shift: Math.round(shift), rows: 0 }, layers, tracks, limits)
+    return shiftLayers(group, { shift: Math.round(shift), rows: 0 }, layers, tracks, limits, spans)
 }

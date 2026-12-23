@@ -113,7 +113,7 @@ export interface NavigationResult {
     shifted_seconds?: number
 }
 
-export function navigate(channel: number, control: 'next' | 'back' | 'reset') {
+export function navigate(channel: number, control: 'reset') {
     return send<NavigationResult>('POST', `/api/control/${channel}/playout`, { control })
 }
 

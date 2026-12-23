@@ -9,7 +9,7 @@ import * as api from '../api'
 import { createServerClock } from '../clock'
 import { fillerOnAir, isFrom } from '../filler'
 import { shiftDay } from '../format'
-import { DAY_SECONDS, displayName, type AirDays, neighboursAt, onAirNow, relativeSource, segments } from '../schedule'
+import { DAY_SECONDS, displayName, type AirDays, onAirNow, relativeSource } from '../schedule'
 import type { AudioLevel, BroadcastStatus, OnAir, SystemStats } from '../types'
 import { useSchedule } from './schedule'
 import { usePultUi } from './ui'
@@ -67,7 +67,7 @@ export const useBroadcast = defineStore('pult-broadcast', {
         clockOffset: null as number | null,
         system: null as SystemStats | null,
         /** Выполняется команда: кнопки эфира заблокированы. */
-        busy: null as null | 'start' | 'stop' | 'next' | 'back' | 'reset',
+        busy: null as null | 'start' | 'stop' | 'reset',
         volume: null as number | null,
         /** Прежняя заставка, с которой эфир идёт до перезапуска. Пусто — в эфире та же, что в настройках. */
         airFiller: '',
@@ -178,22 +178,6 @@ export const useBroadcast = defineStore('pult-broadcast', {
             if (since === null || this.serverTime === null || this.position === null) return null
 
             return this.position - Math.max(0, this.serverTime - since) / 1000
-        },
-        /** Можно ли переключить эфир на отрезок до и после текущего. */
-        neighbours(): { back: boolean; next: boolean } {
-            if (!this.online || !this.canControl || !this.place || !this.status?.running || this.status.ingest) {
-                return { back: false, next: false }
-            }
-            const { date, position } = this.place
-            const schedule = useSchedule()
-
-            return neighboursAt(segments(schedule.clipsOf(date), this.dayLength, schedule.fillersOf(date)), position)
-        },
-        canNext(): boolean {
-            return this.neighbours.next
-        },
-        canBack(): boolean {
-            return this.neighbours.back
         },
     },
 
@@ -417,24 +401,15 @@ export const useBroadcast = defineStore('pult-broadcast', {
                 this.setAirFiller('')
             })
         },
-        jump(control: 'next' | 'back' | 'reset') {
-            return this.run(control, 'Не удалось переключить', async (channel) => {
-                const { reason } = await api.navigate(channel, control)
+        /** Возвращает эфир к расписанию, сдвиг становится нулевым. */
+        reset() {
+            return this.run('reset', 'Не удалось переключить', async (channel) => {
+                const { reason } = await api.navigate(channel, 'reset')
 
                 if (reason === 'live_ingest_active') throw new Error('идёт прямой эфир')
                 if (reason) throw new Error('подходящего ролика нет')
                 await new Promise((resolve) => setTimeout(resolve, JUMP_HOLD_MS))
             })
-        },
-        next() {
-            return this.jump('next')
-        },
-        back() {
-            return this.jump('back')
-        },
-        /** Возвращает эфир к расписанию, сдвиг становится нулевым. */
-        reset() {
-            return this.jump('reset')
         },
 
         /** Громкость эфира, 1 — без изменений, максимум 1.5. Можно звать на каждое движение ползунка. */

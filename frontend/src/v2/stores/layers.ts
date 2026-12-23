@@ -7,6 +7,8 @@ import { createLayerDrafts, type SaveProblem } from '../drafts'
 import { drawLayer, PictureGone } from '../layerPicture'
 import {
     blankPicture,
+    copySpot,
+    cropToSpan,
     isCrowded,
     isOver,
     isOverlayName,
@@ -51,6 +53,7 @@ import {
     mergeServer,
     newestChanges,
     newLayerId,
+    newLayerIds,
     pendingTasks,
     readLayers,
     refusalText,
@@ -58,10 +61,12 @@ import {
     renamePicture,
     reverseLayers,
     revertLayers,
+    type RevertMode,
     scheduleCommand,
     type SeenLayer,
     settleForeign,
     stampChanges,
+    switchLayers,
     takeChanges,
     taskFor,
 } from '../layerSync'
@@ -695,9 +700,15 @@ export const useLayers = defineStore('pult-layers', {
             else this.offline = true
         },
 
+        reverted(changes: LayersStep['layers'], mode: RevertMode) {
+            const now = this.now ?? -Infinity
+
+            if (mode === 'jump') return switchLayers(this.layers, changes, now, newLayerIds())
+            return revertLayers(this.layers, changes, now, { onAir: mode === 'air' })
+        },
         /** Почему шаг нельзя отменить: слой уже вышел, его место занято или в эфире тесно. Пусто — можно. */
-        revertProblem({ layers }: LayersStep): '' | 'aired' | 'busy' | 'crowded' {
-            const next = revertLayers(this.layers, layers, this.now ?? -Infinity)
+        revertProblem({ layers }: LayersStep, mode: RevertMode): '' | 'aired' | 'busy' | 'crowded' {
+            const next = this.reverted(layers, mode)
 
             return typeof next === 'string' ? next : ''
         },
@@ -705,14 +716,18 @@ export const useLayers = defineStore('pult-layers', {
         reverse(step: LayersStep): LayersStep {
             return reverseLayers(step, this)
         },
-        /** Возвращает слои из шага истории, выбирает их и показывает последний. */
-        revert({ layers, tracks, mainName }: LayersStep) {
-            const next = revertLayers(this.layers, layers, this.now ?? -Infinity)
+        /** Возвращает слои из шага истории. Если ролики при этом стоят, выбирает слои и показывает последний. */
+        revert({ layers, tracks, mainName }: LayersStep, mode: RevertMode) {
+            const next = this.reverted(layers, mode)
             if (typeof next === 'string') return
             const ids = layers.filter(({ before }) => before).map(({ id }) => id)
             const last = ids.at(-1)
 
             this.put(next, tracks?.before, mainName?.before)
+            if (mode !== 'layers') {
+                this.selected = this.selected.filter((id) => next.some((layer) => layer.id === id))
+                return
+            }
             this.selected = ids
             if (last !== undefined) this.revealed = { id: last }
         },
@@ -778,7 +793,7 @@ export const useLayers = defineStore('pult-layers', {
             const { limits } = this
             const track = this.tracks.find(({ id }) => id === place.track)
             if (!track || !this.checkEdit() || !limits || !this.closeCard()) return
-            const span = placeSpan(this.layers, place, limits)
+            const span = placeSpan(this.layers, place, limits, useSchedule().spans)
             if (!span) return usePultUi().say('Здесь нет свободного места')
             const layer: Layer = { id: newLayerId(), track: track.id, name: track.name, ...span, look }
             if (!this.hasRoom([layer])) return
@@ -798,6 +813,48 @@ export const useLayers = defineStore('pult-layers', {
                 next.delete(edited.id)
             }
             this.commit(this.layers.map((layer) => next.get(layer.id) ?? layer))
+        },
+        /** Ставит элементы на места, куда их увезли ролики. Открытая карточка едет вместе со своим элементом. */
+        follow(next: Layer[]) {
+            const { card } = this
+            const place = card && next.find(({ id }) => id === card.layer.id)
+            const moved = <T extends Layer | null>(layer: T): T =>
+                layer && place ? { ...layer, start: place.start, duration: place.duration } : layer
+
+            if (card && place) this.card = { ...card, layer: moved(card.layer), origin: moved(card.origin) }
+            else if (card) this.card = this.picker = null
+            this.commit(
+                next.flatMap((layer) => {
+                    if (layer.id !== card?.layer.id) return [layer]
+                    const stored = this.layers.find(({ id }) => id === layer.id)
+
+                    return stored ? [moved(stored)] : []
+                }),
+            )
+            this.selected = this.selected.filter((id) => this.shown.some((layer) => layer.id === id))
+        },
+        /** Дублирует элементы: каждая копия встаёт следом за своим на том же слое. */
+        duplicate(ids: readonly number[]) {
+            const { limits } = this
+            if (!limits || !this.checkEdit() || !this.closeCard()) return
+            const sources = this.layers.filter(({ id }) => ids.includes(id)).sort((a, b) => a.start - b.start)
+            const newId = newLayerIds()
+            const copies: Layer[] = []
+
+            for (const layer of sources) {
+                const spot = copySpot(layer, [...this.layers, ...copies], limits, useSchedule().spans)
+                if (!spot) return usePultUi().say('Здесь нет свободного места')
+                copies.push({ ...layer, ...spot, id: newId() })
+            }
+            if (this.addCopies(copies)) this.revealed = { id: copies.at(-1)!.id }
+        },
+        /** Ставит готовые копии одним шагом и выбирает их. */
+        addCopies(copies: Layer[]): boolean {
+            if (!copies.length || !this.checkEdit() || !this.hasRoom(copies)) return false
+
+            this.commit([...this.layers, ...copies])
+            this.selected = copies.map(({ id }) => id)
+            return true
         },
         /** Спрашивает и удаляет слои одним шагом, потом предлагает «Вернуть». `true` — удалены. */
         async remove(ids: number[]): Promise<boolean> {
@@ -859,14 +916,15 @@ export const useLayers = defineStore('pult-layers', {
             if (card && !isEdited(card)) return this.cancelCard()
             if (!card || !this.checkEdit() || !limits) return
             const ui = usePultUi()
-            let { layer } = card
+            const { spans } = useSchedule()
+            let layer = cropToSpan(card.layer, spans)
             const rest = this.layers.filter(({ id }) => id !== layer.id)
             const row = rest.filter(({ track }) => track === layer.track)
 
             if (isOver(layer, this.now!)) return ui.say('Это время уже прошло')
             // Пока карточка была открыта, место могли занять в другом окне.
             if (row.some((item) => item.start < layer.start + layer.duration && !isOver(item, layer.start))) {
-                const moved = moveLayers([layer], { shift: 0, rows: 0 }, rest, this.tracks, limits)
+                const moved = moveLayers([layer], { shift: 0, rows: 0 }, rest, this.tracks, limits, { spans })
                 if (!moved) return ui.say('Здесь нет свободного места')
                 layer = moved[0]!
             }

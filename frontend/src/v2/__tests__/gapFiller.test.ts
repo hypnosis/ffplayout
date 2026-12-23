@@ -15,7 +15,6 @@ import {
     createClip,
     forgetInHistory,
     gapsOf,
-    neighboursAt,
     onAirNow,
     programToClips,
     programToFillers,
@@ -162,14 +161,4 @@ test('a day never gets more repeats than the server can save', () => {
     assert.equal(shortestLoop({ start: 0, end: HOUR }, [short]), Infinity)
     assert.deepEqual(splitByRepeats([short, image]), { kept: [image], extra: [short] })
     assert.equal(splitByRepeats([crane(0, DAY)]).extra.length, 0)
-})
-
-test('an own filler is switched like a clip, also at both ends of the day', () => {
-    const clips = [clip('a', HOUR)]
-    const at = (fillers: GapFiller[], position: number) => neighboursAt(segments(clips, 3 * HOUR, fillers), position)
-
-    assert.deepEqual(at([crane(0, HOUR)], 10), { back: false, next: true })
-    assert.deepEqual(at([crane(0, HOUR)], HOUR + 10), { back: true, next: false })
-    assert.deepEqual(at([crane(2 * HOUR, 3 * HOUR)], HOUR + 10), { back: true, next: true })
-    assert.deepEqual(at([crane(2 * HOUR, 3 * HOUR)], 2 * HOUR + 10), { back: true, next: false })
 })

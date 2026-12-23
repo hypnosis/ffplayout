@@ -4,14 +4,22 @@ import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
 
 import { clockText, dayName, lengthText, timer } from '../format'
 import PultIcon from '../PultIcon.vue'
-import { type ClipEdge, edgeTime } from '../schedule'
+import { type ClipEdge, edgeTime, resizeLive } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
 import { useHistory } from '../stores/history'
 import { useLayers } from '../stores/layers'
 import { useSchedule } from '../stores/schedule'
 import { usePultUi } from '../stores/ui'
 import { TEXTS } from '../texts'
-import { type Block, clampScale, DEFAULT_SCALE, type RibbonPoint, scaleToSlider, sliderToScale } from '../timeline'
+import {
+    type Block,
+    clampScale,
+    DEFAULT_SCALE,
+    type RibbonPoint,
+    scaleToSlider,
+    sliderToScale,
+    SNAP_PIXELS,
+} from '../timeline'
 import type { Clip, ClipSource } from '../types'
 import { type AirMove, type ClipAction, type ClipDraft, useClipDrag } from '../useClipDrag'
 import { useCardSync } from '../useCardSync'
@@ -30,7 +38,6 @@ import TimelineTracks from './TimelineTracks.vue'
 const KEY_STEP = 300
 const MARKER_KEY_STEP = 60
 const RESIZE_STEP = 300
-const SNAP_PIXELS = 8
 /** Ширина ролика после нажатия на пачку. */
 const PACK_CLIP_WIDTH = 60
 const LOCK_HINT_MS = 2000
@@ -82,8 +89,19 @@ async function dragOut(id: string, { x, y }: { x: number; y: number }) {
     puff.value = { id, left: `${x - left}px`, top: `${y - top}px` }
 }
 
+/** Показывает, куда поедут элементы, если ролик станет таким. `false` — им нет места. */
+function showFollowed(clip: Clip, next: Clip): boolean {
+    const date = schedule.dateOf(clip.id)
+    const clips = schedule.clipsOf(date).map((item) => (item.id === clip.id ? next : item))
+    const followed = schedule.followed([{ date, clips }])
+
+    layerDrag.show(followed?.filter((layer) => !layers.shown.includes(layer)) ?? [])
+    return followed !== null
+}
+
 function trim(clip: Clip, edge: ClipEdge, shift: number): ClipDraft {
     const next = schedule.snappedTrim(clip, edge, edgeTime(clip, edge) + shift, tolerance.value)
+    showFollowed(clip, next)
     const at = edge === 'start' ? next.in : Math.max(next.in, next.out - LAST_FRAME)
 
     return { id: clip.id, start: next.start, duration: next.duration, edge, at }
@@ -116,18 +134,22 @@ const {
         const air = schedule.snappedAirStart(clip, wanted, tolerance.value, date)
 
         if (air !== null) {
+            layerDrag.show([])
             const kind = onAir ? 'seek' : air === broadcast.position ? 'start' : 'middle'
 
             return { id, start: air, duration, air: kind }
         }
         const start = schedule.snappedSlotFor(wanted, duration, tolerance.value, date, id) ?? clip.start
+        const fits = showFollowed(clip, { ...clip, start })
 
-        return { id, start, duration }
+        return { id, start: fits ? start : clip.start, duration }
     },
     resize: (clip, shift) => {
         const wanted = Math.round((clip.duration + shift) / RESIZE_STEP) * RESIZE_STEP
+        const duration = schedule.lengthFor(clip, wanted)
 
-        return { id: clip.id, start: clip.start, duration: schedule.lengthFor(clip, wanted) }
+        showFollowed(clip, resizeLive(clip, duration))
+        return { id: clip.id, start: clip.start, duration }
     },
     trimStart: (clip, shift) => trim(clip, 'start', shift),
     trimEnd: (clip, shift) => trim(clip, 'end', shift),

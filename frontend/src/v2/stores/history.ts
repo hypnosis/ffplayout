@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 
 import type { Layer } from '../layers'
-import { forgetInSteps, joinSteps, type LayersStep, type PultStep, renameInSteps } from '../layerSync'
+import { forgetInSteps, joinSteps, type LayersStep, type PultStep, renameInSteps, type RevertMode } from '../layerSync'
 import { type HistoryStep, reverseStep } from '../schedule'
 import { useLayers } from './layers'
 import { useSchedule } from './schedule'
@@ -86,11 +86,17 @@ export const useHistory = defineStore('pult-history', {
         canTurn({ day, layers }: PultStep) {
             return (!day || useSchedule().checkEdit(undefined, day.date)) && (!layers || useLayers().checkEdit())
         },
+        /** Как возвращать элементы, которые изменились вместе с днём. */
+        modeOf(day: HistoryStep | undefined): RevertMode {
+            if (!day) return 'layers'
+            if (day.air?.action === 'jump') return 'jump'
+            return useSchedule().changedOnAir(day).length ? 'air' : 'day'
+        },
         /** Почему шаг нельзя выполнить, пустая строка — можно. */
         problemOf({ day, layers }: PultStep): string {
             const schedule = useSchedule()
             if (day && !schedule.canRevert(day, schedule.changedOnAir(day))) return AIRED
-            const reason = layers && useLayers().revertProblem(layers)
+            const reason = layers && useLayers().revertProblem(layers, this.modeOf(day))
 
             if (reason === 'crowded') return 'одновременно в эфире не больше 32 элементов'
             return reason === 'aired' ? AIRED : reason === 'busy' ? 'место на слое занято' : ''
@@ -134,7 +140,7 @@ export const useHistory = defineStore('pult-history', {
                 if (!this.canTurn(step)) return false
                 if (schedule.airHint) return stop(schedule.airHint)
                 onAir = airOf()
-                reason = onAir.length ? this.problemOf(step) : AIRED
+                reason = onAir.length || day.air?.action === 'jump' ? this.problemOf(step) : AIRED
                 if (reason) return refuse(reason)
             }
             const reverse: PultStep = {
@@ -143,12 +149,13 @@ export const useHistory = defineStore('pult-history', {
                 ...(group && { group }),
             }
             const to = from === 'done' ? 'undone' : 'done'
+            const mode = this.modeOf(day)
 
             this[from] = this[from].filter((item) => item !== step)
             ui.withdraw()
             this[to] = [...this[to], reverse].slice(-LIMIT)
             if (day) schedule.revert(day, onAir)
-            if (above) layers.revert(above)
+            if (above) layers.revert(above, mode)
             return true
         },
 

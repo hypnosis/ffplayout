@@ -48,7 +48,7 @@ let lastTap = { id: 0, at: 0 }
 const byTrack = computed(() => {
     const result = new Map<number, Layer[]>()
 
-    for (const layer of [...layers.shown].sort((a, b) => a.start - b.start)) {
+    for (const layer of [...layers.shown, ...props.drag.copies.value].sort((a, b) => a.start - b.start)) {
         const row = result.get(layer.track)
 
         if (row) row.push(layer)
@@ -79,8 +79,8 @@ const ghost = computed(() => {
 
     return chosen ? { ...chosen, open: true } : hover.value && { ...hover.value, open: false }
 })
-/** Урна стоит на том из выбранных, который нажали последним. */
-const bin = computed(() => (layers.card ? null : (layers.selected.at(-1) ?? null)))
+/** Кнопки стоят на том из выбранных, который нажали последним. */
+const tools = computed(() => (layers.card ? null : (layers.selected.at(-1) ?? null)))
 /** Какой по счёту сверху каждый слой. */
 const rows = computed(() => new Map(layers.tracks.map(({ id }, index) => [id, index])))
 const label = computed(() => {
@@ -109,7 +109,7 @@ function find(target: EventTarget | null) {
 }
 
 const spotUnder = (track: number, clientX: number) =>
-    layers.limits && spotAt(layers.shown, track, props.drag.timeAt(clientX), layers.limits)
+    layers.limits && spotAt(layers.shown, track, props.drag.timeAt(clientX), layers.limits, schedule.spans)
 
 // Мышь
 
@@ -164,7 +164,7 @@ function pressLayer(event: PointerEvent, layer: Layer) {
 
     const tap = () => mod || tapLayer(id, event.timeStamp)
 
-    if (kind === 'move' && props.together.isMixed.value) emit('grab', event, tap)
+    if (kind === 'move' && props.together.isMixed.value && !event.altKey) emit('grab', event, tap)
     else props.drag.grab(event, layer, kind, tap)
 }
 
@@ -240,7 +240,7 @@ function choose(look: LayerLook | null) {
 async function placeByKey(track: number, lane: HTMLElement) {
     const { limits } = layers
     if (!layers.checkEdit() || !limits) return
-    const start = firstSpot(layers.shown, track, limits)
+    const start = firstSpot(layers.shown, track, limits, schedule.spans)
     if (start === null) return ui.say('Здесь нет свободного места')
     const point = layerPoint(start)
 
@@ -282,6 +282,13 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
         if (!here || !layers.shown.length) return
         event.preventDefault()
         if (layers.closeCard()) layers.select(layers.shown.map(({ id }) => id))
+        return
+    }
+    if ((event.metaKey || event.ctrlKey) && code === 'KeyD' && !event.shiftKey && !event.altKey) {
+        if (!layers.selected.length) return
+        // Иначе браузер добавит страницу в закладки.
+        event.preventDefault()
+        if (!event.repeat) layers.duplicate(layers.selected)
         return
     }
     if (event.metaKey || event.ctrlKey || event.altKey || !layers.selected.length) return
@@ -355,8 +362,9 @@ watch(
             :time-text="drag.timeText"
             :target="drag.targets.value.has(track.id)"
             :ghost="ghost?.track === track.id ? ghost : null"
-            :bin="bin"
+            :tools="tools"
             @remove="removeSelected"
+            @duplicate="layers.duplicate(layers.selected)"
         />
         <div class="track air">
             <div class="head"><TrackName :name="layers.mainTitle" @rename="layers.renameMain($event)" /></div>
@@ -502,7 +510,7 @@ watch(
         color: #fff;
     }
     .head .x svg,
-    .strip-lane .bin svg {
+    .strip-lane .tools svg {
         width: 17px;
         height: 17px;
         fill: currentColor;
@@ -610,10 +618,15 @@ watch(
     .item .edge-grip.end::after {
         inset: 0 0 0 auto;
     }
-    .strip-lane .bin {
+    .strip-lane .tools {
         position: absolute;
         top: 8px;
         z-index: 4;
+        display: flex;
+        gap: 4px;
+    }
+    .strip-lane .tools button {
+        position: relative;
         display: grid;
         place-items: center;
         width: 26px;
@@ -622,13 +635,16 @@ watch(
         background: #000000b8;
         color: #fff;
     }
-    /* По бокам не шире самой урны: рядом край элемента, за который тянут. */
-    .strip-lane .bin::after {
+    /* По бокам не шире самой кнопки: рядом край элемента, за который тянут. */
+    .strip-lane .tools button::after {
         content: '';
         position: absolute;
         inset: -8px 0;
     }
-    .strip-lane .bin:hover:not(:disabled) {
+    .strip-lane .tools button:hover:not(:disabled) {
+        background: #1f66c1;
+    }
+    .strip-lane .tools .bin:hover:not(:disabled) {
         background: #b3202c;
     }
     .place {

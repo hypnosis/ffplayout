@@ -5,8 +5,9 @@ import type { Layer, Track } from '../layers'
 import PultIcon from '../PultIcon.vue'
 import RemoveButton from '../RemoveButton.vue'
 import { useLayers } from '../stores/layers'
+import { TEXTS } from '../texts'
 import { inRange, MIN_CLIP_WIDTH, type Ribbon, type TimeRange } from '../timeline'
-import { binLeft, stageOf, timeToX } from '../tracks'
+import { stageOf, timeToX, toolsLeft } from '../tracks'
 import LayerItem from './LayerItem.vue'
 import TrackName from './TrackName.vue'
 
@@ -35,10 +36,10 @@ const props = defineProps<{
     target: boolean
     /** Место будущего элемента. `open` — его уже выбрали. */
     ghost: { start: number; end?: number; open: boolean } | null
-    /** На каком элементе показать урну. */
-    bin: number | null
+    /** На каком элементе показать «Дублировать» и «Удалить». */
+    tools: number | null
 }>()
-const emit = defineEmits<{ remove: [] }>()
+const emit = defineEmits<{ remove: []; duplicate: [] }>()
 
 const layers = useLayers()
 
@@ -68,10 +69,10 @@ const visible = computed(() => {
 })
 const stage = (layer: Layer) => stageOf(layer, layers.limits?.from ?? Infinity)
 const hint = computed(() => layers.editHint)
-const binPlace = computed(() => {
-    const item = props.bin === null ? undefined : placed.value.find(({ layer }) => layer.id === props.bin)
+const toolsPlace = computed(() => {
+    const item = props.tools === null ? undefined : placed.value.find(({ layer }) => layer.id === props.tools)
 
-    return item && !item.dragged ? `${binLeft(item, props.viewRight)}px` : null
+    return item && !item.dragged ? `${toolsLeft(item, props.viewRight)}px` : null
 })
 const ghostPlace = computed(() => {
     if (!props.ghost) return null
@@ -122,14 +123,18 @@ const ghostPlace = computed(() => {
                 :hint="hint"
                 :problem="layers.errors[item.layer.id]"
             />
-            <RemoveButton
-                v-if="binPlace"
-                class="bin"
-                :hint="hint"
-                :disabled="hint !== undefined"
-                :style="{ left: binPlace }"
-                @click="emit('remove')"
-            />
+            <div v-if="toolsPlace" class="tools" :style="{ left: toolsPlace }">
+                <button
+                    type="button"
+                    :aria-label="TEXTS.duplicate"
+                    :title="hint ?? TEXTS.duplicate"
+                    :disabled="hint !== undefined"
+                    @click="emit('duplicate')"
+                >
+                    <PultIcon name="copy" />
+                </button>
+                <RemoveButton class="bin" :hint="hint" :disabled="hint !== undefined" @click="emit('remove')" />
+            </div>
             <div v-if="ghostPlace && ghost" class="place num" :class="{ open: ghost.open }" :style="ghostPlace.style">
                 <PultIcon name="plus" />
                 <span v-if="!ghost.open" :class="{ flip: ghostPlace.flip }">{{ ghostPlace.time }}</span>

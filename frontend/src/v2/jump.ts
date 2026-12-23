@@ -1,0 +1,150 @@
+import type { Layer } from './layers.ts'
+import { byStart, MIN_CLIP_SECONDS, nextId, resizeLive } from './schedule.ts'
+import type { Clip } from './types.ts'
+
+const EPSILON = 0.001
+/** Более короткий остаток сервер пропускает. */
+const MIN_REST_SECONDS = 1
+/** Столько оборванных роликов помнит браузер. */
+const KEEP_CUTS = 100
+
+const end = ({ start, duration }: Pick<Clip, 'start' | 'duration'>) => start + duration
+const roundMs = (seconds: number) => Math.round(seconds * 1000) / 1000
+const isRound = (seconds: number) => Math.abs(seconds - Math.round(seconds)) < EPSILON / 2
+
+// Какой ролик поставить
+
+/**
+ * Начало ролика, который ставят под LIVE. Всегда с долями секунды: человек ставит ролики на целые, и по этому на другом
+ * компьютере видно, что ролик перед ним оборвали кнопкой.
+ */
+export function jumpStart(position: number) {
+    const start = roundMs(position)
+
+    return isRound(start) ? roundMs(start + EPSILON) : start
+}
+
+/** Первый ролик после LIVE. */
+export const nextClip = (clips: readonly Clip[], position: number) =>
+    byStart(clips).find(({ start }) => start > position) ?? null
+
+/** Последний ролик перед тем, что идёт. Заставки и прямые эфиры пропускает: повторять в них нечего. */
+export function previousClip(clips: readonly Clip[], position: number): Clip | null {
+    const current = clips.find((clip) => clip.start <= position && end(clip) > position)
+    const until = current?.start ?? position
+
+    return (
+        byStart(clips)
+            .filter((clip) => clip.kind === 'clip' && end(clip) <= until + EPSILON)
+            .at(-1) ?? null
+    )
+}
+
+/** Копия ролика под LIVE. Следующий по расписанию её обрывает. `null` — до него слишком близко. */
+export function replayOf(clip: Clip, start: number, clips: readonly Clip[], length: number): Clip | null {
+    const until = Math.min(length, nextClip(clips, start)?.start ?? length)
+    const duration = Math.min(clip.duration, until - start)
+
+    if (duration < Math.min(MIN_CLIP_SECONDS, clip.duration)) return null
+    return { ...clip, id: nextId(), start, duration, out: clip.in + duration }
+}
+
+// Оборванные ролики
+
+/** Каким ролик был до обрыва. */
+export interface Whole {
+    in: number
+    out: number
+    /** Его элементы, время от начала ролика. */
+    layers: Layer[]
+}
+
+type Cuts = Record<string, Whole>
+
+const cutKey = (date: string, { source, start, in: from, out }: Clip) =>
+    [date, source, ...[start, from, out].map((time) => time.toFixed(1))].join('|')
+
+/** Память браузера об оборванных роликах, одна на все окна: в плейлисте сервера для неё нет места. */
+export function createCuts(open: () => Storage = () => localStorage) {
+    const keyOf = (channel: number) => `pult-cuts-${channel}`
+    const read = (channel: number): Cuts => {
+        try {
+            const cuts = JSON.parse(open().getItem(keyOf(channel)) ?? '{}')
+
+            return cuts && typeof cuts === 'object' ? cuts : {}
+        } catch {
+            return {}
+        }
+    }
+
+    return {
+        find(channel: number, date: string, clip: Clip): Whole | undefined {
+            return read(channel)[cutKey(date, clip)]
+        },
+        remember(channel: number, date: string, clip: Clip, whole: Whole) {
+            const key = cutKey(date, clip)
+            const others = Object.entries(read(channel)).filter(([item]) => item !== key)
+
+            try {
+                const kept = [...others.slice(1 - KEEP_CUTS), [key, whole]]
+
+                open().setItem(keyOf(channel), JSON.stringify(Object.fromEntries(kept)))
+            } catch {
+                // Хранилище закрыто: обрыв узнаем по расписанию.
+            }
+        },
+    }
+}
+
+/** Конец ролика до обрыва, если браузер его не помнит. Ролик после обрыва всегда начинается не с целой секунды. */
+export function guessOut(clip: Clip, clips: readonly Clip[]): number {
+    const broken = clips.some(({ start }) => Math.abs(start - end(clip)) <= 2 * EPSILON && !isRound(start))
+
+    return broken ? Math.max(clip.out, clip.raw.duration) : clip.out
+}
+
+// Отмена
+
+/** Остаток ролика с места `at`. */
+function restOf(clip: Clip, at: number): Clip {
+    const duration = end(clip) - at
+
+    if (clip.kind === 'live') return { ...resizeLive(clip, duration), start: at }
+    return { ...clip, start: at, duration, in: clip.out - duration }
+}
+
+/**
+ * Меняет только будущее: до `at` остаётся то, что вышло по списку `now`, дальше — как в `target`. Ролик, который шёл бы
+ * сейчас по `target`, продолжается с того места, где был бы.
+ */
+export function switchFuture(now: readonly Clip[], target: readonly Clip[], at: number): Clip[] {
+    const isSame = (one: Clip, other: Clip) =>
+        one.source === other.source && one.start === other.start && one.in === other.in
+    const running = target.find((clip) => clip.start < at - EPSILON && end(clip) > at + EPSILON)
+    const goesOn = running && now.some((clip) => isSame(clip, running) && end(clip) > at - EPSILON)
+    const future = target.flatMap((clip) => {
+        if (clip.start >= at - EPSILON) return [clip]
+        if (clip !== running) return []
+        if (goesOn) return [clip]
+        const rest = restOf(clip, at)
+
+        return rest.duration < MIN_REST_SECONDS ? [] : [rest]
+    })
+    const ids = new Set(future.map(({ id }) => id))
+    const past = now.flatMap((clip) => {
+        if (clip.start >= at - EPSILON || (goesOn && isSame(clip, running))) return []
+        const duration = Math.min(clip.duration, at - clip.start)
+        const id = ids.has(clip.id) ? nextId() : clip.id
+
+        return [end(clip) <= at + EPSILON ? { ...clip, id } : { ...clip, id, duration, out: clip.in + duration }]
+    })
+
+    return byStart([...past, ...future])
+}
+
+/** Что в эфире на этом месте: файл и секунда в нём. */
+export function airAt(clips: readonly Clip[], position: number): string {
+    const clip = clips.find(({ start, duration }) => start <= position && start + duration > position)
+
+    return clip ? `${clip.source}|${roundMs(clip.start - clip.in)}` : ''
+}

@@ -5,6 +5,20 @@ import * as api from '../api'
 import { clipCount, clockText, dayName, hoursMinutes, lengthText, shiftDay, timer } from '../format'
 import { createDrafts, type Draft, mergeDraft, missedClips, reviveDraft, type SaveProblem } from '../drafts'
 import { cardTime, createFiller, followGaps, shortestLoop, splitByRepeats } from '../gapFiller'
+import { copiesOver, followClips, layersOver, slotsOf, spansOf, withTime } from '../follow'
+import {
+    airAt,
+    createCuts,
+    guessOut,
+    jumpStart,
+    nextClip,
+    previousClip,
+    replayOf,
+    switchFuture,
+    type Whole,
+} from '../jump'
+import { type Layer, layerPoint, layerTime, layerTitle, type TimeLimits } from '../layers'
+import { newLayerIds } from '../layerSync'
 import { airRange, changedIds, placeOnAir, type Range, seekStart, startOnAir } from '../onAir'
 import {
     afterRemoval,
@@ -77,6 +91,14 @@ export interface ScheduleDay extends SyncState {
     stored: boolean
 }
 
+/** Каким станет день после правки. */
+export interface DayChange {
+    date: string
+    clips: Clip[]
+    fillers?: GapFiller[]
+    air?: HistoryStep['air']
+}
+
 export interface ScheduleUse {
     date: string
     /** Ролик или заставка, где стоит файл. */
@@ -89,6 +111,7 @@ const loads = new Map<string, Promise<ScheduleDay | null>>()
 /** Меняется при смене канала, чтобы прежние ответы не попали в новое расписание. */
 let session = 0
 const drafts = createDrafts(windowId)
+const cuts = createCuts()
 /** Вопросы о версии дня и слоёв идут по одному. */
 let versionAsked: Promise<unknown> = Promise.resolve()
 
@@ -119,6 +142,8 @@ export const useSchedule = defineStore('pult-schedule', {
         revealed: null as { date: string; start: number } | null,
         /** Когда последняя правка дошла до сервера. */
         savedAt: 0,
+        /** Ролик ставят под LIVE: эфир ещё не переключился. */
+        jumping: false,
     }),
 
     getters: {
@@ -150,6 +175,10 @@ export const useSchedule = defineStore('pult-schedule', {
             const list = day ? segments(day.clips, useBroadcast().dayLength, day.fillers) : []
 
             return list.find((item) => item.kind === 'filler' && item.start === this.selectedGap) ?? null
+        },
+        /** Границы роликов и заставок для элементов. */
+        spans(): TimeLimits[] {
+            return spansOf(slotsOf(this.days, useBroadcast().dayLength))
         },
         /** Есть права на расписание, и время сервера известно. */
         canWrite(): boolean {
@@ -514,7 +543,7 @@ export const useSchedule = defineStore('pult-schedule', {
             if (wanted === undefined && marker && start !== marker.seconds)
                 usePultUi().say(`${this.whyMoved(media.duration)}, поставлено на ${this.markerText(start)}`)
             const clip = createClip(media, start)
-            this.change([...this.clipsOf(date), clip], date)
+            if (!this.change([...this.clipsOf(date), clip], date)) return null
             this.selectClip(clip.id)
             return clip
         },
@@ -526,8 +555,8 @@ export const useSchedule = defineStore('pult-schedule', {
             if (!clip || !this.checkEdit(clip, date)) return null
             const start = this.slotFor(wanted, clip.duration, id, date)
 
-            if (start !== null && start !== clip.start) this.patch({ ...clip, start }, date)
-            return start
+            if (start === null || start === clip.start) return start
+            return this.patch({ ...clip, start }, date) ? start : null
         },
 
         /** Меняет длину прямого эфира, до следующего ролика или конца дня. */
@@ -680,7 +709,7 @@ export const useSchedule = defineStore('pult-schedule', {
             // Пока спрашивали, эфир ушёл дальше, а расписание могло измениться.
             if (!this.checkEdit(undefined, date)) return
             if (!same || !next) return this.refuseAir()
-            this.changeAir(placeOnAir(this.clipsOf(date), clip, next.start), date, 'play')
+            this.changeAir(placeOnAir(this.clipsOf(date), clip, next.start), date, 'play', clip.id)
         },
 
         refuseAir() {
@@ -690,11 +719,103 @@ export const useSchedule = defineStore('pult-schedule', {
         },
 
         /** Правка того, что в эфире: сервер берёт её сразу, с перерывом в доли секунды. */
-        changeAir(clips: Clip[], date: string, action: NonNullable<HistoryStep['air']>['action']) {
+        changeAir(clips: Clip[], date: string, action: NonNullable<HistoryStep['air']>['action'], played?: string) {
             const ids = changedIds(this.clipsOf(date), clips)
+            const layers = this.followed([{ date, clips }], { played })
 
-            this.change(clips, date, { air: { action, ids } })
-            void this.followSchedule(date)
+            if (this.changeDays([{ date, clips, air: { action, ids } }], layers)) void this.followSchedule(date)
+        },
+
+        // «Следующий» и «Предыдущий»
+
+        /** Какой ролик кнопка поставит под LIVE. `null` — такого нет. */
+        jumpClip(way: 'next' | 'back'): { clip: Clip; date: string } | null {
+            const { today, plannedPosition, dayLength } = useBroadcast()
+            if (!today || plannedPosition === null) return null
+            const clips = this.clipsOf(today)
+            const clip = way === 'next' ? nextClip(clips, plannedPosition) : previousClip(clips, plannedPosition)
+            if (clip) return { clip, date: today }
+            if (way === 'next') return null
+            // Сразу после полуночи прошлый ролик лежит во вчерашнем дне.
+            const yesterday = shiftDay(today, -1)
+            const last = previousClip(this.clipsOf(yesterday), dayLength)
+
+            return last && { clip: last, date: yesterday }
+        },
+        canJump(way: 'next' | 'back'): boolean {
+            const { today, running } = useBroadcast()
+
+            return running === true && !this.airHint && this.canWrite && !!this.days[today!] && !!this.jumpClip(way)
+        },
+
+        /** Каким ролик был, пока его не оборвали кнопкой. `guess` — если браузер не помнит, судит по расписанию. */
+        wholeOf(clip: Clip, date: string, guess: boolean): Whole {
+            const known = cuts.find(this.channel!, date, clip)
+            if (known) return known
+            const { layers } = useLayers()
+            const start = layerTime({ date, seconds: clip.start })
+
+            return {
+                in: clip.in,
+                out: guess ? guessOut(clip, this.clipsOf(date)) : clip.out,
+                layers: layersOver(layers, slotsOf(this.days, useBroadcast().dayLength), clip.id).map((layer) => ({
+                    ...layer,
+                    start: layer.start - start,
+                })),
+            }
+        },
+
+        /**
+         * Ставит ролик под LIVE: следующий сдвигает, прошлый повторяет копией. То, что шло, обрывается, остальные
+         * ролики на месте.
+         */
+        async jump(way: 'next' | 'back') {
+            const ui = usePultUi()
+            const above = useLayers()
+            const { today, plannedPosition, dayLength } = useBroadcast()
+            const found = this.jumpClip(way)
+            if (this.jumping || !found || !this.canJump(way)) return
+            const date = today!
+            const clips = this.clipsOf(date)
+            const start = jumpStart(plannedPosition!)
+            const whole = way === 'back' ? this.wholeOf(found.clip, found.date, true) : null
+            const placed = whole
+                ? replayOf(
+                      { ...found.clip, in: whole.in, out: whole.out, duration: whole.out - whole.in },
+                      start,
+                      clips,
+                      dayLength,
+                  )
+                : { ...found.clip, start }
+            if (!placed) return ui.say('До следующего ролика слишком мало времени')
+
+            const next = placeOnAir(clips, placed, start)
+            const followed = this.followed([{ date, clips: next }], { played: placed.id })
+            const slot = this.slotsAfter([{ date, clips: next }]).find(({ id }) => id === placed.id)!
+            const names = new Map(above.tracks.map(({ id, name }) => [id, name]))
+            const copies = above.blockHint
+                ? []
+                : copiesOver(
+                      (whole?.layers ?? []).filter(({ track }) => names.has(track)),
+                      slot,
+                      newLayerIds(),
+                  ).map((layer) => ({ ...layer, name: names.get(layer.track)! }))
+            const broken = clips.find((clip) => clip.start < start && clip.start + clip.duration > start)
+            const rest = broken && next.find(({ id }) => id === broken.id)
+            const brokenWhole = broken && this.wholeOf(broken, date, false)
+            const air = { action: 'jump' as const, ids: changedIds(clips, next) }
+
+            if (!this.changeDays([{ date, clips: next, air }], followed && [...followed, ...copies])) return
+            if (rest && brokenWhole) cuts.remember(this.channel!, date, rest, brokenWhole)
+            if (whole && placed.out < whole.out) cuts.remember(this.channel!, date, placed, whole)
+            const own = session
+
+            this.jumping = true
+            try {
+                await this.followSchedule(date)
+            } finally {
+                if (own === session) this.jumping = false
+            }
         },
 
         /** Удаляет ролики после вопроса. `false` — не удалены, причину уже показали. */
@@ -766,8 +887,34 @@ export const useSchedule = defineStore('pult-schedule', {
             if (!(await broadcast.reset())) usePultUi().say('Расписание изменено, но эфир доиграет начатое', true)
         },
 
+        /** Место в дне, до которого всё уже вышло по часам. */
+        clockIn(date: string) {
+            const { today, plannedPosition, dayLength } = useBroadcast()
+
+            return date === today ? plannedPosition! : date < today! ? dayLength : 0
+        },
+        /** Возвращает будущее, каким оно было до «Следующий» или «Предыдущий». Показанное не меняется. */
+        revertJump(step: HistoryStep, onAir: string[]) {
+            const day = this.days[step.date]!
+            const at = this.clockIn(step.date)
+            const clips = switchFuture(day.clips, step.clips, at)
+            const covers = ({ start, end }: { start: number; end: number }) => start < at && end > at
+            const gap = gapsOf(clips, useBroadcast().dayLength).find(covers)
+            const running = gap && step.fillers.find(covers)
+            const past = day.fillers.filter(({ start }) => start < at && !(running && start === gap.start))
+            const future = step.fillers.filter(({ start }) => start >= at)
+
+            this.store(
+                day,
+                clips,
+                [...past, ...(running ? [{ ...running, start: gap.start, end: gap.end }] : []), ...future],
+                onAir.length > 0,
+            )
+            if (onAir.length) void this.followSchedule(step.date)
+        },
         /** Возвращает день к списку из шага истории. `onAir` — ролики, которые при этом меняются в эфире. */
         revert(step: HistoryStep, onAir: string[]) {
+            if (step.air?.action === 'jump') return this.revertJump(step, onAir)
             const day = this.days[step.date]!
             const reached = this.reached(step.date)
             // Идущую заставку отмена не меняет: для неё есть отдельная кнопка.
@@ -788,11 +935,18 @@ export const useSchedule = defineStore('pult-schedule', {
         changedOnAir(step: HistoryStep): string[] {
             const { today, position } = useBroadcast()
 
+            if (step.air?.action === 'jump' && step.date === today) {
+                const now = this.clipsOf(step.date)
+                const at = this.clockIn(step.date)
+
+                return airAt(now, at) === airAt(switchFuture(now, step.clips, at), at) ? [] : step.air.ids
+            }
             return step.date === today ? airOfStep(step, this.clipsOf(step.date), position!) : []
         },
         /** Надо ли спросить перед отменой, которая меняет эфир. */
         asksBeforeRevert: (step: HistoryStep) => asksOnAir(step, Math.abs(useBroadcast().shift) > SHIFT_LIMIT),
-        canRevert({ date, clips }: HistoryStep, onAir: string[]) {
+        canRevert({ date, clips, air }: HistoryStep, onAir: string[]) {
+            if (air?.action === 'jump') return date === useBroadcast().today
             const options = { position: this.reached(date), from: this.earliest(date), onAir }
 
             return canRevert(this.clipsOf(date), clips, options)
@@ -928,20 +1082,94 @@ export const useSchedule = defineStore('pult-schedule', {
         patch(clip: Clip, date: string) {
             const clips = this.clipsOf(date).map((item) => (item.id === clip.id ? clip : item))
 
-            this.change(clips, date)
+            return this.change(clips, date)
         },
 
-        /** Любая правка дня: запоминает шаг для отмены и сразу сохраняет. */
+        /** Ролики и заставки, если дни станут такими. */
+        slotsAfter(next: readonly DayChange[]) {
+            const days = { ...this.days, ...Object.fromEntries(next.map((day) => [day.date, day])) }
+
+            return slotsOf(days, useBroadcast().dayLength)
+        },
+        /**
+         * Элементы на новых местах, если дни станут такими: они едут за своими роликами. `null` — два элемента съехались
+         * на одном слое. `played` — ролик, который ставят под LIVE.
+         */
+        followed(
+            next: readonly DayChange[],
+            { played, layers }: { played?: string; layers?: readonly Layer[] } = {},
+        ): Layer[] | null {
+            const above = useLayers()
+            const list = layers ?? above.shown
+            if (above.blockHint || !list.length) return [...list]
+
+            return followClips(list, slotsOf(this.days, useBroadcast().dayLength), this.slotsAfter(next), played)
+        },
+
+        /** Любая правка дня: запоминает шаг для отмены и сразу сохраняет. `false` — элементам нет места. */
         change(
             clips: Clip[],
             date: string,
             { fillers, air }: { fillers?: GapFiller[]; air?: HistoryStep['air'] } = {},
-        ) {
-            const day = this.days[date]
-            if (!day) return
+        ): boolean {
+            const next = [{ date, clips, fillers, air }]
 
-            useHistory().push({ day: { date: day.date, clips: day.clips, fillers: day.fillers, ...(air && { air }) } })
-            this.store(day, clips, fillers ?? day.fillers, air !== undefined)
+            return this.days[date] !== undefined && this.changeDays(next, this.followed(next))
+        },
+        /** Правит дни и элементы над ними одним шагом отмены. `layers` — все элементы на новых местах. */
+        changeDays(next: readonly DayChange[], layers: Layer[] | null): boolean {
+            const above = useLayers()
+
+            if (!layers) {
+                usePultUi().say(TEXTS.layersMeet)
+                return false
+            }
+            if (!above.hasRoom(layers.filter((layer) => !above.shown.includes(layer)))) return false
+            const moved = next.flatMap(({ date, clips }) => this.movedTimes(date, clips))
+
+            useHistory().group(() => {
+                for (const { date, clips, fillers, air } of next) {
+                    const day = this.days[date]!
+
+                    useHistory().push({ day: { date, clips: day.clips, fillers: day.fillers, ...(air && { air }) } })
+                    this.store(day, clips, fillers ?? day.fillers, air !== undefined)
+                }
+                above.follow(layers)
+            })
+            this.remindTime(moved)
+            return true
+        },
+
+        /** Прежнее время роликов, которые теперь начнутся в другую минуту. */
+        movedTimes(date: string, clips: readonly Clip[]) {
+            const now = new Map(clips.map(({ id, start }) => [id, this.timeText(start)]))
+
+            return this.clipsOf(date).flatMap(({ id, start }) => {
+                const time = this.timeText(start)
+
+                return now.has(id) && now.get(id) !== time ? [{ date, time }] : []
+            })
+        },
+        /** Напоминает о надписи, в которой осталось прежнее время ролика. */
+        remindTime(moved: readonly { date: string; time: string }[]) {
+            const above = useLayers()
+            if (above.now === null || above.blockHint) return
+
+            for (const { date, time } of moved) {
+                const own = above.shown.filter(({ start }) => layerPoint(start).date === date)
+                const layer = withTime(own, time, above.now)
+                if (!layer) continue
+                const { id, look } = layer
+
+                usePultUi().offer(`В надписи «${layerTitle(look)}» старое время ролика`, {
+                    label: 'Изменить надпись',
+                    run: () => {
+                        above.revealed = { id }
+                        above.openCard(id)
+                    },
+                })
+                return
+            }
         },
 
         /** `touchesAir` — правка меняет то, что сейчас в эфире. */

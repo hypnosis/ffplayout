@@ -1,9 +1,9 @@
 import { computed, shallowRef, watch } from 'vue'
 
+import { slotOf, slotsOf, spansOf } from './follow'
 import type { Layer } from './layers'
 import { findSlot, snapStart } from './schedule'
 import { useBroadcast } from './stores/broadcast'
-import { useHistory } from './stores/history'
 import { useLayers } from './stores/layers'
 import { useSchedule } from './stores/schedule'
 import { usePultUi } from './stores/ui'
@@ -20,7 +20,10 @@ export const withMod = (event: MouseEvent | KeyboardEvent) => (isMac ? event.met
 export interface GroupPlan {
     shift: number
     days: { date: string; clips: Clip[] }[]
+    /** Элементы, которые при этом сдвинутся или изменят длину. */
     layers: Layer[]
+    /** Все элементы на новых местах. */
+    all: Layer[]
 }
 
 /** Общий выбор роликов и элементов: вместе они двигаются, но удаляются отдельно. */
@@ -28,7 +31,6 @@ export function useTogether() {
     const broadcast = useBroadcast()
     const schedule = useSchedule()
     const layers = useLayers()
-    const history = useHistory()
     const ui = usePultUi()
     let joining = false
     /** Где сейчас выбранное, пока его тащат. */
@@ -109,33 +111,31 @@ export function useTogether() {
             const from = schedule.earliest(day.date)
             const clips = shiftClips(day.group, shift, schedule.clipsOf(day.date), { from, length })
             if (!clips) return null
-            days.push({ date: day.date, clips })
-        }
-        const chosen = chosenLayers()
-        if (!chosen.length) return { shift, days, layers: [] }
-        const moved = layers.limits && shiftAlong(chosen, shift, layers.shown, layers.tracks, layers.limits)
+            const moved = new Map(clips.map((item) => [item.id, item]))
 
-        return moved && { shift, days, layers: moved }
+            days.push({ date: day.date, clips: schedule.clipsOf(day.date).map((item) => moved.get(item.id) ?? item) })
+        }
+        const slots = slotsOf(schedule.days, length)
+        // Элементы над выбранными роликами едут за ними сами.
+        const free = chosenLayers().filter((layer) => !ids.has(slotOf(layer, slots)?.id ?? ''))
+        const followed = schedule.followed(days, { layers: layers.shown.filter((layer) => !free.includes(layer)) })
+        if (!followed || !layers.limits) return null
+        const spans = spansOf(schedule.slotsAfter(days))
+        const moved = free.length
+            ? shiftAlong(free, shift, [...followed, ...free], layers.tracks, layers.limits, spans)
+            : []
+        if (!moved) return null
+        const all = [...followed, ...moved]
+
+        return { shift, days, layers: all.filter((layer) => !layers.shown.includes(layer)), all }
     }
 
     /** Двигает всё выбранное одной правкой. `false` — не двигается никто. */
     function moveTo(clip: Clip, wanted: number): boolean {
         if (!check()) return false
         const next = planFor(clip, wanted)
-        if (!next || !next.shift || !layers.hasRoom(next.layers)) return false
 
-        history.group(() => {
-            for (const { date, clips } of next.days) {
-                const moved = new Map(clips.map((item) => [item.id, item]))
-
-                schedule.change(
-                    schedule.clipsOf(date).map((item) => moved.get(item.id) ?? item),
-                    date,
-                )
-            }
-            if (next.layers.length) layers.change(next.layers)
-        })
-        return true
+        return !!next && !!next.shift && schedule.changeDays(next.days, next.all)
     }
 
     /** Удаляет выбранное: ролики или элементы, но не вместе. `true` — удалено. */

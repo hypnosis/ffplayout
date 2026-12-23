@@ -3,9 +3,12 @@ import { computed, ref, shallowRef } from 'vue'
 import { clockText, timer } from './format'
 import { type Layer, type LayerPlace, layerPoint, moveLayers, resizeLayer, roomAt, stretchTo } from './layers'
 import { useBroadcast } from './stores/broadcast'
+import { newLayerIds } from './layerSync'
 import { useLayers } from './stores/layers'
+import { useSchedule } from './stores/schedule'
 import { usePultUi } from './stores/ui'
 import { TEXTS } from './texts'
+import { SNAP_PIXELS } from './timeline'
 import { nearestRow, stageOf, xToTime } from './tracks'
 import { type DragPoint, useSpanDrag } from './useClipDrag'
 import type { useRibbon } from './useRibbon'
@@ -25,10 +28,13 @@ const NOTHING: ReadonlyMap<number, Layer> = new Map()
 export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTMLElement[]) {
     const broadcast = useBroadcast()
     const layers = useLayers()
+    const schedule = useSchedule()
     const ui = usePultUi()
     const pointer = useSpanDrag(view)
     /** Где сейчас элементы, которые тащат. */
     const moved = shallowRef(NOTHING)
+    /** Копии, которые тащат с Alt: сами элементы остаются на месте. */
+    const copies = shallowRef<readonly Layer[]>([])
     const action = ref<LayerAction | 'stretch' | null>(null)
     const label = shallowRef<DragLabel | null>(null)
     /** Место, которое протягивают. */
@@ -48,14 +54,20 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
 
     function finish() {
         show([])
+        copies.value = []
         action.value = label.value = place.value = null
     }
 
     /** Почему элементы не тащат: замок, нет прав или уже поздно. */
-    function check(group: readonly Layer[], kind: LayerAction, silent: boolean): boolean {
+    function check(group: readonly Layer[], kind: LayerAction | 'copy', silent: boolean): boolean {
         const { limits } = layers
         if (!limits) return false
-        const allowed = kind === 'end' ? ['now', 'future'] : ['future']
+        const allowed = {
+            copy: ['past', 'now', 'future'],
+            end: ['now', 'future'],
+            start: ['future'],
+            move: ['future'],
+        }[kind]
         const stuck = group.map((layer) => stageOf(layer, limits.from)).find((stage) => !allowed.includes(stage))
 
         // Палец по такому элементу прокручивает таймлайн, причина тут ни к чему.
@@ -67,36 +79,43 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
 
     /** Берёт элемент за середину вместе с остальными выбранными или за край. */
     function grab(event: PointerEvent, layer: Layer, kind: LayerAction, tap: () => void) {
-        const group = kind === 'move' ? layers.shown.filter(({ id }) => layers.selected.includes(id)) : [layer]
+        const isCopy = event.altKey && kind === 'move'
+        const newId = newLayerIds()
+        const chosen = kind === 'move' ? layers.shown.filter(({ id }) => layers.selected.includes(id)) : [layer]
+        const group = isCopy ? chosen.map((item) => ({ ...item, id: newId() })) : chosen
+        const ownId = group[chosen.findIndex(({ id }) => id === layer.id)]?.id ?? layer.id
         const from = layers.tracks.findIndex(({ id }) => id === layer.track)
         let last: Layer[] | null = null
 
         const next = ({ shift, clientY }: DragPoint) => {
             const { shown, tracks, limits } = layers
             if (!limits) return null
+            const borders = { spans: schedule.spans, tolerance: SNAP_PIXELS / view.pixels.value }
+
             if (kind === 'move') {
                 const row = nearestRow(
                     clientY,
                     rows().map((element) => element.getBoundingClientRect()),
                 )
 
-                return moveLayers(group, { shift, rows: from - row }, shown, tracks, limits)
+                return moveLayers(group, { shift, rows: from - row }, shown, tracks, limits, borders)
             }
             const edge = kind === 'start' ? layer.start : layer.start + layer.duration
 
-            return [resizeLayer(layer, kind, edge + shift, shown, limits)]
+            return [resizeLayer(layer, kind, edge + shift, shown, limits, borders)]
         }
 
         pointer.start(event, {
             begin: () => {
-                if (!check(group, kind, event.pointerType === 'touch')) return false
+                if (!check(group, isCopy ? 'copy' : kind, event.pointerType === 'touch')) return false
                 action.value = kind
+                if (isCopy) copies.value = group
                 return true
             },
             move: (point) => {
                 last = next(point)
                 show(last ?? group)
-                const own = moved.value.get(layer.id)!
+                const own = moved.value.get(ownId)!
 
                 label.value = {
                     text: kind === 'move' ? timeText(own.start) : timer(own.duration),
@@ -106,7 +125,8 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
             },
             drop: () => {
                 finish()
-                if (last) layers.change(last)
+                if (last && isCopy) layers.addCopies(last)
+                else if (last) layers.change(last)
             },
             cancel: finish,
             tap,
@@ -122,7 +142,7 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
         { done, tap }: { done: (place: LayerPlace) => void; tap: () => void },
     ) {
         const { limits } = layers
-        const room = anchor === null || !limits ? null : roomAt(layers.shown, track, anchor, limits)
+        const room = anchor === null || !limits ? null : roomAt(layers.shown, track, anchor, limits, schedule.spans)
 
         pointer.start(event, {
             begin: () => {
@@ -151,5 +171,18 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
         })
     }
 
-    return { moved, action, label, place, targets, show, timeAt, timeText, grab, stretch, cancel: pointer.cancel }
+    return {
+        moved,
+        copies,
+        action,
+        label,
+        place,
+        targets,
+        show,
+        timeAt,
+        timeText,
+        grab,
+        stretch,
+        cancel: pointer.cancel,
+    }
 }
