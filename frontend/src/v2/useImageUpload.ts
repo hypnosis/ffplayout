@@ -2,19 +2,29 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 
 import * as api from './api'
 import { freeImageName, imageProblem, withoutExtension } from './media'
-import { toJpeg, withPicture } from './picture'
+import { toJpeg, toPng, withPicture } from './picture'
 import { useBroadcast } from './stores/broadcast'
+import { useMedia } from './stores/media'
 import type { ClipSource } from './types'
 
 const MAX_WIDTH = 1920
 const MAX_HEIGHT = 1080
 const PROGRESS_MS = 250
 
+export interface ImageUploadOptions {
+    /** PNG сохраняет прозрачность, у JPG под картинкой чёрный фон. */
+    format?: 'jpg' | 'png'
+    /** Папка «Медиа», корень — пустая строка. */
+    folder?: string
+    /** Свой текст о том, что формат файла не подходит. */
+    wrongType?: string
+}
+
 /**
- * Перерисовывает картинку в JPG не больше кадра эфира. Сервер не поворачивает фото с телефона и не открывает
+ * Перерисовывает картинку в JPG или PNG не больше кадра эфира. Сервер не поворачивает фото с телефона и не открывает
  * анимированный WebP, а браузер делает и то и другое. Недостающие поля по краям сервер добавит сам.
  */
-async function toFrame(file: File): Promise<Blob> {
+async function toFrame(file: File, format: 'jpg' | 'png'): Promise<Blob> {
     const url = URL.createObjectURL(file)
 
     try {
@@ -22,6 +32,7 @@ async function toFrame(file: File): Promise<Blob> {
             const scale = Math.min(1, MAX_WIDTH / width, MAX_HEIGHT / height)
             const [w, h] = [Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale))]
 
+            if (format === 'png') return toPng(w, h, (canvas) => canvas.drawImage(picture, 0, 0, w, h))
             return toJpeg(
                 w,
                 h,
@@ -37,8 +48,8 @@ async function toFrame(file: File): Promise<Blob> {
     }
 }
 
-/** Загрузка своей картинки в корень «Медиа». Закрыли окно — загрузка отменяется. */
-export function useImageUpload() {
+/** Загрузка своей картинки в «Медиа». Закрыли окно — загрузка отменяется. */
+export function useImageUpload({ format = 'jpg', folder = '', wrongType }: ImageUploadOptions = {}) {
     const name = ref('')
     const progress = ref(0)
     const problem = ref('')
@@ -48,7 +59,7 @@ export function useImageUpload() {
 
     async function upload(file: File): Promise<ClipSource | null> {
         if (uploading.value) return null
-        problem.value = imageProblem(file)
+        problem.value = imageProblem(file, wrongType)
         if (problem.value) return null
         const { channel } = useBroadcast()
         let timer: ReturnType<typeof setInterval> | undefined
@@ -57,14 +68,17 @@ export function useImageUpload() {
         progress.value = 0
         name.value = file.name
         try {
-            const image = await toFrame(file)
-            const source = freeImageName(file.name, await api.listFileNames(channel!, ''))
+            const image = await toFrame(file, format)
+            const fileName = freeImageName(file.name, await api.listFileNames(channel!, folder), `.${format}`)
 
             if (cancelled) return null
-            active = api.uploadFile(channel!, '', new File([image], source, { type: image.type }))
+            active = api.uploadFile(channel!, folder, new File([image], fileName, { type: image.type }))
             timer = setInterval(() => (progress.value = active?.progress() ?? 0), PROGRESS_MS)
             await active.done
-            return cancelled ? null : { source, name: withoutExtension(source), duration: 0, kind: 'clip' }
+            await useMedia().load(folder)
+            if (cancelled) return null
+            const source = api.joinPath(folder, fileName)
+            return { source, name: withoutExtension(fileName), duration: 0, kind: 'clip' }
         } catch (error) {
             if (!cancelled) problem.value = `«${file.name}» не загружена: ${api.errorText(error)}`
             return null

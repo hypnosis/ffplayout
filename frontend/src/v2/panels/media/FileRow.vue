@@ -2,7 +2,7 @@
 import { useElementVisibility } from '@vueuse/core'
 import { computed, ref, useTemplateRef } from 'vue'
 
-import { baseName, durationText } from '../../media'
+import { baseName, durationText, isPicture, pictureFormat } from '../../media'
 import { toClipSource } from '../../stores/media'
 import type { ClipSource, MediaFile } from '../../types'
 import { nearestFrame } from '../../strip'
@@ -18,8 +18,8 @@ const props = defineProps<{
     /** Показать папку: в общем списке без неё не понять, где лежит файл. */
     withFolder: boolean
     canDrag: boolean
-    canAdd: boolean
-    addHint: string
+    /** Кнопка «+». Без неё ролик на таймлайн отсюда не ставят. */
+    add?: { allowed: boolean; hint: string }
     /** Место плеера, если в нём открыт этот ролик. */
     playhead: number | null
 }>()
@@ -31,12 +31,14 @@ const emit = defineEmits<{
 }>()
 
 const root = useTemplateRef('root')
+const picture = computed(() => isPicture(props.file))
+const hasAdd = computed(() => props.add !== undefined && !picture.value)
 const visible = useElementVisibility(root)
 // Кадры берём только для видимых строк: в папке могут быть сотни роликов.
 const frame = useFrame(() => (visible.value ? props.file.path : ''))
 const near = ref(false)
 const strip = useStrip(
-    () => (visible.value ? props.file.path : ''),
+    () => (visible.value && !picture.value ? props.file.path : ''),
     () => near.value || props.playhead !== null,
 )
 
@@ -57,7 +59,8 @@ const line = computed(() => {
     if (share.value !== null) return share.value
     return props.playhead !== null && duration > 0 ? Math.min(1, props.playhead / duration) : null
 })
-const length = computed(() => {
+const details = computed(() => {
+    if (picture.value) return pictureFormat(props.file)
     if (!(props.file.duration > 0)) return 'Длина неизвестна'
     const total = durationText(props.file.duration)
 
@@ -66,7 +69,7 @@ const length = computed(() => {
 
 function skim(event: PointerEvent) {
     // С нажатой кнопкой ролик тащат, а у пальца наведения нет.
-    if (event.pointerType !== 'mouse' || event.buttons) return
+    if (picture.value || event.pointerType !== 'mouse' || event.buttons) return
     const { left, width } = (event.currentTarget as HTMLElement).getBoundingClientRect()
 
     share.value = Math.min(1, Math.max(0, (event.clientX - left) / width))
@@ -92,6 +95,7 @@ function onPointerdown(event: PointerEvent) {
     <div
         ref="root"
         class="li"
+        :class="{ wide: !hasAdd, img: picture }"
         role="option"
         tabindex="0"
         @pointerenter="near = $event.pointerType === 'mouse'"
@@ -113,7 +117,7 @@ function onPointerdown(event: PointerEvent) {
             <template v-else>
                 <b :title="file.name">{{ file.name }}</b>
                 <small class="num">
-                    {{ length
+                    {{ details
                     }}<template v-if="withFolder && file.folder"
                         >,
                         <span :title="file.folder.split('/').join(' / ')">{{ baseName(file.folder) }}</span></template
@@ -122,10 +126,11 @@ function onPointerdown(event: PointerEvent) {
             </template>
         </span>
         <button
+            v-if="add && hasAdd"
             type="button"
-            :aria-label="`Поставить: ${file.name}. ${addHint}`"
-            :title="addHint"
-            :disabled="!canAdd"
+            :aria-label="`Поставить: ${file.name}. ${add.hint}`"
+            :title="add.hint"
+            :disabled="!add.allowed"
             @click.stop="emit('add', toClipSource(file))"
         >
             +

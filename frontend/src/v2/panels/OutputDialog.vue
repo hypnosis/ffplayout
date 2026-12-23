@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, reactive, ref, useTemplateRef } from 'vu
 
 import { errorText } from '../api'
 import { formProblems, type FormProblems, splitFullAddress } from '../outputs'
+import RemoveButton from '../RemoveButton.vue'
 import { useOutputs } from '../stores/outputs'
 import { TEXTS } from '../texts'
 
@@ -129,9 +130,9 @@ onMounted(() => dialog.value?.showModal())
             <p v-if="hint">{{ hint }}</p>
             <p v-if="failure" class="outform-fail" role="alert">{{ failure }}</p>
             <div>
-                <button v-if="item" type="button" class="pbtn outform-del" :disabled="busy" @click="remove">
+                <RemoveButton v-if="item" class="pbtn outform-del" :disabled="busy" @click="remove">
                     {{ TEXTS.remove }}
-                </button>
+                </RemoveButton>
                 <button type="button" class="pbtn" @click="dialog?.close()">{{ TEXTS.cancel }}</button>
                 <button class="pbtn blue" :disabled="busy">{{ id ? 'Сохранить' : TEXTS.add }}</button>
             </div>

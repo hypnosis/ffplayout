@@ -4,11 +4,20 @@ import { errorText } from '../api'
 
 const NOTE_MS = 5000
 const ERROR_MS = 9000
+/** Столько видна плашка с кнопкой. */
+const OFFER_MS = 8000
 
 export interface Note {
     id: number
     text: string
     error: boolean
+    /** Кнопка в плашке. */
+    action?: NoteAction
+}
+
+export interface NoteAction {
+    label: string
+    run: () => void
 }
 
 /** Функция — для чисел, которые меняются, пока вопрос на экране. */
@@ -17,8 +26,12 @@ export type LiveText = string | (() => string)
 export interface Choice {
     title: LiveText
     text?: LiveText
-    /** Подписи кнопок, главная первая. */
-    options: LiveText[]
+    /** Подписи кнопок, главная первая. Пустой список — согласиться нельзя, остаётся только «Отмена». */
+    options: LiveText[] | (() => LiveText[])
+    /** Подпись кнопки отказа вместо «Отмена». */
+    cancel?: LiveText
+    /** Пока `true`, кнопки согласия не нажимаются. */
+    waiting?: () => boolean
     danger?: boolean
     /** Без кнопки «Отмена». Закрыть такой вопрос можно нажатием мимо него или Esc. */
     noCancel?: boolean
@@ -30,8 +43,10 @@ export interface Question extends Omit<Choice, 'options' | 'noCancel'> {
 }
 
 export const textOf = (text: LiveText) => (typeof text === 'function' ? text() : text)
+export const optionsOf = ({ options }: Choice) => (typeof options === 'function' ? options() : options)
 
 let lastNote = 0
+let offerTimer: ReturnType<typeof setTimeout> | undefined
 let answer: ((option: number | null) => void) | undefined
 
 /** Общее для всех панелей: сообщения, вопрос и видимость «Медиа». */
@@ -52,6 +67,25 @@ export const usePultUi = defineStore('pult-ui', {
             // Одно и то же не копим: повтор обновляет время показа.
             this.notes = [...this.notes.filter((note) => note.text !== text), { id, text, error }]
             setTimeout(() => this.dismiss(id), error ? ERROR_MS : NOTE_MS)
+        },
+        /** Плашка с кнопкой: одна на экране, новая сменяет прежнюю. */
+        offer(text: string, action: NoteAction) {
+            this.withdraw()
+            this.notes = [...this.notes, { id: ++lastNote, text, error: false, action }]
+            this.resumeOffer()
+        },
+        /** Убирает плашку с кнопкой: после следующей правки она уже о другом. */
+        withdraw() {
+            this.holdOffer()
+            this.notes = this.notes.filter((note) => !note.action)
+        },
+        /** Под мышью и в фокусе плашка не исчезает. */
+        holdOffer() {
+            clearTimeout(offerTimer)
+        },
+        resumeOffer() {
+            this.holdOffer()
+            offerTimer = setTimeout(() => this.withdraw(), OFFER_MS)
         },
         /** `what` — что не получилось: «Папка не создана». */
         fail(what: string, error: unknown) {

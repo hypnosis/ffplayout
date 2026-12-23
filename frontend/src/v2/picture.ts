@@ -41,22 +41,24 @@ export async function withPicture<T>(url: string, isImage: boolean, use: Use<T>)
     }
 }
 
-export function toJpeg(
-    width: number,
-    height: number,
-    draw: (canvas: CanvasRenderingContext2D) => void,
-    quality = 0.75,
-) {
+type Draw = (canvas: CanvasRenderingContext2D) => void
+
+export function toJpeg(width: number, height: number, draw: Draw, quality = 0.75) {
+    return toBlob(width, height, draw, 'image/jpeg', quality)
+}
+
+/** Прозрачные места остаются прозрачными. */
+export function toPng(width: number, height: number, draw: Draw) {
+    return toBlob(width, height, draw, 'image/png')
+}
+
+function toBlob(width: number, height: number, draw: Draw, type: string, quality?: number) {
     const canvas = document.createElement('canvas')
 
     canvas.width = width
     canvas.height = height
     draw(canvas.getContext('2d')!)
     return new Promise<Blob>((resolve, reject) =>
-        canvas.toBlob(
-            (blob) => (blob ? resolve(blob) : reject(new Error('картинка не нарисована'))),
-            'image/jpeg',
-            quality,
-        ),
+        canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('картинка не нарисована'))), type, quality),
     )
 }

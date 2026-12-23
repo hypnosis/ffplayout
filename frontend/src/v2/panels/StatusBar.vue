@@ -7,6 +7,7 @@ import { saveView } from '../drafts'
 import { gigabytes, lengthText } from '../format'
 import PultIcon from '../PultIcon.vue'
 import { useBroadcast } from '../stores/broadcast'
+import { useLayers } from '../stores/layers'
 import { useMedia } from '../stores/media'
 import { useSchedule } from '../stores/schedule'
 import { TEXTS } from '../texts'
@@ -20,25 +21,36 @@ const SAVED_MS = 3000
 const broadcast = useBroadcast()
 const media = useMedia()
 const schedule = useSchedule()
+const layers = useLayers()
 
 const justSaved = refAutoReset(false, SAVED_MS)
 /** До первого ответа сервера связь ещё не потеряна. */
 const connecting = computed(() => !broadcast.online && broadcast.lastMessageAt === null)
+const problem = computed(() => {
+    const problems = [schedule.problem, layers.problem]
+
+    return problems.includes('link') ? 'link' : problems.includes('refused') ? 'refused' : ''
+})
 const view = computed(() =>
     connecting.value
         ? null
         : saveView({
               online: broadcast.online,
-              unsaved: schedule.unsaved,
-              problem: schedule.problem,
+              unsaved: schedule.unsaved || layers.unsaved,
+              problem: problem.value,
               justSaved: justSaved.value,
           }),
 )
 
 watch(
-    () => schedule.savedAt,
+    () => Math.max(schedule.savedAt, layers.savedAt),
     (time) => (justSaved.value = time > 0),
 )
+
+function retrySave() {
+    schedule.retrySave()
+    layers.retrySave()
+}
 
 const shift = computed(() => {
     const seconds = Math.round(broadcast.shift)
@@ -83,7 +95,7 @@ const load = computed(() => {
                 </span>
                 <span v-else-if="view === 'refused'" class="er">
                     <PultIcon name="warning" />{{ TEXTS.unsaved }}
-                    <button type="button" @click="schedule.retrySave()">{{ TEXTS.retry }}</button>
+                    <button type="button" @click="retrySave">{{ TEXTS.retry }}</button>
                 </span>
                 <span v-else-if="view === 'offline'" class="er">
                     <PultIcon name="warning" />{{ TEXTS.disconnected }}

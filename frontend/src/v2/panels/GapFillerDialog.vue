@@ -1,16 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef } from 'vue'
 
-import { joinPath, listFileNames } from '../api'
-import { lengthText } from '../format'
-import { cardName, isImage, MIN_FILLER_SECONDS } from '../gapFiller'
-import { baseName, IMAGE_TYPES, parentPath, withoutExtension } from '../media'
+import { cardName, MIN_FILLER_SECONDS } from '../gapFiller'
+import { type FileFilter, IMAGE_TYPES, isPicture, listFiles } from '../media'
 import { useBroadcast } from '../stores/broadcast'
-import { useMedia } from '../stores/media'
+import { type MediaSelection, toClipSource, useMedia } from '../stores/media'
 import { TEXTS } from '../texts'
 import type { ClipSource } from '../types'
 import { useImageUpload } from '../useImageUpload'
 import FrameThumb from './FrameThumb.vue'
+import MediaList from './media/MediaList.vue'
 
 /** Выбор заставки для одного промежутка. */
 const props = defineProps<{
@@ -25,9 +24,6 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ choose: [media: ClipSource | null]; card: []; close: [] }>()
 
-/** Сервер принимает не больше 16 запросов в секунду на всю страницу. */
-const PAUSE_MS = 100
-const SEARCH_FROM = 10
 /** Вариант «Начало в…»: файла у него ещё нет. */
 const CARD = ':card'
 
@@ -36,40 +32,31 @@ const media = useMedia()
 const dialog = useTemplateRef('dialog')
 const list = useTemplateRef('list')
 const chosen = ref(props.current)
-const search = ref('')
-const images = ref<ClipSource[]>([])
-const uploaded = ref<ClipSource[]>([])
+const view = ref<'folders' | 'all'>('all')
+/** Картинка, загруженная сейчас. Список с ней мог не обновиться. */
+const uploaded = ref<ClipSource | null>(null)
 const picker = useTemplateRef('picker')
 const { name: uploadName, progress, problem, uploading, upload, cancel } = useImageUpload()
-const loading = ref(true)
-const failed = ref(false)
 let closed = false
 
-const files = computed<ClipSource[]>(() => {
-    const videos = media.allFiles
-        .filter((file) => file.duration >= MIN_FILLER_SECONDS)
-        .map(({ path, name, duration }): ClipSource => ({ source: path, name, duration, kind: 'clip' }))
+const suits: FileFilter = (file) => isPicture(file) || file.duration >= MIN_FILLER_SECONDS
 
-    const added = uploaded.value.map(({ source }) => source)
-
-    // Загруженные сейчас — сверху: их и собирались поставить.
-    return [...uploaded.value, ...videos, ...images.value.filter(({ source }) => !added.includes(source))]
+const selection = computed<MediaSelection | null>({
+    get: (): MediaSelection => ({ type: 'file', path: chosen.value }),
+    set: (item: MediaSelection | null) => (chosen.value = item?.path ?? props.current),
 })
-const shown = computed(() => {
-    const text = search.value.trim().toLowerCase()
+const choice = computed(() => {
+    const file = listFiles(media.folders, suits).find(({ path }) => path === chosen.value)
 
-    return text ? files.value.filter(({ source }) => source.toLowerCase().includes(text)) : files.value
+    if (file) return toClipSource(file)
+    return uploaded.value?.source === chosen.value ? uploaded.value : null
 })
-const choice = computed(() => files.value.find(({ source }) => source === chosen.value) ?? null)
 const canSave = computed(
     () =>
         !props.disabled &&
         chosen.value !== props.current &&
         (chosen.value === '' || chosen.value === CARD || choice.value !== null),
 )
-
-const details = ({ source, duration }: ClipSource) =>
-    [isImage(source) ? 'картинка' : lengthText(duration), parentPath(source)].filter(Boolean).join(', ')
 
 async function pick(event: Event) {
     const input = event.target as HTMLInputElement
@@ -79,44 +66,9 @@ async function pick(event: Event) {
     input.value = ''
     const image = file && (await upload(file))
     if (!image || closed) return
-    uploaded.value.unshift(image)
-    search.value = ''
+    uploaded.value = image
     chosen.value = image.source
-    await scrollToChosen()
-}
-
-async function scrollToChosen() {
-    await nextTick()
-    list.value?.querySelector('input:checked')?.scrollIntoView({ block: 'nearest' })
-}
-
-async function loadImages() {
-    const found: ClipSource[] = []
-
-    for (const folder of Object.keys(media.folders)) {
-        for (const name of (await listFileNames(broadcast.channel!, folder)).filter(isImage)) {
-            const source = joinPath(folder, name)
-
-            found.push({ source, name: withoutExtension(baseName(source)), duration: 0, kind: 'clip' })
-        }
-        if (closed) return
-        await new Promise((resolve) => setTimeout(resolve, PAUSE_MS))
-    }
-    images.value = found
-}
-
-async function load() {
-    loading.value = true
-    failed.value = false
-    try {
-        await media.loadAll()
-        await loadImages()
-    } catch {
-        failed.value = true
-    }
-    failed.value ||= Object.keys(media.errors).length > 0
-    loading.value = false
-    await scrollToChosen()
+    await list.value?.show(image.source)
 }
 
 function save() {
@@ -128,7 +80,7 @@ function save() {
 
 onMounted(() => {
     dialog.value?.showModal()
-    void load()
+    void media.loadAll()
 })
 onBeforeUnmount(() => (closed = true))
 </script>
@@ -139,46 +91,48 @@ onBeforeUnmount(() => (closed = true))
             <p>
                 {{ now ? 'Сменится сразу' : 'Только в этом промежутке' }}
             </p>
-            <input
-                v-if="files.length > SEARCH_FROM"
-                v-model="search"
-                type="search"
-                placeholder="Найти файл"
-                aria-label="Найти файл"
-            />
-            <fieldset ref="list">
-                <legend class="sr">Файл для заставки</legend>
-                <label v-if="!search" class="fl">
-                    <input v-model="chosen" type="radio" name="gap-filler" value="" />
-                    <FrameThumb :source="broadcast.airFiller || broadcast.fillerSource" kind="clip" />
-                    <span>
-                        <b>Общая</b>
-                        <small>{{ broadcast.fillerName }}</small>
-                    </span>
-                </label>
-                <label v-if="cardFor && !search" class="fl">
-                    <input v-model="chosen" type="radio" name="gap-filler" :value="CARD" />
-                    <FrameThumb source="" kind="clip" />
-                    <span>
-                        <b>{{ cardName(cardFor) }}</b>
-                        <small>время следующего ролика</small>
-                    </span>
-                </label>
-                <label v-for="file in shown" :key="file.source" class="fl">
-                    <input v-model="chosen" type="radio" name="gap-filler" :value="file.source" />
-                    <FrameThumb :source="file.source" kind="clip" />
-                    <span>
-                        <b :title="file.name">{{ file.name }}</b>
-                        <small :title="file.source">{{ details(file) }}</small>
-                    </span>
-                </label>
-                <p v-if="loading">Загрузка…</p>
-                <p v-else-if="failed">
-                    Не все папки открылись.
-                    <button type="button" class="again" @click="load">{{ TEXTS.retry }}</button>
-                </p>
-                <p v-else-if="search && !shown.length">Ничего не нашлось</p>
-            </fieldset>
+            <section class="pick">
+                <MediaList
+                    ref="list"
+                    v-model:selection="selection"
+                    v-model:view="view"
+                    :suits="suits"
+                    skip-empty
+                    picking
+                    label="Файл для заставки"
+                    empty-text="Файлов пока нет"
+                >
+                    <template #first>
+                        <div
+                            class="li wide"
+                            role="option"
+                            tabindex="0"
+                            :aria-selected="chosen === ''"
+                            @click="chosen = ''"
+                        >
+                            <FrameThumb :source="broadcast.airFiller || broadcast.fillerSource" kind="clip" />
+                            <span>
+                                <b>Общая</b>
+                                <small>{{ broadcast.fillerName }}</small>
+                            </span>
+                        </div>
+                        <div
+                            v-if="cardFor"
+                            class="li wide"
+                            role="option"
+                            tabindex="0"
+                            :aria-selected="chosen === CARD"
+                            @click="chosen = CARD"
+                        >
+                            <FrameThumb source="" kind="clip" />
+                            <span>
+                                <b>{{ cardName(cardFor) }}</b>
+                                <small>время следующего ролика</small>
+                            </span>
+                        </div>
+                    </template>
+                </MediaList>
+            </section>
             <p v-if="uploading" class="up" role="status">
                 <span>Загружаем «{{ uploadName }}»</span>
                 <progress :value="progress" aria-label="Ход загрузки" />
@@ -224,9 +178,6 @@ onBeforeUnmount(() => (closed = true))
     }
     .add {
         margin-right: auto;
-    }
-    input[type='search'] {
-        width: 100%;
     }
     @media (max-width: 480px) {
         .add {

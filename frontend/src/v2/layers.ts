@@ -1,0 +1,452 @@
+import { clockText, daysBetween, shiftDay } from './format.ts'
+import type { RibbonPoint } from './timeline.ts'
+
+/** Короче слой не сделать. */
+export const MIN_LAYER_SECONDS = 5
+/** Столько длится слой, поставленный нажатием. */
+export const NEW_LAYER_SECONDS = 30
+/** Шаг, с которым слой ставят и протягивают. */
+export const PLACE_STEP = 5
+export const MAX_NAME_LENGTH = 60
+export const MAX_TEXT_LENGTH = 60
+/** Папка картинок, которые пульт рисует для слоёв сам. */
+export const OVERLAY_FOLDER = '00-assets/overlays'
+
+const DAY = 86400
+/** Начало оси, по которой считаются времена слоёв. */
+const ORIGIN = '1970-01-01'
+const FADE_SECONDS = 0.4
+const MAIN_NAME = 'Эфир'
+
+export type LayerKind = 'graphic' | 'text' | 'shape'
+export type ShapeKind = 'rect' | 'circle' | 'line'
+export type LineTip = 'none' | 'arrow' | 'dot'
+
+/** Концы линии в процентах кадра. Толщина в единицах, которых в ширине кадра 160. */
+export interface LayerLine {
+    x1: number
+    y1: number
+    x2: number
+    y2: number
+    width: number
+    start: LineTip
+    end: LineTip
+}
+
+/**
+ * Чем слой нарисован. Место и размер в процентах кадра. У текста `w` задаёт размер букв, у графики высота следует из
+ * картинки, у линии место задают концы. Прежний текст, картинка и фигура остаются и после смены типа.
+ */
+export interface LayerLook {
+    kind: LayerKind
+    x: number
+    y: number
+    w: number
+    h: number
+    color: string | null
+    text: string | null
+    shape: ShapeKind | null
+    line: LayerLine | null
+    /** Картинка из «Медиа»: путь от корня хранилища и имя файла. */
+    picture: { path: string; name: string } | null
+}
+
+/** Слой на дорожке. Время в секундах по оси `layerTime`, целое. */
+export interface Layer {
+    id: number
+    /** Номер дорожки: больше — выше. */
+    track: number
+    /** Название дорожки, его хранит каждый её слой. */
+    name: string
+    start: number
+    duration: number
+    look: LayerLook
+}
+
+export interface Track {
+    id: number
+    name: string
+}
+
+/** Свободное место, которое выбрали на дорожке. Без `end` слой встаёт на `NEW_LAYER_SECONDS`. */
+export interface LayerPlace {
+    track: number
+    start: number
+    end?: number
+}
+
+/** Отрезок, в котором можно ставить слои: от LIVE до конца ленты. */
+export interface TimeLimits {
+    from: number
+    to: number
+}
+
+export interface Appointment {
+    enabled: boolean
+    date: string | null
+    start_time: string
+    end_time: string | null
+    duration_seconds: number | null
+    weekdays: number[]
+    start_date: string | null
+    end_date: string | null
+}
+
+/** Слой в ответе сервера. */
+export interface LayerRecord {
+    layer: number
+    name: string
+    settings: Record<string, unknown>
+    appointments?: Appointment[]
+    error?: string | null
+}
+
+export interface LayersStatus {
+    revision: number
+    /** Ширина и высота кадра эфира в пикселях. */
+    canvas: [number, number]
+    timezone: string
+    layers: LayerRecord[]
+}
+
+/** Готовая картинка слоя: файл на сервере и место в пикселях кадра. */
+export interface PlacedPicture {
+    source: string
+    position: [number, number]
+    size: [number, number]
+}
+
+// Время
+
+const end = ({ start, duration }: Pick<Layer, 'start' | 'duration'>) => start + duration
+
+/** Время места на ленте. Времена разных дней можно сравнивать и вычитать. */
+export function layerTime({ date, seconds }: RibbonPoint) {
+    return daysBetween(ORIGIN, date) * DAY + seconds
+}
+
+export function layerPoint(time: number): RibbonPoint {
+    const days = Math.floor(time / DAY)
+
+    return { date: shiftDay(ORIGIN, days), seconds: time - days * DAY }
+}
+
+export const isOver = (layer: Layer, now: number) => end(layer) <= now
+export const isShown = (layer: Layer, now: number) => layer.start <= now && end(layer) > now
+
+// Сервер
+
+const isLook = (value: unknown): value is LayerLook =>
+    typeof value === 'object' && value !== null && ['graphic', 'text', 'shape'].includes((value as LayerLook).kind)
+
+/** Слой поставил пульт. Остальные он не показывает и не меняет. */
+export const isOwn = ({ settings }: LayerRecord) => isLook(settings.pult)
+
+/** Слой из ответа сервера. `null` — чужой или ещё без времени показа. `dayStart` — начало эфирного дня в секундах. */
+export function toLayer(record: LayerRecord, dayStart: number): Layer | null {
+    const { layer: id, name, settings, appointments = [] } = record
+    const { date, start_time, duration_seconds: duration } = appointments[0] ?? {}
+    if (!isOwn(record) || !date || !start_time || !duration) return null
+    const [hours = 0, minutes = 0, seconds = 0] = start_time.split(':').map(Number)
+    const clock = hours * 3600 + minutes * 60 + Math.floor(seconds)
+
+    return {
+        id,
+        track: Number(settings.z_index) || 0,
+        name,
+        start: layerTime({ date, seconds: clock - dayStart }),
+        duration,
+        look: settings.pult as LayerLook,
+    }
+}
+
+/** Показ слоя по часам канала: после полуночи дата уже следующая. */
+export function toAppointment({ start, duration }: Pick<Layer, 'start' | 'duration'>, dayStart: number): Appointment {
+    const { date, seconds } = layerPoint(start + dayStart)
+
+    return {
+        enabled: true,
+        date,
+        start_time: clockText(seconds),
+        end_time: null,
+        duration_seconds: duration,
+        weekdays: [],
+        start_date: null,
+        end_date: null,
+    }
+}
+
+export function toSettings({ track, look }: Pick<Layer, 'track' | 'look'>, { source, position, size }: PlacedPicture) {
+    return {
+        source,
+        position,
+        size,
+        opacity: 1,
+        z_index: track,
+        fade_in: FADE_SECONDS,
+        fade_out: FADE_SECONDS,
+        pult: look,
+    }
+}
+
+/** Имя картинки, которую нарисовал пульт. `print` — отпечаток содержимого, шестнадцатеричный. */
+export const overlayName = (print: string) => `layer-${print}.png`
+/** Картинку нарисовал пульт. Файлы, которые в эту папку положил человек, он не удаляет. */
+export const isOverlayName = (name: string) => /^layer-[0-9a-f]{16,}\.png$/.test(name)
+
+// Дорожки
+
+/** Дорожки сверху вниз: из слоёв и сохранённые в браузере. Название слоёв важнее сохранённого. */
+export function tracksOf(layers: readonly Layer[], kept: readonly Track[]): Track[] {
+    const names = new Map(kept.map(({ id, name }) => [id, name]))
+
+    for (const { track, name } of [...layers].sort((a, b) => b.id - a.id)) names.set(track, name)
+    return [...names].map(([id, name]) => ({ id, name })).sort((a, b) => b.id - a.id)
+}
+
+/** Новая дорожка: номер выше всех, название с первым свободным числом. */
+export function newTrack(tracks: readonly Track[]): Track {
+    let number = 1
+
+    while (tracks.some(({ name }) => name === `Слой ${number}`)) number++
+    return { id: Math.max(0, ...tracks.map(({ id }) => id)) + 1, name: `Слой ${number}` }
+}
+
+export const mainTrackName = (name: string | null) => name || MAIN_NAME
+
+// Места на дорожке
+
+const on = (layers: readonly Layer[], track: number) => layers.filter((layer) => layer.track === track)
+const clamp = (value: number, from: number, to: number) => Math.min(to, Math.max(from, value))
+
+/** Свободный отрезок дорожки вокруг `time`. `null` — там стоит слой. */
+export function roomAt(layers: readonly Layer[], track: number, time: number, limits: TimeLimits): TimeLimits | null {
+    const row = on(layers, track)
+
+    if (time < limits.from || time >= limits.to) return null
+    if (row.some((layer) => layer.start <= time && end(layer) > time)) return null
+    return {
+        from: Math.max(limits.from, ...row.filter((layer) => end(layer) <= time).map(end)),
+        to: Math.min(limits.to, ...row.filter(({ start }) => start > time).map(({ start }) => start)),
+    }
+}
+
+/** Куда встанет слой, если нажать на `time`. `null` — ставить нельзя. */
+export function spotAt(layers: readonly Layer[], track: number, time: number, limits: TimeLimits): number | null {
+    const start = Math.min(Math.round(time / PLACE_STEP) * PLACE_STEP, limits.to - MIN_LAYER_SECONDS)
+    const room = roomAt(layers, track, start, limits)
+
+    return room && room.to - start >= MIN_LAYER_SECONDS ? start : null
+}
+
+/** Отрезок, который протянули от `anchor` до `time` по свободному месту `room`. */
+export function stretchTo(anchor: number, time: number, room: TimeLimits): { start: number; end: number } {
+    const other = clamp(Math.round(time / PLACE_STEP) * PLACE_STEP, room.from, room.to)
+    const start = Math.min(anchor, other)
+    const finish = Math.max(anchor, other)
+
+    if (finish - start >= MIN_LAYER_SECONDS) return { start, end: finish }
+    if (start + MIN_LAYER_SECONDS <= room.to) return { start, end: start + MIN_LAYER_SECONDS }
+    return { start: finish - MIN_LAYER_SECONDS, end: finish }
+}
+
+/** Первое свободное место дорожки, `null` — его нет. */
+export function firstSpot(layers: readonly Layer[], track: number, limits: TimeLimits): number | null {
+    const up = (time: number) => Math.ceil(time / PLACE_STEP) * PLACE_STEP
+    const candidates = [limits.from, ...on(layers, track).map(end)].map(up).sort((a, b) => a - b)
+
+    for (const start of candidates) {
+        const room = roomAt(layers, track, start, limits)
+        if (room && room.to - start >= MIN_LAYER_SECONDS) return start
+    }
+    return null
+}
+
+/** Отрезок нового слоя: длина из выбранного места, но не дальше соседа. */
+export function placeSpan(layers: readonly Layer[], { track, start, end: until }: LayerPlace, limits: TimeLimits) {
+    const room = roomAt(layers, track, start, limits)
+    const finish = Math.min(until ?? start + NEW_LAYER_SECONDS, room?.to ?? start)
+
+    return room && finish - start >= MIN_LAYER_SECONDS ? { start, duration: finish - start } : null
+}
+
+/** Слой, у которого край `edge` поставили на `wanted`. У идущего слоя меняется только конец. */
+export function resizeLayer(
+    layer: Layer,
+    edge: 'start' | 'end',
+    wanted: number,
+    layers: readonly Layer[],
+    limits: TimeLimits,
+): Layer {
+    const row = on(layers, layer.track).filter(({ id }) => id !== layer.id)
+    const finish = end(layer)
+    const time = Math.round(wanted)
+
+    if (edge === 'start') {
+        if (layer.start < limits.from) return layer
+        const from = Math.max(limits.from, ...row.filter((item) => end(item) <= layer.start).map(end))
+        const start = Math.ceil(clamp(time, from, finish - MIN_LAYER_SECONDS))
+
+        return { ...layer, start, duration: finish - start }
+    }
+    if (finish <= limits.from) return layer
+    const to = Math.min(limits.to, ...row.filter(({ start }) => start >= finish).map(({ start }) => start))
+    const from = Math.ceil(Math.max(layer.start, limits.from)) + MIN_LAYER_SECONDS
+
+    // Идущему слою могло остаться меньше пяти секунд: укоротить его уже нельзя, продлить можно.
+    return { ...layer, duration: clamp(time, Math.min(from, finish), to) - layer.start }
+}
+
+export interface LayerMove {
+    /** На сколько секунд. */
+    shift: number
+    /** На сколько дорожек вверх, вниз с минусом. */
+    rows: number
+}
+
+/** Слои группы на новых местах. `null` — место занято или за пределами. */
+export function shiftLayers(
+    group: readonly Layer[],
+    { shift, rows }: LayerMove,
+    layers: readonly Layer[],
+    tracks: readonly Track[],
+    limits: TimeLimits,
+): Layer[] | null {
+    const moving = new Set(group.map(({ id }) => id))
+    const rest = layers.filter(({ id }) => !moving.has(id))
+    const result: Layer[] = []
+
+    for (const layer of group) {
+        const track = tracks[tracks.findIndex(({ id }) => id === layer.track) - rows]
+        const moved = { ...layer, start: layer.start + shift, track: track?.id ?? 0, name: track?.name ?? '' }
+
+        if (!track || moved.start < limits.from || end(moved) > limits.to) return null
+        if (on(rest, moved.track).some((item) => item.start < end(moved) && end(item) > moved.start)) return null
+        result.push(moved)
+    }
+    return result
+}
+
+/**
+ * То же, но на ближайшее свободное место. Расстояние между слоями сохраняется. Если на той дорожке места нет, слои
+ * остаются на своих дорожках. `null` — места нет нигде.
+ */
+export function moveLayers(
+    group: readonly Layer[],
+    { shift, rows }: LayerMove,
+    layers: readonly Layer[],
+    tracks: readonly Track[],
+    limits: TimeLimits,
+): Layer[] | null {
+    if (!group.length) return null
+    const indexes = group.map((layer) => tracks.findIndex(({ id }) => id === layer.track))
+    const allowed = clamp(rows, Math.max(...indexes) - tracks.length + 1, Math.min(...indexes))
+    const moving = new Set(group.map(({ id }) => id))
+    const rest = layers.filter(({ id }) => !moving.has(id))
+    const first = Math.ceil(limits.from) - Math.min(...group.map(({ start }) => start))
+    const last = limits.to - Math.max(...group.map(end))
+    const wanted = clamp(Math.round(shift), first, last)
+    const nearest = (height: number) => {
+        const rowOf = (layer: Layer) => tracks[tracks.findIndex(({ id }) => id === layer.track) - height]?.id
+        const edges = group.flatMap((layer) =>
+            rest
+                .filter(({ track }) => track === rowOf(layer))
+                .flatMap((item) => [end(item) - layer.start, item.start - end(layer)]),
+        )
+
+        for (const next of [wanted, ...edges].sort((a, b) => Math.abs(a - wanted) - Math.abs(b - wanted))) {
+            const moved = shiftLayers(group, { shift: next, rows: height }, layers, tracks, limits)
+            if (moved) return moved
+        }
+        return null
+    }
+
+    return nearest(allowed) ?? (allowed ? nearest(0) : null)
+}
+
+// Вид
+
+export const LAYER_COLORS = [
+    { value: '#0b57c2', name: 'Синий' },
+    { value: '#b3202c', name: 'Красный' },
+    { value: '#111111', name: 'Чёрный' },
+    { value: '#ffffff', name: 'Белый' },
+    { value: '#f5c518', name: 'Жёлтый' },
+] as const
+
+const BLUE = LAYER_COLORS[0].value
+const RED = LAYER_COLORS[1].value
+const LIGHT: readonly string[] = [LAYER_COLORS[3].value, LAYER_COLORS[4].value]
+
+/** На белой и жёлтой плашке буквы чёрные. */
+export const inkOn = (color: string | null) => (LIGHT.includes(color ?? '') ? '#111111' : '#ffffff')
+
+export const SHAPES: { kind: ShapeKind; name: string }[] = [
+    { kind: 'rect', name: 'Прямоугольник' },
+    { kind: 'circle', name: 'Круг' },
+    { kind: 'line', name: 'Линия' },
+]
+
+const SHAPE_SIZE: Record<ShapeKind, { w: number; h: number }> = {
+    rect: { w: 30, h: 28 },
+    circle: { w: 18, h: 32 },
+    line: { w: 36, h: 1.5 },
+}
+const NEW_LINE: LayerLine = { x1: 25, y1: 65, x2: 60, y2: 65, width: 1.4, start: 'none', end: 'none' }
+const EMPTY: LayerLook = {
+    kind: 'text',
+    x: 6,
+    y: 70,
+    w: 40,
+    h: 0,
+    color: null,
+    text: null,
+    shape: null,
+    line: null,
+    picture: null,
+}
+
+export const textLook = (): LayerLook => ({ ...EMPTY, color: BLUE, text: 'Скоро начнём' })
+export const shapeLook = (shape: ShapeKind): LayerLook =>
+    withShape({ ...EMPTY, kind: 'shape', color: RED, x: 35, y: 35 }, shape)
+export const pictureLook = (picture: NonNullable<LayerLook['picture']>): LayerLook => ({
+    ...EMPTY,
+    kind: 'graphic',
+    x: 64,
+    y: 8,
+    w: 30,
+    picture,
+})
+
+export function withShape(look: LayerLook, shape: ShapeKind): LayerLook {
+    return { ...look, ...SHAPE_SIZE[shape], shape, line: shape === 'line' ? (look.line ?? NEW_LINE) : look.line }
+}
+
+/** Слой другого типа на том же месте кадра. У графики картинка уже должна быть выбрана. */
+export function withKind(look: LayerLook, kind: LayerKind): LayerLook {
+    const base = {
+        ...look,
+        kind,
+        x: Math.min(look.x, 60),
+        y: Math.min(look.y, 65),
+        color: look.color ?? (kind === 'shape' ? RED : BLUE),
+    }
+
+    if (kind === 'text') return { ...base, w: 40, text: look.text ?? 'Текст' }
+    if (kind === 'graphic') return { ...base, w: 30 }
+    return withShape(base, look.shape ?? 'rect')
+}
+
+/** Как слой назван на дорожке и в вопросе. */
+export function layerTitle({ kind, text, shape, picture }: LayerLook) {
+    if (kind === 'text') return text?.trim() || 'Текст'
+    if (kind === 'graphic') return picture?.name ?? 'Графика'
+    return SHAPES.find((item) => item.kind === shape)?.name ?? 'Фигура'
+}
+
+/** «1 слой», «2 слоя», «5 слоёв». */
+export function layerCount(count: number) {
+    const form = new Intl.PluralRules('ru').select(count)
+
+    return `${count} ${form === 'one' ? 'слой' : form === 'few' ? 'слоя' : 'слоёв'}`
+}

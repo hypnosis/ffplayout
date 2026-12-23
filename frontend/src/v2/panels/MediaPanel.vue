@@ -2,40 +2,25 @@
 import { useEventListener, useIntervalFn } from '@vueuse/core'
 import { computed, nextTick, ref, shallowRef, useTemplateRef, watch } from 'vue'
 
-import {
-    baseName,
-    countFiles,
-    extensionOf,
-    flatRows,
-    type MediaRow,
-    parentPath,
-    treeRows,
-    withoutExtension,
-} from '../media'
+import { baseName, countFiles, folderLoss, isClip, parentPath } from '../media'
 import PultIcon from '../PultIcon.vue'
+import RemoveButton from '../RemoveButton.vue'
 import { isInside } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
-import { type MediaSelection, useMedia } from '../stores/media'
+import { labelOf, type MediaSelection, useMedia } from '../stores/media'
 import { useSchedule } from '../stores/schedule'
 import { usePultUi } from '../stores/ui'
 import { TEXTS } from '../texts'
-import type { ClipSource, MediaFile, MediaFolder } from '../types'
+import type { ClipSource, MediaFile } from '../types'
 import { drag, refreshDrag, startDrag, useDropTarget } from '../useDrag'
-import FileRow from './media/FileRow.vue'
+import MediaList from './media/MediaList.vue'
 import MediaPreview from './media/MediaPreview.vue'
 import MiniPlayer from './media/MiniPlayer.vue'
-import NameInput from './media/NameInput.vue'
 
 const LIVE_SECONDS = 3600
 /** У края списка перетаскивание прокручивает его. */
 const SCROLL_EDGE = 22
 const SCROLL_STEP = 6
-
-interface Removal {
-    item: MediaSelection
-    text: string
-    state: 'checking' | 'allowed' | 'blocked'
-}
 
 const broadcast = useBroadcast()
 const schedule = useSchedule()
@@ -45,11 +30,10 @@ const ui = usePultUi()
 const list = useTemplateRef('list')
 const picker = useTemplateRef('picker')
 const newFolder = useTemplateRef('newFolder')
-const refuse = useTemplateRef('refuse')
 const player = useTemplateRef('player')
 
-const renaming = ref<string | null>(null)
-const removal = ref<Removal | null>(null)
+const selection = ref<MediaSelection | null>(null)
+const view = ref<'folders' | 'all'>('folders')
 /** Папка под указателем, корень — пустая строка. */
 const overFolder = ref<string | null>(null)
 /** Откуда открыть выбранный ролик. */
@@ -63,20 +47,24 @@ const filesOver = ref(false)
 
 const live: ClipSource = { source: '', name: TEXTS.live, duration: LIVE_SECONDS, kind: 'live' }
 
-const flat = computed(() => media.view === 'all')
-const rows = computed(() => (flat.value ? flatRows(media, media.allFiles) : treeRows(media)))
-const files = computed(() => rows.value.flatMap((row) => (row.type === 'file' ? [row.file] : [])))
+/** Выбранный ролик. Картинку плеер не открывает. */
 const selectedFile = computed(() => {
-    const { selection } = media
+    const path = selection.value?.type === 'file' ? selection.value.path : null
 
-    return selection?.type === 'file' ? media.allFiles.find(({ path }) => path === selection.path) : undefined
+    return media.allFiles.find((file) => file.path === path)
 })
+const clips = computed(() => (list.value?.files ?? []).filter(isClip))
 /** С плеером большой кнопке загрузки места нет. Пока над окном держат файлы, она нужна как цель. */
 const compact = computed(() => selectedFile.value !== undefined && !filesOver.value)
 const addHint = (duration: number) => schedule.addHint ?? schedule.addPlace(duration)
 const canUpload = computed(() => can('upload'))
 const canMove = computed(() => can('move'))
-const target = computed(() => baseName(media.targetFolder))
+/** Папка, куда попадут загрузка и новая папка. */
+const targetFolder = computed(() => {
+    if (!selection.value) return ''
+    return selection.value.type === 'folder' ? selection.value.path : parentPath(selection.value.path)
+})
+const target = computed(() => baseName(targetFolder.value))
 const accept = computed(() => media.extensions.map((item) => `.${item}`).join() || 'video/*,.mkv')
 const uploadHint = computed(() => {
     if (media.rights?.upload === false) return TEXTS.noRights
@@ -87,156 +75,85 @@ function can(action: 'upload' | 'delete' | 'move' | 'create_directory') {
     return broadcast.online && media.rights?.[action] !== false
 }
 
-function isSelected(type: MediaSelection['type'], path: string) {
-    return media.selection?.type === type && media.selection.path === path
-}
-
-function clickFolder({ path }: MediaFolder) {
-    // Первое нажатие выбирает и раскрывает, закрывает только нажатие по уже выбранной.
-    if (isSelected('folder', path) || !media.opened.includes(path)) media.toggle(path)
-    media.selection = { type: 'folder', path }
-}
-
-function clickFile(path: string) {
-    if (isSelected('file', path)) media.selection = null
-    else selectFile(path)
-}
-
-function selectFile(path: string, seconds = 0) {
-    start.value = { seconds }
-    playhead.value = seconds
-    media.selection = { type: 'file', path }
-}
-
-async function setView(view: 'folders' | 'all') {
-    if (media.view === view) return
-    removal.value = renaming.value = null
-    media.setView(view)
-    await nextTick()
-    const selected = list.value?.querySelector('[aria-selected="true"]')
-
-    if (selected) selected.scrollIntoView({ block: 'nearest' })
-    else list.value?.scrollTo({ top: 0 })
-}
-
 // Просмотр
 
+function openAt(seconds: number) {
+    start.value = { seconds }
+    playhead.value = seconds
+}
+function selectFile(path: string) {
+    openAt(0)
+    selection.value = { type: 'file', path }
+}
 async function togglePlay({ path }: MediaFile) {
-    if (!isSelected('file', path)) selectFile(path)
+    if (selectedFile.value?.path !== path) selectFile(path)
     await nextTick()
     player.value?.toggle()
 }
 function closeEnlarged(seconds: number) {
     enlarged.value = null
     start.value = { seconds }
-    void focusRow(selectedFile.value?.path)
+    void list.value?.focusRow(selectedFile.value?.path)
 }
-watch(selectedFile, async (file, before) => {
-    if (!file || before) return
+watch(selectedFile, (file, before) => {
     // Плеер занял часть списка, строка могла уйти за край.
-    await nextTick()
-    rowOf(file.path)?.scrollIntoView({ block: 'nearest' })
+    if (file && !before) void list.value?.scrollToRow(file.path)
 })
 
-// Папка, имя, удаление
-
-function rowOf(path: string | undefined) {
-    return [...(list.value?.querySelectorAll<HTMLElement>('[data-path]') ?? [])].find(
-        (item) => item.dataset.path === path,
-    )
-}
-
-async function focusRow(path: string | undefined) {
-    await nextTick()
-    rowOf(path)?.focus()
-}
+// Папка и удаление
 
 async function createFolder() {
-    if (!(await media.createFolder(media.targetFolder))) return
-    if (canMove.value) renaming.value = media.selection?.path ?? null
+    const path = await media.createFolder(targetFolder.value)
+    if (path === false) return
+    selection.value = { type: 'folder', path }
+    await list.value?.show(path)
+    list.value?.openFolder(path)
+    list.value?.startRename()
 }
 
-function startRename() {
-    if (media.selection && canMove.value && media.busy === null) renaming.value = media.selection.path
+async function moveTo(item: MediaSelection, folder: string) {
+    const path = await media.moveTo(item, folder)
+    if (path === false) return
+    selection.value = { type: item.type, path }
+    list.value?.openFolder(folder)
 }
 
-async function finishRename(item: MediaSelection, name: string | null) {
-    renaming.value = null
-    if (name !== null) await media.rename(item, item.type === 'file' ? name + extensionOf(item.path) : name)
-    // Пока имя сохранялось, могли начать другое дело.
-    if (document.activeElement === document.body) await focusRow(media.selection?.path)
-}
+/** Почему файл или папку нельзя удалить, по свежим настройкам и расписанию. Пустая строка — можно. */
+async function checkRemoval(item: MediaSelection) {
+    try {
+        await media.refreshUsage()
+        const block = media.blockNow(item)
+        if (block) return block
 
-function removalText({ type, path }: MediaSelection) {
-    if (type === 'folder') return `Удалить папку «${baseName(path)}» и все файлы в ней? Вернуть их нельзя.`
-    return `Удалить «${media.allFiles.find((file) => file.path === path)?.name}»? Восстановить будет нельзя.`
+        await media.refreshSchedule()
+        if (item.type === 'folder') {
+            await media.walk(item.path)
+            if (countFiles(media.folders, item.path) === null) throw new Error('папка не открылась')
+        }
+        return await media.removalBlock(item)
+    } catch (error) {
+        return `Удалить сейчас нельзя: ${error instanceof Error ? error.message : ''}`
+    }
 }
 
 async function askRemoval() {
-    const item = media.selection
+    const item = selection.value
     if (!item || !can('delete') || media.busy !== null) return
-    const question: Removal = { item, text: 'Проверяем расписание…', state: 'checking' }
+    /** Причина отказа, `null` — ещё проверяем. */
+    const block = ref<string | null>(null)
+    const loss = () => (item.type === 'folder' ? folderLoss(media.folders, item.path) : 'Вернуть файл будет нельзя.')
+    const answer = ui.choose({
+        title: () => block.value || `Удалить «${labelOf(item)}»?`,
+        text: () => (block.value === null ? 'Проверяем расписание…' : block.value ? '' : loss()),
+        options: () => (block.value ? [] : [TEXTS.remove]),
+        cancel: () => (block.value ? 'ОК' : TEXTS.cancel),
+        waiting: () => block.value === null,
+        danger: true,
+    })
 
-    removal.value = question
-    void nextTick(() => refuse.value?.focus())
-    let next: Removal
-    try {
-        await media.refreshUsage()
-        let block = media.blockNow(item)
-
-        if (!block) {
-            await media.refreshSchedule()
-            if (item.type === 'folder') await media.walk(item.path)
-            if (item.type === 'folder' && countFiles(media.folders, item.path) === null) {
-                throw new Error('папка не открылась')
-            }
-            block = await media.removalBlock(item)
-        }
-        next = block ? { item, text: block, state: 'blocked' } : { item, text: removalText(item), state: 'allowed' }
-    } catch (error) {
-        const reason = error instanceof Error ? error.message : ''
-        next = { item, text: `Удалить сейчас нельзя: ${reason}`, state: 'blocked' }
-    }
-    if (removal.value?.item === item) removal.value = next
-}
-
-function closeRemoval() {
-    const path = removal.value?.item.path
-
-    removal.value = null
-    void focusRow(path)
-}
-
-async function confirmRemoval() {
-    const item = removal.value?.item
-
-    removal.value = null
-    if (!item) return
-    await media.remove(item)
-    newFolder.value?.focus()
-}
-
-function onKeydown(event: KeyboardEvent) {
-    const row = event.target as HTMLElement
-    if (!row.matches('.li') || drag.item) return
-    const { path, type } = row.dataset
-    const file = files.value.find((item) => item.path === path)
-
-    if (event.key === ' ' && file) {
-        if (!event.repeat) void togglePlay(file)
-    } else if (event.key === 'Enter' || event.key === ' ') row.click()
-    else if (event.key === 'Escape') media.selection = null
-    else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-        const all = [...(list.value?.querySelectorAll<HTMLElement>('.li[tabindex]') ?? [])]
-        all[all.indexOf(row) + (event.key === 'ArrowDown' ? 1 : -1)]?.focus()
-    } else if (path !== undefined && ['F2', 'Delete', 'Backspace'].includes(event.key)) {
-        media.selection = { type: type as MediaSelection['type'], path }
-        if (event.key === 'F2') startRename()
-        else void askRemoval()
-        // Delete и Backspace на таймлайне убирают ролик, сюда это относиться не должно.
-        event.stopPropagation()
-    } else return
-    event.preventDefault()
+    void checkRemoval(item).then((reason) => (block.value = reason))
+    if ((await answer) === null) return list.value?.focusRow(item.path)
+    if (await media.remove(item)) newFolder.value?.focus()
 }
 
 // Перетаскивание внутри пульта
@@ -248,7 +165,7 @@ function folderAt(element: Element | null) {
 
 useDropTarget('folder', {
     over(item, { clientX, clientY }) {
-        if (item.type === 'live' || flat.value || !canMove.value) return false
+        if (item.type === 'live' || list.value?.flat || !canMove.value) return false
         const folder = folderAt(document.elementFromPoint(clientX, clientY))
         const allowed = folder !== parentPath(item.path) && !isInside(folder, item.path)
 
@@ -260,21 +177,23 @@ useDropTarget('folder', {
         if (item.type === 'live') return
         const type = item.type === 'folder' ? 'folder' : 'file'
 
-        void media.moveTo({ type, path: item.path }, folderAt(document.elementFromPoint(clientX, clientY)))
+        void moveTo({ type, path: item.path }, folderAt(document.elementFromPoint(clientX, clientY)))
     },
 })
 
 const scrolling = useIntervalFn(
     () => {
-        const box = list.value?.getBoundingClientRect()
-        if (!box || drag.x < box.left || drag.x > box.right) return
-        const up = drag.y > box.top - SCROLL_EDGE && drag.y < box.top + SCROLL_EDGE
-        const down = drag.y > box.bottom - SCROLL_EDGE && drag.y < box.bottom + SCROLL_EDGE
+        const box = list.value?.box
+        if (!box) return
+        const { left, right, top, bottom } = box.getBoundingClientRect()
+        if (drag.x < left || drag.x > right) return
+        const up = drag.y > top - SCROLL_EDGE && drag.y < top + SCROLL_EDGE
+        const down = drag.y > bottom - SCROLL_EDGE && drag.y < bottom + SCROLL_EDGE
         if (!up && !down) return
-        const before = list.value!.scrollTop
+        const before = box.scrollTop
 
-        list.value!.scrollTop += up ? -SCROLL_STEP : SCROLL_STEP
-        if (list.value!.scrollTop !== before) refreshDrag()
+        box.scrollTop += up ? -SCROLL_STEP : SCROLL_STEP
+        if (box.scrollTop !== before) refreshDrag()
     },
     16,
     { immediate: false },
@@ -284,11 +203,6 @@ watch(
     (active) => (active ? scrolling.resume() : scrolling.pause()),
 )
 
-function dragFolder(event: PointerEvent, { path, name }: MediaFolder) {
-    if (canMove.value && !(event.target as HTMLElement).closest('input')) {
-        startDrag(event, { type: 'folder', path, name })
-    }
-}
 function dragLive(event: PointerEvent) {
     if (broadcast.online && !(event.target as HTMLElement).closest('button')) {
         startDrag(event, { type: 'live', clip: live })
@@ -301,7 +215,7 @@ function pickFiles(event: Event) {
     const input = event.target as HTMLInputElement
 
     // Копия списка: сброс поля, чтобы тот же файл можно было выбрать ещё раз, его опустошает.
-    void media.upload([...(input.files ?? [])])
+    void media.upload([...(input.files ?? [])], targetFolder.value)
     input.value = ''
 }
 
@@ -311,7 +225,7 @@ function carriesFiles({ dataTransfer }: DragEvent) {
 function filesTarget(event: DragEvent) {
     const element = event.target instanceof Element ? event.target : null
 
-    return !flat.value && element && list.value?.contains(element) ? folderAt(element) : undefined
+    return !list.value?.flat && element && list.value?.box?.contains(element) ? folderAt(element) : undefined
 }
 function stopFiles() {
     filesOver.value = false
@@ -333,20 +247,12 @@ useEventListener(window, 'dragleave', (event: DragEvent) => {
 useEventListener(window, 'drop', (event: DragEvent) => {
     if (!carriesFiles(event)) return
     stopFiles()
-    if (canUpload.value) void media.upload([...event.dataTransfer!.files], filesTarget(event))
+    if (canUpload.value) void media.upload([...event.dataTransfer!.files], filesTarget(event) ?? targetFolder.value)
 })
 useEventListener(window, 'beforeunload', (event: BeforeUnloadEvent) => {
     if (media.uploads.length) event.preventDefault()
 })
 
-watch(
-    () => media.uploads.length,
-    async (count, before) => {
-        if (count <= before) return
-        await nextTick()
-        list.value?.querySelector('.ld:last-of-type, .ld')?.scrollIntoView({ block: 'nearest' })
-    },
-)
 watch(
     () => broadcast.online,
     (online) => {
@@ -355,223 +261,108 @@ watch(
 )
 watch(
     () => media.channel,
-    () => (removal.value = renaming.value = null),
+    () => (view.value = 'folders'),
 )
-
-function retry({ folder }: { folder: string }) {
-    void (flat.value ? media.loadAll() : media.load(folder))
-}
-function emptyText(row: MediaRow & { type: 'note' }) {
-    return row.folder ? 'Перетащите ролик сюда' : 'Роликов пока нет'
-}
-function errorOf(folder: string) {
-    return media.errors[folder] ?? Object.values(media.errors)[0]
-}
 </script>
 <template>
     <aside class="lib" :class="{ files: filesOver, compact }" :aria-label="TEXTS.media">
-        <div class="vw" role="group" aria-label="Вид списка">
-            <button type="button" :aria-pressed="!flat" @click="setView('folders')">
-                <PultIcon name="folders" />Папки
-            </button>
-            <button type="button" :aria-pressed="flat" @click="setView('all')">
-                <PultIcon name="list" />Все файлы
-            </button>
-        </div>
-
-        <MiniPlayer
-            v-if="selectedFile && !removal"
-            ref="player"
-            :file="selectedFile"
-            :start="start"
-            @enlarge="(seconds, playing) => (enlarged = { seconds, playing })"
-            @moved="playhead = $event"
-        />
-
-        <div
+        <MediaList
             ref="list"
-            class="mlist"
-            :class="{ over: overFolder === '' }"
-            role="listbox"
-            :aria-label="flat ? 'Все файлы' : 'Папки и ролики'"
-            data-drop="folder"
-            @click.self="media.selection = null"
-            @keydown="onKeydown"
+            v-model:selection="selection"
+            v-model:view="view"
+            uploads
+            :over="overFolder"
+            :add="{ allowed: schedule.addHint === undefined, hint: addHint }"
+            :can-rename="canMove"
+            :drag-files="broadcast.online"
+            :drag-folders="canMove"
+            :playhead="playhead"
+            @pick="(_, seconds) => openAt(seconds)"
+            @play="togglePlay"
+            @add="schedule.add($event)"
+            @remove="askRemoval"
         >
-            <div class="li" role="option" aria-selected="false" tabindex="0" @pointerdown="dragLive">
-                <span class="th live" />
-                <span>
-                    <b>{{ TEXTS.live }}</b>
-                    <small>Камера или OBS</small>
-                </span>
-                <button
-                    type="button"
-                    :aria-label="`Поставить: ${TEXTS.live}. ${addHint(live.duration)}`"
-                    :title="addHint(live.duration)"
-                    :disabled="schedule.addHint !== undefined"
-                    @click="schedule.add(live)"
-                >
-                    +
-                </button>
-            </div>
-
-            <template v-for="row in rows" :key="row.key">
-                <div
-                    v-if="row.type === 'folder'"
-                    class="li dir"
-                    :class="{
-                        op: row.opened,
-                        over: overFolder === row.folder.path,
-                        gone: media.busy === row.folder.path,
-                    }"
-                    :style="{ '--lv': row.level }"
-                    role="option"
-                    tabindex="0"
-                    data-type="folder"
-                    :data-path="row.folder.path"
-                    :data-folder="row.folder.path"
-                    :aria-selected="isSelected('folder', row.folder.path)"
-                    :aria-expanded="row.opened"
-                    @click="clickFolder(row.folder)"
-                    @pointerdown="dragFolder($event, row.folder)"
-                >
-                    <PultIcon name="folder" />
-                    <NameInput
-                        v-if="renaming === row.folder.path"
-                        :name="row.folder.name"
-                        label="Имя папки"
-                        @done="finishRename({ type: 'folder', path: row.folder.path }, $event)"
-                    />
-                    <b v-else :title="row.folder.name">{{ row.folder.name }}</b>
-                    <small class="num">{{ row.count }}</small>
-                    <PultIcon name="caretRight" />
-                </div>
-
-                <FileRow
-                    v-else-if="row.type === 'file'"
-                    :class="{ gone: media.busy === row.file.path }"
-                    :style="{ '--lv': row.level }"
-                    data-type="file"
-                    :data-path="row.file.path"
-                    :data-folder="row.file.folder"
-                    :aria-selected="isSelected('file', row.file.path)"
-                    :file="row.file"
-                    :renaming="renaming === row.file.path"
-                    :with-folder="flat"
-                    :can-drag="broadcast.online"
-                    :can-add="schedule.addHint === undefined"
-                    :add-hint="addHint(row.file.duration)"
-                    :playhead="isSelected('file', row.file.path) ? playhead : null"
-                    @pick="selectFile(row.file.path, $event)"
-                    @click="clickFile(row.file.path)"
-                    @add="schedule.add($event)"
-                    @renamed="finishRename({ type: 'file', path: row.file.path }, $event)"
+            <template #between>
+                <MiniPlayer
+                    v-if="selectedFile"
+                    ref="player"
+                    :file="selectedFile"
+                    :start="start"
+                    @enlarge="(seconds, playing) => (enlarged = { seconds, playing })"
+                    @moved="playhead = $event"
                 />
-
-                <div
-                    v-else-if="row.type === 'upload'"
-                    class="li ld"
-                    :style="{ '--lv': row.level }"
-                    :data-folder="row.upload.folder"
-                >
-                    <span class="th" />
+            </template>
+            <template #first>
+                <div class="li" role="option" aria-selected="false" tabindex="0" @pointerdown="dragLive">
+                    <span class="th live" />
                     <span>
-                        <b :title="row.upload.name">{{ withoutExtension(row.upload.name) }}</b>
-                        <small class="num">{{
-                            row.upload.progress === null
-                                ? 'В очереди'
-                                : `Загрузка ${Math.round(row.upload.progress * 100)}%`
-                        }}</small>
-                        <progress max="1" :value="row.upload.progress ?? 0" :aria-label="row.upload.name" />
+                        <b>{{ TEXTS.live }}</b>
+                        <small>Камера или OBS</small>
                     </span>
                     <button
                         type="button"
-                        :aria-label="`Отменить загрузку: ${row.upload.name}`"
-                        @click="media.cancelUpload(row.upload.id)"
+                        :aria-label="`Поставить: ${TEXTS.live}. ${addHint(live.duration)}`"
+                        :title="addHint(live.duration)"
+                        :disabled="schedule.addHint !== undefined"
+                        @click="schedule.add(live)"
                     >
-                        ×
+                        +
                     </button>
                 </div>
-
-                <div v-else class="none" :style="{ '--lv': row.level }" :data-folder="row.folder">
-                    <template v-if="row.note === 'error'">
-                        {{ errorOf(row.folder) }}
-                        <button type="button" class="again" @click="retry(row)">{{ TEXTS.retry }}</button>
-                    </template>
-                    <template v-else>{{ row.note === 'loading' ? 'Загружаем список…' : emptyText(row) }}</template>
-                </div>
             </template>
-        </div>
+        </MediaList>
 
-        <template v-if="!removal">
-            <button v-if="!compact" type="button" class="upl" :disabled="!canUpload" @click="picker?.click()">
+        <button v-if="!compact" type="button" class="upl" :disabled="!canUpload" @click="picker?.click()">
+            <PultIcon name="plus" />
+            <b>Загрузить</b>
+            <small>{{ uploadHint }}</small>
+        </button>
+        <input ref="picker" type="file" :accept="accept" multiple hidden @change="pickFiles" />
+        <div class="fb">
+            <button
+                v-if="compact"
+                type="button"
+                class="sq"
+                aria-label="Загрузить видео"
+                :title="`Загрузить видео. ${uploadHint}`"
+                :disabled="!canUpload"
+                @click="picker?.click()"
+            >
                 <PultIcon name="plus" />
-                <b>Загрузить</b>
-                <small>{{ uploadHint }}</small>
             </button>
-            <input ref="picker" type="file" :accept="accept" multiple hidden @change="pickFiles" />
-            <div class="fb">
-                <button
-                    v-if="compact"
-                    type="button"
-                    class="sq"
-                    aria-label="Загрузить видео"
-                    :title="`Загрузить видео. ${uploadHint}`"
-                    :disabled="!canUpload"
-                    @click="picker?.click()"
-                >
-                    <PultIcon name="plus" />
-                </button>
-                <button
-                    v-if="!flat"
-                    ref="newFolder"
-                    type="button"
-                    :title="target ? `Новая папка в «${target}»` : 'Новая папка'"
-                    :disabled="!can('create_directory') || media.busy !== null"
-                    @click="createFolder"
-                >
-                    <PultIcon name="folderPlus" />Папка
-                </button>
-                <span class="sp" />
-                <button
-                    type="button"
-                    class="sq"
-                    aria-label="Переименовать"
-                    title="Переименовать"
-                    :disabled="!media.selection || !canMove || media.busy !== null"
-                    @click="startRename"
-                >
-                    <PultIcon name="pencil" />
-                </button>
-                <button
-                    type="button"
-                    class="sq"
-                    :aria-label="TEXTS.remove"
-                    :title="TEXTS.remove"
-                    :disabled="!media.selection || !can('delete') || media.busy !== null"
-                    @click="askRemoval"
-                >
-                    <PultIcon name="trash" />
-                </button>
-            </div>
-        </template>
-        <div v-else class="fask" role="alertdialog" aria-labelledby="media-removal" @keydown.esc.stop="closeRemoval">
-            <p id="media-removal" aria-live="polite">{{ removal.text }}</p>
-            <div>
-                <button ref="refuse" type="button" class="pbtn" @click="closeRemoval">
-                    {{ removal.state === 'blocked' ? 'ОК' : TEXTS.cancel }}
-                </button>
-                <button v-if="removal.state === 'allowed'" type="button" class="pbtn red" @click="confirmRemoval">
-                    {{ TEXTS.remove }}
-                </button>
-            </div>
+            <button
+                v-if="view === 'folders'"
+                ref="newFolder"
+                type="button"
+                :title="target ? `Новая папка в «${target}»` : 'Новая папка'"
+                :disabled="!can('create_directory') || media.busy !== null"
+                @click="createFolder"
+            >
+                <PultIcon name="folderPlus" />Папка
+            </button>
+            <span class="sp" />
+            <button
+                type="button"
+                class="sq"
+                aria-label="Переименовать"
+                title="Переименовать"
+                :disabled="!selection || !canMove || media.busy !== null"
+                @click="list?.startRename()"
+            >
+                <PultIcon name="pencil" />
+            </button>
+            <RemoveButton
+                class="sq"
+                :disabled="!selection || !can('delete') || media.busy !== null"
+                @click="askRemoval"
+            />
         </div>
 
         <MediaPreview
             v-if="enlarged && selectedFile"
             :file="selectedFile"
             :start="enlarged"
-            :files="files"
+            :files="clips"
             :can-add="schedule.addHint === undefined"
             :add-hint="addHint(selectedFile.duration)"
             @show="selectFile($event.path)"
@@ -588,45 +379,12 @@ function errorOf(folder: string) {
     &.compact .mlist {
         flex: 1 0 132px;
     }
-    .li .th:not(.live) {
-        background-color: #1a1a1a;
-    }
-    .li .th {
-        position: relative;
-    }
-    .li .th i {
-        position: absolute;
-        inset-block: 0;
-        width: 2px;
-        margin-left: -1px;
-        background: var(--sel);
-    }
-    .none .again {
-        color: var(--ink);
-        text-decoration: underline;
-        text-underline-offset: 2px;
-    }
     @media (pointer: coarse), (max-width: 600px) {
-        .li {
-            grid-template-columns: 54px 1fr 40px;
-        }
-        .li button {
-            width: 40px;
-            height: 40px;
-        }
-        .li.dir {
-            min-height: 40px;
-        }
-        .vw button,
-        .fb button,
-        .none .again {
+        .fb button {
             min-height: 40px;
         }
         .fb .sq {
             width: 40px;
-        }
-        .fask .pbtn {
-            min-height: 40px;
         }
     }
 }

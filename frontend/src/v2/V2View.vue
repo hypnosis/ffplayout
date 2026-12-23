@@ -17,10 +17,11 @@ import StatusBar from './panels/StatusBar.vue'
 import TimelinePanel from './panels/TimelinePanel.vue'
 import TransportPanel from './panels/TransportPanel.vue'
 import { useBroadcast } from './stores/broadcast'
+import { useLayers } from './stores/layers'
 import { useMedia } from './stores/media'
 import { useOutputs } from './stores/outputs'
 import { useSchedule } from './stores/schedule'
-import { textOf, usePultUi } from './stores/ui'
+import { type NoteAction, optionsOf, textOf, usePultUi } from './stores/ui'
 import { TEXTS } from './texts'
 import { drag } from './useDrag'
 import './v2.css'
@@ -35,6 +36,7 @@ const router = useRouter()
 const ui = usePultUi()
 const broadcast = useBroadcast()
 const schedule = useSchedule()
+const layers = useLayers()
 const media = useMedia()
 const outputs = useOutputs()
 const dialog = useTemplateRef('dialog')
@@ -55,6 +57,7 @@ watch(
         if (id === undefined) return
         broadcast.connect(id)
         schedule.open(id)
+        layers.open(id)
         media.open(id)
         outputs.open(id)
     },
@@ -73,6 +76,7 @@ watch(
     (online) => {
         if (!online) return
         schedule.retrySave()
+        layers.retrySave()
         refreshDays()
     },
 )
@@ -89,7 +93,12 @@ watch(
 )
 watch(
     () => ui.question,
-    (question) => (question ? dialog.value?.showModal() : dialog.value?.close()),
+    (question) => {
+        if (!question) return dialog.value?.close()
+        if (!dialog.value?.open) dialog.value?.showModal()
+        // Окно могло остаться от прошлого вопроса вместе с фокусом.
+        dialog.value?.querySelector<HTMLElement>('[autofocus]')?.focus()
+    },
     { flush: 'post' },
 )
 
@@ -97,6 +106,7 @@ function refreshDays() {
     if (!broadcast.online || document.hidden) return
     void schedule.takeDrafts()
     visibleDays.value.forEach((date) => void schedule.refresh(date))
+    void layers.refresh()
 }
 
 useIntervalFn(refreshDays, REFRESH_MS)
@@ -104,16 +114,23 @@ useEventListener(window, 'focus', refreshDays)
 // Файл, брошенный мимо «Медиа», браузер открыл бы вместо пульта.
 useEventListener(window, ['dragover', 'drop'], (event: Event) => event.preventDefault())
 
+const atRisk = computed(() => schedule.atRisk || layers.atRisk)
+const lossText = computed(() => {
+    if (!layers.atRisk) return 'Расписание не сохранено.'
+    return schedule.atRisk ? 'Расписание и слои не сохранены.' : 'Слои не сохранены.'
+})
+
 useEventListener(window, 'beforeunload', (event: BeforeUnloadEvent) => {
-    if (schedule.atRisk) event.preventDefault()
+    if (atRisk.value) event.preventDefault()
 })
 onBeforeRouteLeave(async () => {
-    if (!schedule.atRisk || !auth.isLogin) return true
-    await Promise.race([schedule.flush(), new Promise((resolve) => setTimeout(resolve, LEAVE_WAIT_MS))])
-    if (!schedule.atRisk) return true
+    if (!atRisk.value || !auth.isLogin) return true
+    const saved = Promise.all([schedule.flush(), layers.flush()])
+    await Promise.race([saved, new Promise((resolve) => setTimeout(resolve, LEAVE_WAIT_MS))])
+    if (!atRisk.value) return true
     const leave = await ui.ask({
         title: 'Уйти без сохранения?',
-        text: 'Расписание не сохранено.',
+        text: lossText.value,
         yes: 'Уйти',
         danger: true,
     })
@@ -124,11 +141,27 @@ onBeforeRouteLeave(async () => {
 })
 
 /** Кнопки вопроса: главная стоит последней, справа. */
-const options = computed(() => (ui.question?.options ?? []).map((option, index) => ({ option, index })).reverse())
+const options = computed(() =>
+    ui.question
+        ? optionsOf(ui.question)
+              .map((option, index) => ({ option, index }))
+              .reverse()
+        : [],
+)
+const questionText = computed(() => ui.question?.text && textOf(ui.question.text))
 
 /** Событие приходит с задержкой: на экране уже может быть следующий вопрос. */
 function closed() {
     if (!dialog.value?.open) ui.reply(null)
+}
+
+function press(action: NoteAction) {
+    ui.withdraw()
+    action.run()
+}
+/** Мышь ушла, но в плашке остался фокус, или наоборот: она ещё нужна. */
+function leaveOffer({ currentTarget }: Event) {
+    if (!(currentTarget as HTMLElement).matches(':hover, :focus-within')) ui.resumeOffer()
 }
 
 onBeforeUnmount(() => {
@@ -181,11 +214,25 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="notes" role="status">
-            <div v-for="note in ui.notes" :key="note.id" class="note" :class="{ err: note.error }">{{ note.text }}</div>
+            <template v-for="note in ui.notes" :key="note.id">
+                <div
+                    v-if="note.action"
+                    class="ts"
+                    @pointerenter="ui.holdOffer()"
+                    @pointerleave="leaveOffer"
+                    @focusin="ui.holdOffer()"
+                    @focusout="leaveOffer"
+                >
+                    <span>{{ note.text }}</span>
+                    <button type="button" @click="press(note.action)">{{ note.action.label }}</button>
+                </div>
+                <div v-else class="note" :class="{ err: note.error }">{{ note.text }}</div>
+            </template>
         </div>
 
         <dialog
             ref="dialog"
+            class="dq"
             aria-labelledby="pult-question"
             :closedby="ui.question?.noCancel ? 'any' : undefined"
             @close="closed"
@@ -198,10 +245,10 @@ onBeforeUnmount(() => {
                 >
                     {{ textOf(ui.question.title) }}
                 </h2>
-                <p v-if="ui.question.text">{{ textOf(ui.question.text) }}</p>
+                <p v-if="questionText" aria-live="polite">{{ questionText }}</p>
                 <div>
-                    <button v-if="!ui.question.noCancel" type="button" class="pbtn" @click="ui.reply(null)">
-                        {{ TEXTS.cancel }}
+                    <button v-if="!ui.question.noCancel" type="button" class="pbtn" autofocus @click="ui.reply(null)">
+                        {{ textOf(ui.question.cancel ?? TEXTS.cancel) }}
                     </button>
                     <button
                         v-for="{ option, index } in options"
@@ -209,6 +256,7 @@ onBeforeUnmount(() => {
                         type="button"
                         class="pbtn"
                         :class="index === 0 && (ui.question.danger ? 'red' : 'blue')"
+                        :disabled="ui.question.waiting?.()"
                         @click="ui.reply(index)"
                     >
                         {{ textOf(option) }}

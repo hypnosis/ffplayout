@@ -1,7 +1,7 @@
 /*
  * Стили пульта. Всё вложено в .pult: старые экраны не задеты, а правила без слоя сильнее слоёв Tailwind и daisyUI.
  * Имена классов как в макете. Отличаются занятые daisyUI: .btn → .pbtn, .menu → .pmenu. Идентификаторы макета стали
- * классами: #vw → .vw, #list → .mlist, #up → .upl, #fb → .fb, #fask → .fask, #nx → .nxl, #now → .nowb.
+ * классами: #vw → .vw, #list → .mlist, #up → .upl, #fb → .fb, #nx → .nxl, #now → .nowb.
  */
 .pult {
     color-scheme: dark;
@@ -554,6 +554,29 @@
         flex-direction: column;
         gap: 8px;
     }
+    .lq {
+        flex: none;
+        display: block;
+        width: 100%;
+        min-height: 40px;
+        margin: 0;
+        padding: 0 10px;
+        background: #1a1a1a;
+        border: 1px solid #777;
+        border-radius: 6px;
+        font-size: 15px;
+        user-select: text;
+    }
+    .lq::placeholder {
+        color: #b5b5b5;
+        opacity: 1;
+    }
+    /* Поле мельче 16 пикселей телефон при нажатии приближает вместе со всей страницей. */
+    @media (pointer: coarse) {
+        .lq {
+            font-size: 16px;
+        }
+    }
     .vw {
         display: grid;
         grid-template-columns: 1fr 1fr;
@@ -687,21 +710,6 @@
         width: 20px;
         height: 20px;
         fill: currentColor;
-    }
-    .fask {
-        background: #363636;
-        border-radius: 7px;
-        padding: 12px;
-        font-size: 14px;
-    }
-    .fask p {
-        margin: 0 0 10px;
-        overflow-wrap: anywhere;
-    }
-    .fask div {
-        display: flex;
-        gap: 6px;
-        justify-content: flex-end;
     }
     .li.dir {
         grid-template-columns: 22px 1fr auto 14px;
@@ -1081,12 +1089,70 @@
         color: var(--muted);
         margin: 12px 0 0;
     }
-    dialog div {
+    /* Только ряд кнопок: внутри окна бывают и чужие блоки. */
+    dialog > div,
+    dialog > form > div {
         display: flex;
         flex-wrap: wrap;
         justify-content: flex-end;
         gap: 8px;
         margin-top: 18px;
+    }
+    /* список файлов в окне */
+    .pick {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+    }
+    .pick .mlist {
+        display: block;
+        flex: none;
+        height: min(360px, 50vh);
+        max-height: none;
+    }
+    .pick .li {
+        cursor: pointer;
+    }
+    /* вопрос */
+    .dq {
+        width: min(320px, calc(100% - 32px));
+        background: #3a3a3a;
+        border-color: #6a6a6a;
+        box-shadow: 0 18px 50px #000a;
+    }
+    .dq::backdrop {
+        background: #0008;
+    }
+    .dq h2 {
+        margin: 0;
+        font-size: 17px;
+        overflow-wrap: anywhere;
+    }
+    .dq p {
+        margin: 6px 0 0;
+        font-size: 15px;
+        color: #cfcfcf;
+        overflow-wrap: anywhere;
+    }
+    .dq > div {
+        gap: 12px;
+    }
+    .dq .pbtn {
+        flex: 1 1 calc(50% - 6px);
+        min-height: 44px;
+        padding: 0 8px;
+    }
+    .dq .pbtn:not(.red, .blue) {
+        background: #575757;
+    }
+    .dq .pbtn:not(.red, .blue):hover {
+        background: #666;
+    }
+    .dq .pbtn.red {
+        background: #b3202c;
+    }
+    .dq .pbtn.red:hover:not(:disabled) {
+        background: #c92a37;
     }
     @container (max-width:960px) {
         .app,
@@ -1216,6 +1282,34 @@
         font-size: 14px;
         overflow-wrap: anywhere;
         pointer-events: auto;
+    }
+    /* плашка с кнопкой */
+    .ts {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        max-width: 100%;
+        padding: 6px 6px 6px 18px;
+        border: 1px solid #6a6a6a;
+        border-radius: 12px;
+        background: #3a3a3a;
+        color: #fff;
+        box-shadow: 0 12px 36px #000a;
+        pointer-events: auto;
+    }
+    .ts span {
+        overflow-wrap: anywhere;
+    }
+    .ts button {
+        flex: none;
+        min-height: 44px;
+        padding: 0 14px;
+        border-radius: 8px;
+        color: #f5c518;
+        font-weight: 700;
+    }
+    .ts button:hover {
+        background: #4d4d4d;
     }
     .note.err {
         color: #ff8d97;

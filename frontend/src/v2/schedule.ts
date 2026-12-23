@@ -428,8 +428,38 @@ export interface HistoryStep {
     date: string
     clips: Clip[]
     fillers: GapFiller[]
-    /** Шаг изменил то, что в эфире: как и у каких роликов. Пока это в эфире, шаг можно вернуть. */
-    air?: { action: 'remove' | 'trim' | 'play'; ids: string[] }
+    /** Шаг изменил то, что в эфире: как и у каких роликов. Пока это в эфире, шаг можно вернуть. `redo` — это возврат. */
+    air?: { action: 'remove' | 'trim' | 'play'; ids: string[]; redo?: boolean }
+}
+
+/** Шаг, который вернёт день из того, к чему ведёт `step`, обратно к `now`. */
+export function reverseStep(
+    { date, air }: HistoryStep,
+    { clips, fillers }: Pick<HistoryStep, 'clips' | 'fillers'>,
+): HistoryStep {
+    return { date, clips, fillers, ...(air && { air: { ...air, redo: !air.redo } }) }
+}
+
+/** Ролики, которые шаг менял в эфире, если на месте `position` до сих пор они. `now` — ролики дня сейчас. */
+export function airOfStep({ clips, air }: HistoryStep, now: readonly Clip[], position: number): string[] {
+    if (!air) return []
+    const { action, ids, redo = false } = air
+    const covers = (list: readonly Clip[]) => {
+        const clip = list.find((item) => item.start <= position && end(item) > position)
+
+        return clip !== undefined && ids.includes(clip.id)
+    }
+    // Ролик, которого сейчас в эфире нет, возвращается с того места, где был бы сейчас.
+    const returns = redo ? action === 'play' : action === 'remove'
+    const onAir = returns ? covers(clips) : covers(now) && (!redo || action === 'remove' || covers(clips))
+
+    return onAir ? ids : []
+}
+
+/** Надо ли спросить перед шагом, который меняет эфир. `shifted` — эфир идёт со сдвигом и прыгнет на другое место. */
+export function asksOnAir({ air }: HistoryStep, shifted: boolean) {
+    if (air?.action === 'remove') return air.redo === true
+    return air?.action === 'play' || shifted
 }
 
 export interface RevertOptions {
@@ -477,18 +507,18 @@ export function firstChange(
  * Вычищает из отмены удалённый файл или папку. Что стоит в самом дне, остаётся: это уже вышло в эфир. Шаги, которые после
  * этого ничего не меняют, пропадают.
  */
-export function forgetInHistory(
-    history: readonly HistoryStep[],
+export function forgetInHistory<T extends HistoryStep>(
+    history: readonly T[],
     path: string,
     stateOf: (date: string) => Pick<HistoryStep, 'clips' | 'fillers'>,
-): HistoryStep[] {
+): T[] {
     const following = new Map<string, string>()
     const signature = ({ clips, fillers }: Pick<HistoryStep, 'clips' | 'fillers'>) =>
         JSON.stringify([
             byStart(clips).map(clipKey),
             fillers.map(({ start, end: until, source }) => [start, until, source]),
         ])
-    const result: HistoryStep[] = []
+    const result: T[] = []
 
     for (const step of [...history].reverse()) {
         const now = stateOf(step.date)

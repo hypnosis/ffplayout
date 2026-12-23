@@ -3,12 +3,18 @@ import { defineStore } from 'pinia'
 import { useConfig } from '@/stores/config'
 import * as api from '../api'
 import { dayName } from '../format'
+import { OVERLAY_FOLDER } from '../layers'
 import {
     baseName,
+    type FolderListing,
     freeFolderName,
+    isClip,
+    isPicture,
     isTaken,
+    listFiles,
     nameProblem,
     parentPath,
+    picturesOf,
     sizeOf,
     type Sizes,
     subtree,
@@ -18,15 +24,18 @@ import {
     withoutExtension,
 } from '../media'
 import { displayName, isInside, relativeSource } from '../schedule'
-import type { ClipSource, FolderContent, MediaFile, Permissions } from '../types'
+import type { ClipSource, MediaFile, Permissions } from '../types'
 import { forgetStrips } from '../useStrip'
 import { useBroadcast } from './broadcast'
+import { useLayers } from './layers'
 import { useSchedule } from './schedule'
 import { usePultUi } from './ui'
 
 const PROGRESS_MS = 250
 /** Сервер принимает не больше 16 запросов в секунду на всю страницу, обход папок не должен занять их все. */
 const PAUSE_MS = 100
+/** На папку уходит два запроса. */
+const WALK_PAUSE_MS = 2 * PAUSE_MS
 /** Размеры собираются тихо, в стороне от остальных запросов: не чаще трёх в секунду. */
 const MEASURE_PAUSE_MS = 330
 const MEASURE_RETRY_MS = 60_000
@@ -57,7 +66,8 @@ function readSizes(channel: number): Sizes {
         return {}
     }
 }
-const labelOf = ({ type, path }: MediaSelection) =>
+/** Как файл или папка названы на экране. */
+export const labelOf = ({ type, path }: MediaSelection) =>
     type === 'folder' ? baseName(path) : withoutExtension(baseName(path))
 
 export function toClipSource({ path, name, duration }: MediaFile): ClipSource {
@@ -67,12 +77,11 @@ export function toClipSource({ path, name, duration }: MediaFile): ClipSource {
 export const useMedia = defineStore('pult-media', {
     state: () => ({
         channel: null as number | null,
-        view: 'folders' as 'folders' | 'all',
         /** Загруженные папки по пути, корень — пустая строка. */
-        folders: {} as Record<string, FolderContent>,
+        folders: {} as Record<string, FolderListing>,
         errors: {} as Record<string, string>,
-        opened: [] as string[],
-        selection: null as MediaSelection | null,
+        /** Последний перенос или удаление, у удаления `to` — `null`. По нему списки правят раскрытые папки и выбор. */
+        relocation: null as { from: string; to: string | null } | null,
         uploads: [] as UploadItem[],
         /** Путь, который сейчас переносится или удаляется. */
         busy: null as string | null,
@@ -82,16 +91,8 @@ export const useMedia = defineStore('pult-media', {
     }),
 
     getters: {
-        /** Все файлы из загруженных папок, по имени. */
-        allFiles: (state): MediaFile[] =>
-            Object.values(state.folders)
-                .flatMap((folder) => folder.files)
-                .sort((a, b) => a.name.localeCompare(b.name, 'ru', { numeric: true })),
-        /** Папка, куда попадут загрузка и новая папка. */
-        targetFolder: (state): string => {
-            if (!state.selection) return ''
-            return state.selection.type === 'folder' ? state.selection.path : parentPath(state.selection.path)
-        },
+        /** Все ролики из загруженных папок, по имени. */
+        allFiles: (state): MediaFile[] => listFiles(state.folders, isClip),
         /** Сколько байт занимают ролики. `null` — посчитано ещё не всё. */
         usedBytes: (state): number | null =>
             Object.keys(state.errors).length ? null : totalBytes(state.folders, state.sizes),
@@ -126,15 +127,24 @@ export const useMedia = defineStore('pult-media', {
             try {
                 const content = await api.browse(this.channel!, path)
                 if (own !== session) return
+                const names = await api.listFileNames(this.channel!, path)
+                if (own !== session) return
                 const { extensions } = this
                 const shown = (file: MediaFile) =>
-                    !extensions.length || extensions.some((item) => file.fileName.toLowerCase().endsWith(`.${item}`))
+                    !isPicture(file) &&
+                    (!extensions.length || extensions.some((item) => file.fileName.toLowerCase().endsWith(`.${item}`)))
+                const folders = content.folders.filter((folder) => folder.path !== OVERLAY_FOLDER)
                 const gone = (this.folders[path]?.folders ?? []).filter(
-                    (old) => !content.folders.some((folder) => folder.path === old.path),
+                    (old) => !folders.some((folder) => folder.path === old.path),
                 )
 
                 gone.forEach((folder) => this.forget(folder.path))
-                this.folders[path] = { folders: content.folders, files: content.files.filter(shown) }
+                this.folders[path] = {
+                    folders,
+                    files: content.files.filter(shown),
+                    images: picturesOf(path, names),
+                    names,
+                }
                 void this.measure()
             } catch (error) {
                 if (own === session) this.errors[path] = api.errorText(error)
@@ -185,20 +195,6 @@ export const useMedia = defineStore('pult-media', {
             }
         },
 
-        toggle(path: string) {
-            if (this.opened.includes(path)) {
-                this.opened = this.opened.filter((item) => item !== path)
-                return
-            }
-            this.opened.push(path)
-            void this.load(path)
-        },
-
-        /** Раскрывает папку вместе с родителями. */
-        reveal(path: string) {
-            for (let item = path; item; item = parentPath(item)) if (!this.opened.includes(item)) this.toggle(item)
-        },
-
         /** Обходит папку со всеми вложенными. */
         async walk(root: string) {
             const own = session
@@ -207,7 +203,7 @@ export const useMedia = defineStore('pult-media', {
             // Папки по одной: сервер ограничивает число запросов в секунду.
             for (let path = queue.shift(); path !== undefined; path = queue.shift()) {
                 await this.load(path)
-                await pause()
+                await pause(WALK_PAUSE_MS)
                 if (own !== session) return
                 queue.push(...(this.folders[path]?.folders ?? []).map((folder) => folder.path))
             }
@@ -222,18 +218,8 @@ export const useMedia = defineStore('pult-media', {
             if (own === session) walking = false
         },
 
-        setView(view: 'folders' | 'all') {
-            const { selection } = this
-
-            this.view = view
-            if (view === 'all') {
-                if (selection?.type === 'folder') this.selection = null
-                void this.loadAll()
-            } else if (selection) this.reveal(parentPath(selection.path))
-        },
-
-        /** Выполняет одну правку хранилища за раз. */
-        async change(path: string, failure: string, task: () => Promise<boolean>) {
+        /** Выполняет одну правку хранилища за раз. `false` — не вышло. */
+        async change<T>(path: string, failure: string, task: () => Promise<T | false>): Promise<T | false> {
             if (this.busy !== null) return false
             const own = session
 
@@ -247,7 +233,7 @@ export const useMedia = defineStore('pult-media', {
                 if (own === session) this.busy = null
             }
         },
-        refuse(reason: string) {
+        refuse(reason: string): false {
             usePultUi().say(reason, true)
             return false
         },
@@ -260,39 +246,34 @@ export const useMedia = defineStore('pult-media', {
             return content
         },
 
-        /** Создаёт «Новую папку» и выбирает её. Имя пользователь меняет следующим шагом. */
+        /** Создаёт «Новую папку» и возвращает её путь. Имя пользователь меняет следующим шагом. */
         createFolder(parent: string) {
             return this.change(parent, 'Папка не создана', async () => {
                 const path = api.joinPath(parent, freeFolderName(await this.fresh(parent)))
 
                 await api.createFolder(this.channel!, path)
                 await this.load(parent)
-                this.reveal(path)
-                this.selection = { type: 'folder', path }
-                return true
+                return path
             })
         },
 
-        /** `name` — имя файла с расширением или имя папки. */
+        /** `name` — имя файла с расширением или имя папки. Возвращает новый путь. */
         async rename(item: MediaSelection, name: string) {
             const problem = nameProblem(name)
 
             if (problem) return this.refuse(problem)
             return this.relocate(item, api.joinPath(parentPath(item.path), name), 'Не удалось переименовать')
         },
-        /** Переносит файл или папку внутрь `folder`. */
-        async moveTo(item: MediaSelection, folder: string) {
-            const moved = await this.relocate(item, api.joinPath(folder, baseName(item.path)), 'Не удалось перенести')
-
-            if (moved) this.reveal(folder)
-            return moved
+        /** Переносит файл или папку внутрь `folder`. Возвращает новый путь. */
+        moveTo(item: MediaSelection, folder: string) {
+            return this.relocate(item, api.joinPath(folder, baseName(item.path)), 'Не удалось перенести')
         },
 
-        relocate(item: MediaSelection, to: string, failure: string) {
+        relocate(item: MediaSelection, to: string, failure: string): Promise<string | false> {
             const { type, path: from } = item
             const parent = parentPath(to)
 
-            if (from === to) return Promise.resolve(true)
+            if (from === to) return Promise.resolve(to)
             return this.change(from, failure, async () => {
                 const schedule = useSchedule()
 
@@ -307,7 +288,7 @@ export const useMedia = defineStore('pult-media', {
                 }
                 // Файл в эфире, заставку и логотип сервер ищет по старому пути.
                 await this.refreshUsage()
-                const block = this.blockNow(item)
+                const block = this.blockNow(item) || (await this.layerBlock(item))
                 if (block) return this.refuse(block)
 
                 await api.renamePath(this.channel!, from, to)
@@ -316,8 +297,7 @@ export const useMedia = defineStore('pult-media', {
                 await this.load(parentPath(from))
                 if (parent !== parentPath(from)) await this.load(parent)
                 if (type === 'folder') await this.walk(to)
-                this.selection = { type, path: to }
-                return true
+                return to
             })
         },
 
@@ -385,10 +365,22 @@ export const useMedia = defineStore('pult-media', {
             const schedule = useSchedule()
             const use = (await schedule.usesOf(item.path))[0]
 
+            if (!use) return this.layerBlock(item)
+            const place = this.placeText(use.date, use.clip.start)
+            return `«${use.clip.name}» стоит в эфире: ${place}. Сначала уберите его с таймлайна.`
+        },
+        /** То же про слои: файл нужен картинке слоя. */
+        async layerBlock({ path }: MediaSelection): Promise<string> {
+            const use = (await useLayers().usesOf(path))[0]
+
             if (!use) return ''
-            const day = dayName(use.date, useBroadcast().today ?? '').toLowerCase()
-            const time = schedule.timeText(use.clip.start)
-            return `«${use.clip.name}» стоит в эфире: ${day} в ${time}. Сначала уберите его с таймлайна.`
+            return `«${use.title}» стоит слоем: ${this.placeText(use.start.date, use.start.seconds)}. Сначала удалите слой.`
+        },
+        /** «завтра в 15:18». */
+        placeText(date: string, seconds: number) {
+            const day = dayName(date, useBroadcast().today ?? '').toLowerCase()
+
+            return `${day} в ${useSchedule().timeText(seconds)}`
         },
 
         /** Удаляет насовсем. Вопрос «точно?» задаёт панель. */
@@ -402,7 +394,6 @@ export const useMedia = defineStore('pult-media', {
                 await api.removePath(this.channel!, path, type === 'folder')
                 useSchedule().forgetSource(path)
                 this.forget(path)
-                this.selection = null
                 await this.load(parentPath(path))
                 return true
             })
@@ -412,8 +403,22 @@ export const useMedia = defineStore('pult-media', {
             return this.uploads.some((upload) => isInside(upload.folder, path))
         },
 
-        /** Убирает из памяти папку, которой больше нет на прежнем месте. */
+        /** Файла или папки больше нет. */
         forget(path: string) {
+            this.dropKnown(path)
+            this.relocation = { from: path, to: null }
+        },
+        /** Файл или папку перенесли. */
+        follow(from: string, to: string) {
+            // Размер от переноса не меняется, спрашивать его снова не нужно.
+            for (const [path, size] of Object.entries(this.sizes)) {
+                if (isInside(path, from)) this.sizes[to + path.slice(from.length)] = size
+            }
+            this.dropKnown(from)
+            this.relocation = { from, to }
+        },
+        /** Убирает из памяти всё, что известно о прежнем месте. */
+        dropKnown(path: string) {
             for (const key of subtree(this.folders, path)) {
                 delete this.folders[key]
                 delete this.errors[key]
@@ -421,37 +426,22 @@ export const useMedia = defineStore('pult-media', {
             for (const key of Object.keys(this.sizes)) if (isInside(key, path)) delete this.sizes[key]
             this.saveSizes()
             forgetStrips(this.channel!, path)
-            this.opened = this.opened.filter((item) => !isInside(item, path))
-            if (this.selection && isInside(this.selection.path, path)) this.selection = null
-        },
-        /** Папку перенесли: раскрытое внутри неё остаётся раскрытым. */
-        follow(from: string, to: string) {
-            const opened = this.opened.map((item) => (isInside(item, from) ? to + item.slice(from.length) : item))
-
-            // Размер от переноса не меняется, спрашивать его снова не нужно.
-            for (const [path, size] of Object.entries(this.sizes)) {
-                if (isInside(path, from)) this.sizes[to + path.slice(from.length)] = size
-            }
-            this.forget(from)
-            this.opened = opened
         },
 
-        /** Ставит файлы в очередь. Без `folder` — в выбранную папку. */
-        async upload(files: Iterable<File>, folder?: string) {
+        /** Ставит файлы в очередь. */
+        async upload(files: Iterable<File>, folder: string) {
             const ui = usePultUi()
             const own = session
-            const target = folder ?? this.targetFolder
             const suitable = [...files].filter((file) => {
                 const problem = uploadProblem(file, this.extensions) || nameProblem(file.name)
                 if (problem) ui.say(`«${file.name}»: ${problem}`, true)
                 return !problem
             })
             if (!suitable.length) return
-            let content: FolderContent
+            let content: FolderListing
 
-            this.reveal(target)
             try {
-                content = await this.fresh(target)
+                content = await this.fresh(folder)
             } catch (error) {
                 return ui.fail('Загрузка не началась', error)
             }
@@ -460,7 +450,7 @@ export const useMedia = defineStore('pult-media', {
                 const label = withoutExtension(file.name)
                 const queued = this.uploads.some(
                     (item) =>
-                        item.folder === target && withoutExtension(item.name).toLowerCase() === label.toLowerCase(),
+                        item.folder === folder && withoutExtension(item.name).toLowerCase() === label.toLowerCase(),
                 )
 
                 if (queued || isTaken(content, file.name, false)) {
@@ -469,7 +459,7 @@ export const useMedia = defineStore('pult-media', {
                 }
                 const id = ++lastUpload
                 waiting.set(id, file)
-                this.uploads.push({ id, name: file.name, folder: target, progress: null })
+                this.uploads.push({ id, name: file.name, folder, progress: null })
             }
             void this.runUploads()
         },

@@ -1,0 +1,834 @@
+import { defineStore } from 'pinia'
+import { watch } from 'vue'
+
+import { useConfig } from '@/stores/config'
+import * as api from '../api'
+import { createLayerDrafts, type SaveProblem } from '../drafts'
+import { drawLayer } from '../layerPicture'
+import {
+    isOver,
+    isOverlayName,
+    type Layer,
+    layerCount,
+    type LayerLook,
+    type LayerPlace,
+    layerPoint,
+    type LayersStatus,
+    layerTime,
+    layerTitle,
+    mainTrackName,
+    MAX_NAME_LENGTH,
+    moveLayers,
+    newTrack,
+    OVERLAY_FOLDER,
+    pictureLook,
+    placeSpan,
+    type PlacedPicture,
+    type TimeLimits,
+    type Track,
+    tracksOf,
+    withKind,
+} from '../layers'
+import {
+    changesOf,
+    clearCommand,
+    contentOf,
+    diffLayers,
+    drawCommand,
+    expiredLayers,
+    keepEmptied,
+    type LayersStep,
+    type LayerTask,
+    mergeServer,
+    newLayerId,
+    pendingTasks,
+    readLayers,
+    refusalText,
+    renameCommand,
+    reverseLayers,
+    revertLayers,
+    scheduleCommand,
+    type SeenLayer,
+    settleForeign,
+    takeChanges,
+} from '../layerSync'
+import { serverPath, toServerPath } from '../paths'
+import { isInside, relativeSource } from '../schedule'
+import { TEXTS } from '../texts'
+import type { RibbonPoint } from '../timeline'
+import { openWindows, windowId } from '../windows'
+import { useBroadcast } from './broadcast'
+import { useHistory } from './history'
+import { useSchedule } from './schedule'
+import { usePultUi } from './ui'
+
+/** Сервер принимает не больше 16 запросов в секунду на всю страницу. */
+const PAUSE_MS = 100
+/** Через сколько повторить запись, если сервер не ответил, а поток состояния жив. */
+const RETRY_MS = 5000
+/** Столько картинка должна быть лишней до удаления: её могли загрузить в другом окне и ещё не записать в слой. */
+const UNUSED_MS = 5 * 60_000
+const CHANGED = 'Слои изменились, повторите'
+/** На эти ответы сервер пишет свой английский текст. */
+const REFUSALS = [400, 404, 409, 500]
+
+/** Слой, открытый в карточке. До «Готово» его правки видны только здесь и на дорожке. */
+export interface LayerCard {
+    layer: Layer
+    /** Слой только что поставили: «Отмена» его убирает. */
+    fresh: boolean
+}
+
+export interface LayerUse {
+    title: string
+    start: RibbonPoint
+}
+
+const pause = () => new Promise((resolve) => setTimeout(resolve, PAUSE_MS))
+const drafts = createLayerDrafts(windowId)
+/** Меняется при смене канала, чтобы прежние ответы не попали в новые слои. */
+let session = 0
+/** Растёт с каждой командой: ответ, который запросили до неё, уже устарел. */
+let commands = 0
+let writing: Promise<boolean> = Promise.resolve(true)
+let sweeping: Promise<void> | null = null
+let stopWaiting: (() => void) | undefined
+/** Когда последний раз искали лишние картинки. */
+let tidiedAt = 0
+/** С какого времени картинка нигде не стоит. */
+let unusedSince: Record<string, number> = {}
+/** Какой картинкой нарисован слой с таким видом. */
+const drawn = new Map<string, string>()
+
+const tracksKey = (channel: number) => `pult-tracks-${channel}`
+
+function readTracks(channel: number): { kept: Track[]; mainName: string | null } {
+    try {
+        const { kept, mainName } = JSON.parse(localStorage.getItem(tracksKey(channel)) ?? '{}')
+
+        return {
+            kept: Array.isArray(kept) ? kept.filter((track) => track?.id > 0 && typeof track.name === 'string') : [],
+            mainName: typeof mainName === 'string' ? mainName : null,
+        }
+    } catch {
+        return { kept: [], mainName: null }
+    }
+}
+
+function writeTracks(channel: number, tracks: { kept: Track[]; mainName: string | null }) {
+    try {
+        localStorage.setItem(tracksKey(channel), JSON.stringify(tracks))
+    } catch {
+        // Хранилище закрыто: дорожки проживут до закрытия вкладки.
+    }
+}
+
+/** Слои над эфиром: дорожки, выбор, карточка и обмен с сервером. */
+export const useLayers = defineStore('pult-layers', {
+    state: () => ({
+        channel: null as number | null,
+        /** Ширина и высота кадра эфира в пикселях. */
+        canvas: [1920, 1080] as [number, number],
+        /** Слои, какими они должны быть. Без правок открытой карточки. */
+        layers: [] as Layer[],
+        /** Слои, какими их последний раз видели на сервере. */
+        base: {} as Record<number, SeenLayer>,
+        /** Чем станут слои после отправленных команд, на которые нет ответа. */
+        sent: {} as Record<number, SeenLayer | null>,
+        /** Слои со своими правками, которые на сервере изменил кто-то другой. */
+        foreign: {} as Record<number, SeenLayer | null>,
+        /** Версия слоёв на сервере. `null` — перед записью её надо узнать. */
+        revision: null as number | null,
+        /** Слои хотя бы раз загрузились. */
+        loaded: false,
+        saving: false,
+        /** Чем кончилась последняя запись. */
+        failure: '' as SaveProblem,
+        /** Правки лежат в браузере и переживут закрытие вкладки. */
+        stored: false,
+        /** Дорожки, которые помнит браузер. */
+        kept: [] as Track[],
+        /** Своё название «Эфира». */
+        mainName: null as string | null,
+        selected: [] as number[],
+        card: null as LayerCard | null,
+        /** Открыт список картинок: для нового слоя на этом месте или для слоя в карточке. */
+        picker: null as LayerPlace | 'replace' | null,
+        /** Слой, который надо показать: его изменила отмена, а место может быть за экраном. */
+        revealed: null as { id: number } | null,
+        /** Почему слои не загрузились. */
+        loadError: '',
+        savedAt: 0,
+    }),
+
+    getters: {
+        /** Слои на экране: с правками открытой карточки и с её новым слоем. */
+        shown: ({ layers, card }): Layer[] =>
+            card ? [...layers.filter(({ id }) => id !== card.layer.id), card.layer] : layers,
+        /** Дорожки сверху вниз, без «Эфира». */
+        tracks: ({ layers, kept }): Track[] => tracksOf(layers, kept),
+        mainTitle: ({ mainName }): string => mainTrackName(mainName),
+        /** Почему слои сейчас нельзя менять. `undefined` — можно. */
+        editHint(): string | undefined {
+            return useSchedule().editHint ?? this.blockHint
+        },
+        /** Почему слоёв в этом эфире быть не может: он идёт без перекодирования. */
+        blockHint: ({ channel }): string | undefined => {
+            const { playoutConfigChannel, playoutSaved } = useConfig()
+
+            return playoutConfigChannel === channel && playoutSaved.processing?.stream_copy
+                ? 'Эфир идёт без перекодирования, слои показать нельзя'
+                : undefined
+        },
+        /** Время по часам канала на оси `layerTime`: по нему сервер показывает слои. `null` — неизвестно. */
+        now: (): number | null => {
+            const { today, plannedPosition } = useBroadcast()
+
+            return today === null || plannedPosition === null
+                ? null
+                : layerTime({ date: today, seconds: plannedPosition })
+        },
+        /** Где можно ставить слои: от LIVE до конца ленты. */
+        limits(): TimeLimits | null {
+            const { today, position, dayLength } = useBroadcast()
+            if (this.now === null || today === null || position === null) return null
+
+            return {
+                from: Math.max(this.now, layerTime({ date: today, seconds: position })),
+                to: layerTime({ date: useSchedule().lastDate, seconds: dayLength }),
+            }
+        },
+        /** Слои, которые на сервере ещё не такие, как нужно. */
+        pending: ({ layers, base }): { id: number; task: LayerTask }[] => pendingTasks({ layers, base }),
+        unsaved(): boolean {
+            return this.saving || this.pending.length > 0
+        },
+        atRisk(): boolean {
+            return this.unsaved && !this.stored
+        },
+        problem: ({ failure }): SaveProblem => failure,
+    },
+
+    actions: {
+        /** Вызывает только V2View при входе и смене канала. */
+        open(channel: number) {
+            if (channel === this.channel) {
+                this.selected = []
+                this.card = this.picker = null
+            } else {
+                session++
+                sweeping = null
+                tidiedAt = 0
+                unusedSince = {}
+                drawn.clear()
+                this.$reset()
+                this.channel = channel
+                Object.assign(this, readTracks(channel))
+            }
+            // Время слоя считается от начала эфирного дня, а оно приходит с настройками канала.
+            stopWaiting?.()
+            stopWaiting = watch(
+                () => useConfig().playoutConfigChannel === channel,
+                (ready) => ready && void this.refresh(),
+                { immediate: true },
+            )
+        },
+
+        /** Свежие слои с сервера и черновики закрытых окон. Слои с неотправленными правками не трогает. */
+        async refresh() {
+            const { channel } = this
+            if (channel === null || this.saving || useConfig().playoutConfigChannel !== channel) return
+            const own = session
+            const before = commands
+
+            try {
+                const [status, open] = await Promise.all([api.getLayers(channel), openWindows()])
+                if (own !== session || this.saving || before !== commands) return
+                const taken = this.takeDrafts(open)
+
+                this.accept(status)
+                this.loadError = ''
+                if (taken) void this.save()
+                else this.sweep(status)
+            } catch (error) {
+                // О потере связи уже сообщает строка состояния.
+                if (own === session && !this.loaded) this.loadError = api.errorText(error)
+            }
+        },
+
+        /**
+         * Берёт из браузера неотправленные правки окон, которые уже закрыты. Правки открытого окна отправит оно само.
+         * `true` — было что взять.
+         */
+        takeDrafts(open: Set<string>): boolean {
+            const { online, today } = useBroadcast()
+            const channel = this.channel!
+            if (!online || !today || !useSchedule().canWrite) return false
+            const left = drafts.list(channel).filter(({ owner }) => owner !== windowId && !open.has(owner))
+
+            for (const { draft } of left) Object.assign(this, takeChanges(this, draft.changes))
+            if (!left.length) return false
+            this.keepDraft()
+            if (this.stored) left.forEach(({ owner }) => drafts.remove(channel, owner))
+            return true
+        },
+
+        keepDraft() {
+            const changes = changesOf(this)
+
+            if (changes.length) this.stored = drafts.write(this.channel!, { changes, savedAt: Date.now() })
+            else {
+                drafts.remove(this.channel!)
+                this.stored = false
+            }
+        },
+
+        /** Накладывает ответ сервера на слои пульта. */
+        accept({ revision, canvas, layers: records }: LayersStatus) {
+            const { changed, ...next } = mergeServer(this, readLayers(records, useBroadcast().dayStart))
+
+            Object.assign(this, next)
+            this.revision = revision
+            this.canvas = canvas
+            this.loaded = true
+            for (const { layer, settings } of Object.values(this.base)) this.remember(layer.look, settings.source)
+            this.forget(changed)
+        },
+
+        /** Слои изменились не здесь: шаги отмены и открытая карточка описывают прежние. */
+        forget(changed: number[]) {
+            if (!changed.length) return
+            const { card } = this
+
+            useHistory().forgetLayers(changed)
+            if (card && !card.fresh && changed.includes(card.layer.id)) {
+                this.card = this.picker = null
+                usePultUi().say(CHANGED)
+            }
+            this.selected = this.selected.filter((id) => this.shown.some((layer) => layer.id === id))
+        },
+
+        remember(look: LayerLook, source: unknown) {
+            if (typeof source === 'string') {
+                drawn.set(contentOf(look), relativeSource(source, useBroadcast().storageRoot))
+            }
+        },
+
+        /** Отправляет правки. Сделанные во время отправки уходят следующим кругом. `false` — записалось не всё. */
+        save(): Promise<boolean> {
+            if (!this.saving) writing = this.write()
+            return writing
+        },
+
+        async write(): Promise<boolean> {
+            const channel = this.channel!
+            const own = session
+            const broadcast = useBroadcast()
+            const refused = new Map<number, unknown>()
+            const repeated = new Set<number>()
+            let wrote = false
+
+            this.saving = true
+            this.failure = ''
+            try {
+                await sweeping
+                while (own === session) {
+                    if (this.revision === null) {
+                        const status = await api.getLayers(channel)
+                        if (own !== session) return false
+                        this.accept(status)
+                    }
+                    if (Object.keys(this.foreign).length) {
+                        const choice = await this.askVersion()
+                        if (own !== session) return false
+                        if (choice === null) {
+                            this.failure = 'refused'
+                            return false
+                        }
+                        this.settle(choice)
+                        repeated.clear()
+                    }
+                    const next = this.pending.find(({ id }) => !refused.has(id))
+                    if (!next) break
+                    const { id } = next
+
+                    try {
+                        await this.push(id, next.task)
+                        if (own !== session) return false
+                        wrote = true
+                        repeated.delete(id)
+                    } catch (error) {
+                        if (own !== session) return false
+                        if (!broadcast.online || api.isUnreachable(error)) throw error
+                        const seen = this.revision
+                        if (api.isStatus(error, 409)) {
+                            const status = await api.getLayers(channel)
+                            if (own !== session) return false
+                            delete this.sent[id]
+                            this.accept(status)
+                            // Версия устарела — это не отказ, но дважды подряд за чужими правками не гонимся.
+                            if (status.revision !== seen && !repeated.has(id)) {
+                                repeated.add(id)
+                                continue
+                            }
+                        }
+                        delete this.sent[id]
+                        refused.set(id, error)
+                    }
+                    await pause()
+                }
+                if (own !== session) return false
+                this.keepDraft()
+                if (wrote) this.savedAt = Date.now()
+                const [error] = refused.values()
+                if (!refused.size) return true
+                this.fail(error)
+                return false
+            } catch (error) {
+                if (own !== session) return false
+                // Дошла ли команда, неизвестно: перед следующей узнаем, что на сервере.
+                this.revision = null
+                if (broadcast.online && !api.isUnreachable(error)) {
+                    this.fail(error)
+                    return false
+                }
+                this.failure = 'link'
+                setTimeout(() => {
+                    if (own === session && broadcast.online && this.failure === 'link') void this.save()
+                }, RETRY_MS)
+                return false
+            } finally {
+                if (own === session) this.saving = false
+            }
+        },
+
+        fail(error: unknown) {
+            const status = REFUSALS.find((code) => api.isStatus(error, code))
+            const reason = status ? new Error(refusalText(status, (error as Error).message)) : error
+
+            this.failure = 'refused'
+            usePultUi().fail('Слои не сохранены', reason)
+        },
+
+        /** Делает для слоя одну команду. */
+        async push(id: number, task: LayerTask) {
+            const own = session
+            const channel = this.channel!
+            const want = this.layers.find((layer) => layer.id === id)!
+            const seen = this.base[id]
+            const build = async () => {
+                if (task === 'clear') return clearCommand(id)
+                if (task === 'draw') return drawCommand(want, seen, await this.picture(want.look))
+                if (task === 'rename') return renameCommand(want, seen!)
+                return scheduleCommand(want, seen!, useBroadcast().dayStart)
+            }
+            const { command, after } = await build()
+            if (own !== session) return
+
+            // После сбоя свою команду надо узнать, поэтому сперва запоминаем, что отправляем.
+            this.sent[id] = after
+            this.keepDraft()
+            commands++
+            const { revision } = await api.layerCommand(channel, this.revision!, command)
+            if (own !== session) return
+            this.revision = revision
+            delete this.sent[id]
+            if (after) this.base[id] = after
+            else delete this.base[id]
+            this.keepDraft()
+        },
+
+        /** Рисует слой и загружает картинку, если такой на сервере ещё нет. */
+        async picture(look: LayerLook): Promise<PlacedPicture> {
+            const channel = this.channel!
+            const { storageRoot } = useBroadcast()
+            const { file, position, size } = await drawLayer(look, this.canvas, (path) =>
+                api.getPreviewUrl(channel, path),
+            )
+            const path = file ? `${OVERLAY_FOLDER}/${file.name}` : look.picture!.path
+
+            if (file) {
+                await api.createFolder(channel, OVERLAY_FOLDER)
+                if (!(await api.listFileNames(channel, OVERLAY_FOLDER)).includes(file.name)) {
+                    await api.uploadFile(channel, OVERLAY_FOLDER, file).done
+                }
+            }
+            this.remember(look, path)
+            // Сервер отрезает от пути имя корневой папки, и файл из одноимённой папки он бы не нашёл.
+            const source = serverPath(path, storageRoot) === path ? path : toServerPath(path, storageRoot)
+
+            return { source, position, size }
+        },
+
+        /** Чью версию изменившихся слоёв оставить. `null` — закрыли без выбора. */
+        askVersion() {
+            return useSchedule().askWhich('Слои изменились на сервере', () => {
+                const id = Object.keys(this.foreign).map(Number).at(-1)
+
+                if (id !== undefined && this.layers.some((layer) => layer.id === id)) this.revealed = { id }
+            })
+        },
+        settle(choice: 'mine' | 'theirs') {
+            const ids = Object.keys(this.foreign).map(Number)
+
+            Object.assign(this, settleForeign(this, this.foreign, choice))
+            this.foreign = {}
+            this.keepDraft()
+            if (choice === 'theirs') this.forget(ids)
+        },
+
+        /** Повторяет отправку правок, которые не удалось записать. */
+        retrySave() {
+            if (this.pending.length) void this.save()
+        },
+        /** Дожидается записи всех правок. `false` — что-то записать не вышло. */
+        async flush(): Promise<boolean> {
+            if (this.unsaved) await this.save()
+            return !this.unsaved
+        },
+
+        /** Убирает давно прошедшие слои, остатки сбоев и лишние картинки. Правки человека идут вперёд. */
+        sweep({ layers: records }: LayersStatus) {
+            const { online, dayStart } = useBroadcast()
+            const { channel, now } = this
+            const allowed = online && useSchedule().canWrite && !this.blockHint
+            if (channel === null || now === null || sweeping || this.unsaved || !allowed) return
+            const own = session
+            const stopped = () => own !== session || this.saving
+            const skip = new Set(drafts.list(channel).flatMap(({ draft }) => draft.changes.map(({ id }) => id)))
+            const expired = expiredLayers(records, { now, clock: Date.now(), dayStart, skip })
+            const run = async () => {
+                for (const id of expired) {
+                    if (stopped() || this.revision === null) return
+                    commands++
+                    const { revision } = await api.layerCommand(channel, this.revision, clearCommand(id).command)
+                    if (own !== session) return
+                    this.revision = revision
+                    this.layers = this.layers.filter((layer) => layer.id !== id)
+                    delete this.base[id]
+                    this.forget([id])
+                    await pause()
+                }
+                await this.tidyPictures(stopped)
+            }
+            const current: Promise<void> = run()
+                // Лишнее эфиру не мешает: уберём в следующий раз.
+                .catch(() => undefined)
+                .finally(() => {
+                    if (sweeping === current) sweeping = null
+                })
+
+            sweeping = current
+        },
+
+        /** Удаляет картинки пульта, которых давно нет ни в слоях, ни в черновиках, ни в отмене. */
+        async tidyPictures(stopped: () => boolean) {
+            const channel = this.channel!
+            const now = Date.now()
+            if (stopped() || now - tidiedAt < UNUSED_MS) return
+
+            tidiedAt = now
+            const names = await api.listFileNames(channel, OVERLAY_FOLDER)
+            const files = names.filter(isOverlayName).map((name) => `${OVERLAY_FOLDER}/${name}`)
+            const { layers: records } = await api.getLayers(channel)
+            if (stopped()) return
+            const { storageRoot } = useBroadcast()
+            const onServer = new Set(
+                records.map(({ settings }) => relativeSource(String(settings.source ?? ''), storageRoot)),
+            )
+            const unused = files.filter((file) => !onServer.has(file) && !this.sources().has(file))
+
+            unusedSince = Object.fromEntries(unused.map((file) => [file, unusedSince[file] ?? now]))
+            for (const file of unused) {
+                if (now - unusedSince[file]! < UNUSED_MS) continue
+                // Пока удаляли соседние, эту могли выбрать снова.
+                if (stopped()) return
+                if (this.sources().has(file)) continue
+                await api.removePath(channel, file)
+                delete unusedSince[file]
+                await pause()
+            }
+        },
+
+        /** Все файлы, которые нужны слоям, их черновикам и отмене. */
+        sources(): Set<string> {
+            const { storageRoot } = useBroadcast()
+            const changes = this.channel === null ? [] : drafts.list(this.channel).flatMap(({ draft }) => draft.changes)
+            const layers = [...this.shown, ...this.layers, ...useHistory().layers, ...changes.map(({ want }) => want)]
+            const seen = [...Object.values(this.base), ...changes.flatMap(({ seen, sent }) => [seen, sent])]
+
+            return new Set(
+                [
+                    ...layers.flatMap((layer) =>
+                        layer ? [layer.look.picture?.path, drawn.get(contentOf(layer.look))] : [],
+                    ),
+                    ...seen.map((item) => item && relativeSource(String(item.settings.source ?? ''), storageRoot)),
+                ].filter((source): source is string => !!source),
+            )
+        },
+
+        /** Можно ли править. Нельзя — сообщает почему, как `checkEdit` у расписания. */
+        checkEdit(): boolean {
+            const ui = usePultUi()
+            const schedule = useSchedule()
+
+            if (!schedule.canWrite) {
+                ui.say(schedule.editHint!, true)
+                return false
+            }
+            if (ui.timelineLocked) {
+                schedule.lockedAttempts++
+                return false
+            }
+            if (this.blockHint || !this.loaded) {
+                ui.say(this.blockHint ?? 'Слои не загружены', true)
+                return false
+            }
+            return true
+        },
+
+        select(ids: number[]) {
+            this.selected = ids
+        },
+
+        /** Одна правка слоёв и дорожек: шаг отмены, черновик и отправка. */
+        commit(layers: Layer[], { kept, mainName }: { kept?: Track[]; mainName?: string } = {}) {
+            const step: LayersStep = {
+                layers: diffLayers(this.layers, layers),
+                ...(kept && { tracks: { before: this.kept, after: kept } }),
+                ...(mainName !== undefined && { mainName: { before: this.mainName, after: mainName } }),
+            }
+            if (!step.layers.length && !kept && mainName === undefined) return
+
+            useHistory().push({ layers: step })
+            this.put(layers, kept, mainName)
+        },
+        put(layers: Layer[], kept?: Track[], mainName?: string | null) {
+            this.kept = kept ?? keepEmptied(this.kept, this.tracks, layers)
+            this.layers = layers
+            if (mainName !== undefined) this.mainName = mainName
+            writeTracks(this.channel!, { kept: this.kept, mainName: this.mainName })
+            this.keepDraft()
+            if (this.pending.length && useBroadcast().online) void this.save()
+        },
+
+        /** Почему шаг нельзя отменить: слой уже вышел или его место занято. Пусто — можно. */
+        revertProblem({ layers }: LayersStep): '' | 'aired' | 'busy' {
+            const next = revertLayers(this.layers, layers, this.now ?? -Infinity)
+
+            return typeof next === 'string' ? next : ''
+        },
+        /** Шаг, который вернёт слои к тому, что есть сейчас. */
+        reverse(step: LayersStep): LayersStep {
+            return reverseLayers(step, this)
+        },
+        /** Возвращает слои из шага истории, выбирает их и показывает последний. */
+        revert({ layers, tracks, mainName }: LayersStep) {
+            const next = revertLayers(this.layers, layers, this.now ?? -Infinity)
+            if (typeof next === 'string') return
+            const ids = layers.filter(({ before }) => before).map(({ id }) => id)
+            const last = ids.at(-1)
+
+            this.put(next, tracks?.before, mainName?.before)
+            this.selected = ids
+            if (last !== undefined) this.revealed = { id: last }
+        },
+
+        addTrack() {
+            if (!this.checkEdit()) return
+            this.commit(this.layers, { kept: [...this.kept, newTrack(this.tracks)] })
+            this.selected = this.card ? this.selected : []
+        },
+        /** Имя обрезается до 60 знаков, пустое не сохраняется. */
+        renameTrack(id: number, name: string) {
+            const title = name.trim().slice(0, MAX_NAME_LENGTH)
+            const track = this.tracks.find((item) => item.id === id)
+            if (!title || !track || title === track.name || !this.checkEdit()) return
+            const rename = <T extends Layer | Track>(item: T, own: number) =>
+                own === id ? { ...item, name: title } : item
+            const isKept = this.kept.some((item) => item.id === id)
+
+            this.commit(
+                this.layers.map((layer) => rename(layer, layer.track)),
+                { kept: isKept ? this.kept.map((item) => rename(item, item.id)) : undefined },
+            )
+            if (this.card) this.card.layer = rename(this.card.layer, this.card.layer.track)
+        },
+        renameMain(name: string) {
+            const title = name.trim().slice(0, MAX_NAME_LENGTH)
+            if (!title || title === this.mainTitle || !this.checkEdit()) return
+
+            this.commit(this.layers, { mainName: title })
+        },
+        /** Пустую убирает сразу, со слоями — после вопроса. */
+        async removeTrack(id: number) {
+            const find = () => this.tracks.find((track) => track.id === id)
+            const count = () => this.shown.filter(({ track }) => track === id).length
+            const track = find()
+            if (!track || !this.checkEdit()) return
+            if (count()) {
+                const title = `Удалить «${track.name}»?`
+                const text = () => `На дорожке ${layerCount(count())}.`
+
+                if (!(await usePultUi().ask({ title, text, yes: TEXTS.remove, danger: true }))) return
+                if (!this.checkEdit()) return
+                if (!find()) return usePultUi().say(CHANGED)
+            }
+            if (this.card?.layer.track === id) this.card = this.picker = null
+            this.commit(
+                this.layers.filter((layer) => layer.track !== id),
+                { kept: this.kept.filter((item) => item.id !== id) },
+            )
+            this.selected = this.selected.filter((item) => this.shown.some((layer) => layer.id === item))
+            useHistory().offer('Дорожка удалена')
+        },
+
+        /** Ставит новый слой и открывает его карточку. На сервер он уйдёт после «Готово». */
+        create(place: LayerPlace, look: LayerLook) {
+            const { limits } = this
+            const track = this.tracks.find(({ id }) => id === place.track)
+            if (!track || !this.checkEdit() || !limits || !this.closeCard()) return
+            const span = placeSpan(this.layers, place, limits)
+            if (!span) return usePultUi().say('Здесь нет свободного места')
+            const id = newLayerId()
+
+            usePultUi().withdraw()
+            this.card = { layer: { id, track: track.id, name: track.name, ...span, look }, fresh: true }
+            this.selected = [id]
+        },
+        /** Меняет место и длину слоёв одним шагом. Слой из открытой карточки меняется в ней. */
+        change(layers: Layer[]) {
+            if (!this.checkEdit()) return
+            const next = new Map(layers.map((layer) => [layer.id, layer]))
+            const edited = this.card && next.get(this.card.layer.id)
+
+            if (edited) {
+                this.card!.layer = edited
+                next.delete(edited.id)
+            }
+            this.commit(this.layers.map((layer) => next.get(layer.id) ?? layer))
+        },
+        /** Спрашивает и удаляет слои одним шагом, потом предлагает «Вернуть». `true` — удалены. */
+        async remove(ids: number[]): Promise<boolean> {
+            const ui = usePultUi()
+            const find = () => this.shown.filter(({ id }) => ids.includes(id))
+            const targets = find()
+            if (!targets.length || !this.checkEdit()) return false
+            const name = targets.length > 1 ? layerCount(targets.length) : `«${layerTitle(targets[0]!.look)}»`
+
+            if (!(await ui.ask({ title: `Удалить ${name}?`, yes: TEXTS.remove, danger: true }))) return false
+            if (!this.checkEdit()) return false
+            if (find().length !== targets.length) {
+                ui.say(CHANGED)
+                return false
+            }
+            // Правки карточки остаются отдельным шагом, чтобы «Вернуть» отдала слой с ними.
+            if (this.card && !ids.includes(this.card.layer.id)) {
+                if (!this.closeCard()) return false
+            } else if (this.card?.fresh) this.card = this.picker = null
+            else this.keepCard()
+            const left = this.layers.filter(({ id }) => !ids.includes(id))
+            const count = this.layers.length - left.length
+
+            this.selected = []
+            if (!count) return true
+            this.commit(left)
+            useHistory().offer(count > 1 ? `Удалено: ${layerCount(count)}` : 'Слой удалён')
+            return true
+        },
+
+        openCard(id: number) {
+            if (this.card?.layer.id === id || !this.checkEdit() || !this.closeCard()) return
+            const layer = this.layers.find((item) => item.id === id)
+            if (!layer) return
+            if (isOver(layer, this.now!)) return usePultUi().say(TEXTS.past)
+
+            usePultUi().withdraw()
+            this.card = { layer, fresh: false }
+            this.selected = [id]
+        },
+        /** Правка в карточке, до «Готово» никуда не уходит. */
+        editCard(look: LayerLook) {
+            if (this.card) this.card = { ...this.card, layer: { ...this.card.layer, look } }
+        },
+        /** «Готово». */
+        saveCard() {
+            const { card, limits } = this
+            if (!card || !this.checkEdit() || !limits) return
+            const ui = usePultUi()
+            const { layer } = card
+            const rest = this.layers.filter(({ id }) => id !== layer.id)
+            const row = rest.filter(({ track }) => track === layer.track)
+
+            const saved = this.layers.find(({ id }) => id === layer.id)
+
+            if (isOver(layer, this.now!) && contentOf(layer) !== contentOf(saved)) return ui.say('Это время уже прошло')
+            // Пока карточка была открыта, место могли занять в другом окне.
+            if (row.some((item) => item.start < layer.start + layer.duration && !isOver(item, layer.start))) {
+                const moved = moveLayers([layer], { shift: 0, rows: 0 }, rest, this.tracks, limits)
+                if (!moved) return ui.say('Здесь нет свободного места')
+                this.card = { ...card, layer: moved[0]! }
+            }
+            this.keepCard()
+        },
+        /** Закрывает карточку и запоминает её правки. */
+        keepCard() {
+            const { card } = this
+            if (!card) return
+
+            this.card = this.picker = null
+            const { layer } = card
+            const known = this.layers.some(({ id }) => id === layer.id)
+
+            this.commit(
+                known ? this.layers.map((item) => (item.id === layer.id ? layer : item)) : [...this.layers, layer],
+            )
+        },
+        /** Сохраняет открытую карточку перед другим действием. `false` — сохранить её нельзя. */
+        closeCard(): boolean {
+            this.saveCard()
+            return this.card === null
+        },
+        /** «Отмена»: возвращает как было, новый слой убирает без вопроса. */
+        cancelCard() {
+            if (this.card?.fresh) this.selected = []
+            this.card = this.picker = null
+        },
+        /** Картинка выбрана в списке: ставит новый слой или меняет картинку в карточке. */
+        pickPicture(picture: NonNullable<LayerLook['picture']>) {
+            const { picker, card } = this
+
+            this.picker = null
+            if (picker === 'replace') {
+                if (card) this.editCard(withKind({ ...card.layer.look, picture }, 'graphic'))
+            } else if (picker) this.create(picker, pictureLook(picture))
+        },
+
+        /** Где ещё не вышедшие слои показывают этот файл или файлы из этой папки, по свежему ответу сервера. */
+        async usesOf(path: string): Promise<LayerUse[]> {
+            // Пока правка не записана, сервер показывает прежние слои, и ответ был бы неверным.
+            if (!(await this.flush())) throw new Error('правки слоёв ещё не сохранены')
+            const own = session
+            const before = commands
+            const status = await api.getLayers(this.channel!)
+            const { now } = this
+            const { dayStart, storageRoot } = useBroadcast()
+            if (now === null) throw new Error('время сервера неизвестно')
+
+            if (own === session && before === commands && !this.saving) this.accept(status)
+            const { card } = this
+            const seen = Object.values(readLayers(status.layers, dayStart)).map(({ layer, settings }) => ({
+                layer,
+                source: relativeSource(String(settings.source ?? ''), storageRoot),
+            }))
+
+            return [...seen, ...(card ? [{ layer: card.layer, source: '' }] : [])]
+                .filter(({ layer, source }) => {
+                    const files = [layer.look.picture?.path, source]
+
+                    return !isOver(layer, now) && files.some((file) => file && isInside(file, path))
+                })
+                .map(({ layer }) => ({ title: layerTitle(layer.look), start: layerPoint(layer.start) }))
+        },
+    },
+})

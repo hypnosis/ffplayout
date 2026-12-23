@@ -3,6 +3,8 @@ import { createFilePreviewUrl } from '@/composables/fileAccess'
 import { UploadError } from '@/composables/uploadRetry'
 import { useFileUpload } from '@/composables/useFileUpload'
 import { useConfig } from '@/stores/config'
+import type { LayersStatus } from './layers'
+import type { LayerCommand } from './layerSync'
 import { toConfigPath, toServerPath } from './paths'
 import type { StripInfo } from './strip'
 import type {
@@ -158,6 +160,17 @@ export async function getPlaylist(channel: number, date: string): Promise<DayPla
 /** Пустой список тоже сохраняется: иначе эфир доиграет старый. Содержимое без изменений сервер отклоняет с 409. */
 export function savePlaylist(channel: number, date: string, channelName: string, program: ProgramItem[]) {
     return send<string>('POST', `/api/playlist/${channel}`, { channel: channelName, date, program })
+}
+
+// Слои
+
+export function getLayers(channel: number) {
+    return request<LayersStatus>(`/api/graphics/${channel}`)
+}
+
+/** `revision` — версия слоёв, которую мы видели. 409 — она устарела или сервер отказал, это видно по свежей версии. */
+export function layerCommand(channel: number, revision: number, command: LayerCommand) {
+    return send<{ revision: number }>('POST', `/api/graphics/${channel}`, { revision, ...command })
 }
 
 // Медиа. Все пути считаются от корня хранилища, корень — пустая строка.

@@ -6,6 +6,7 @@ import { clockText, dayName, lengthText, timer } from '../format'
 import PultIcon from '../PultIcon.vue'
 import { type ClipEdge, edgeTime } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
+import { useHistory } from '../stores/history'
 import { useSchedule } from '../stores/schedule'
 import { usePultUi } from '../stores/ui'
 import { TEXTS } from '../texts'
@@ -38,6 +39,7 @@ const LAST_FRAME = 0.1
 
 const broadcast = useBroadcast()
 const schedule = useSchedule()
+const history = useHistory()
 const ui = usePultUi()
 const scroller = useTemplateRef<HTMLElement>('scroller')
 /** Пока что-то тащат, ленту под указателем не перестраиваем. */
@@ -474,7 +476,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.code !== 'KeyZ') return
     if (ui.question || (event.target as HTMLElement).closest?.('input, textarea, dialog')) return
     event.preventDefault()
-    void schedule.undo()
+    void history.undo()
 })
 </script>
 <template>
@@ -500,8 +502,8 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                 class="ic"
                 aria-label="Отменить"
                 :title="schedule.editHint ?? 'Отменить (⌘Z)'"
-                :disabled="!schedule.canUndo || !schedule.canEdit"
-                @click="schedule.undo()"
+                :disabled="!history.canUndo || !schedule.canEdit"
+                @click="history.undo()"
             >
                 <PultIcon name="undo" />
             </button>

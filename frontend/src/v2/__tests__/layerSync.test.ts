@@ -1,0 +1,317 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { createLayerDrafts } from '../drafts.ts'
+import { type Layer, type LayerRecord, textLook, toAppointment } from '../layers.ts'
+import {
+    changesOf,
+    clearCommand,
+    diffLayers,
+    drawCommand,
+    expiredLayers,
+    forgetInSteps,
+    joinSteps,
+    keepEmptied,
+    type LayerCommand,
+    type LayersState,
+    mergeServer,
+    pendingTasks,
+    readLayers,
+    refusalText,
+    renameCommand,
+    renameInSteps,
+    reverseLayers,
+    revertLayers,
+    scheduleCommand,
+    settleForeign,
+    takeChanges,
+    taskFor,
+} from '../layerSync.ts'
+import { createClip } from '../schedule.ts'
+
+const DAY_START = 6 * 3600
+const picture = { source: '00-assets/overlays/a.png', position: [10, 20], size: [100, 50] } as const
+const placed = { source: picture.source, position: [10, 20] as [number, number], size: [100, 50] as [number, number] }
+const layer = (id: number, start = 100, changes: Partial<Layer> = {}): Layer => ({
+    id,
+    track: 1,
+    name: 'Слой 1',
+    start,
+    duration: 30,
+    look: textLook(),
+    ...changes,
+})
+const empty = (layers: Layer[] = []): LayersState => ({ layers, base: {}, sent: {} })
+
+/** Сервер в памяти: принимает команды и отвечает списком слоёв, поля в котором идут по алфавиту. */
+function createServer() {
+    const records = new Map<number, LayerRecord>()
+    const sorted = (value: unknown): unknown =>
+        value && typeof value === 'object' && !Array.isArray(value)
+            ? Object.fromEntries(
+                  Object.entries(value)
+                      .sort(([a], [b]) => a.localeCompare(b))
+                      .map(([key, item]) => [key, sorted(item)]),
+              )
+            : value
+
+    return {
+        run(command: LayerCommand) {
+            const { layer: id } = command
+
+            if (command.action === 'clear') records.delete(id)
+            else if (command.action === 'schedule') records.get(id)!.appointments = command.appointments
+            else {
+                const settings = { ...command.settings, action: 'take', at: 0, layer: id }
+                const { appointments = [] } = records.get(id) ?? {}
+
+                records.set(id, { layer: id, name: command.name, settings, appointments })
+            }
+        },
+        records: () => sorted([...records.values()].map(sorted)) as LayerRecord[],
+        read: () => readLayers([...records.values()].map(sorted) as LayerRecord[], DAY_START),
+    }
+}
+
+/** Отправляет все правки, пока не останется ни одной, и возвращает, какими командами. */
+function sync(state: LayersState, server: ReturnType<typeof createServer>) {
+    const actions: string[] = []
+
+    for (let step = 0; step < 50; step++) {
+        const [next] = pendingTasks(state)
+        if (!next) return actions
+        const { id, task } = next
+        const want = state.layers.find((item) => item.id === id)!
+        const seen = state.base[id]
+        const { command, after } =
+            task === 'clear'
+                ? clearCommand(id)
+                : task === 'draw'
+                  ? drawCommand(want, seen, placed)
+                  : task === 'rename'
+                    ? renameCommand(want, seen!)
+                    : scheduleCommand(want, seen!, DAY_START)
+
+        server.run(command)
+        actions.push(command.action)
+        if (after) state.base[id] = after
+        else delete state.base[id]
+    }
+    throw new Error('правки не кончаются')
+}
+
+test('новый слой сначала записывается, потом получает время, и сервер возвращает ровно его', () => {
+    const server = createServer()
+    const state = empty([layer(1)])
+
+    assert.deepEqual(sync(state, server), ['save', 'schedule'])
+    assert.deepEqual(server.read()[1]!.layer, layer(1))
+    const merged = mergeServer(state, server.read())
+    assert.deepEqual([merged.changed, merged.foreign, pendingTasks(merged)], [[], {}, []])
+})
+
+test('перенос по времени не перезаписывает слой, название не меняет настройки', () => {
+    const server = createServer()
+    const state = empty([layer(1)])
+    sync(state, server)
+    const { settings } = state.base[1]!
+
+    state.layers = [layer(1, 200)]
+    assert.deepEqual(sync(state, server), ['schedule'])
+    state.layers = [layer(1, 200, { name: 'Скидка' })]
+    assert.equal(taskFor(state.layers[0], state.base[1]), 'rename')
+    assert.deepEqual(sync(state, server), ['save'])
+    assert.equal(state.base[1]!.settings, settings)
+    assert.deepEqual(server.read()[1]!.layer, layer(1, 200, { name: 'Скидка' }))
+    state.layers = [layer(1, 200, { name: 'Скидка', track: 2 })]
+    assert.equal(taskFor(state.layers[0], state.base[1]), 'draw')
+    state.layers = []
+    assert.deepEqual(sync(state, server), ['clear'])
+    assert.deepEqual(server.read(), {})
+})
+
+test('удаления уходят раньше новых слоёв', () => {
+    const state = empty([layer(1)])
+    sync(state, createServer())
+    state.layers = [layer(2)]
+
+    assert.deepEqual(pendingTasks(state), [
+        { id: 1, task: 'clear' },
+        { id: 2, task: 'draw' },
+    ])
+})
+
+test('слой без своих правок становится как на сервере, свои правки остаются', () => {
+    const server = createServer()
+    const state = empty([layer(1), layer(2, 200)])
+    sync(state, server)
+    server.run(scheduleCommand(layer(1, 300), state.base[1]!, DAY_START).command)
+    state.layers = [layer(1), layer(2, 250), layer(3, 400)]
+    const merged = mergeServer(state, server.read())
+
+    assert.deepEqual(
+        merged.layers.map(({ id, start }) => [id, start]),
+        [
+            [1, 300],
+            [2, 250],
+            [3, 400],
+        ],
+    )
+    assert.deepEqual([merged.changed, merged.foreign], [[1], {}])
+})
+
+test('слой изменили и здесь, и на сервере: выбирает человек', () => {
+    const server = createServer()
+    const state = empty([layer(1), layer(2, 200)])
+    sync(state, server)
+    server.run(scheduleCommand(layer(1, 300), state.base[1]!, DAY_START).command)
+    server.run(clearCommand(2).command)
+    state.layers = [layer(1, 500), layer(2, 600)]
+    const merged = mergeServer(state, server.read())
+
+    assert.deepEqual(Object.keys(merged.foreign), ['1', '2'])
+    assert.deepEqual(merged.layers, state.layers)
+    const theirs = settleForeign(merged, merged.foreign, 'theirs')
+    assert.deepEqual([theirs.layers, pendingTasks(theirs)], [[layer(1, 300)], []])
+    const mine = settleForeign(merged, merged.foreign, 'mine')
+    assert.deepEqual(sync(mine, server), ['schedule', 'save', 'schedule'])
+    assert.deepEqual(server.read()[1]!.layer, layer(1, 500))
+})
+
+test('ответ на свою команду потерялся: это не чужая правка', () => {
+    const server = createServer()
+    const state = empty([layer(1)])
+    const { command, after } = drawCommand(layer(1), undefined, placed)
+
+    server.run(command)
+    const unknown = mergeServer(state, server.read())
+    assert.deepEqual(Object.keys(unknown.foreign), ['1'])
+    const known = mergeServer({ ...state, sent: { 1: after } }, server.read())
+    assert.deepEqual([known.foreign, pendingTasks(known)], [{}, [{ id: 1, task: 'schedule' }]])
+})
+
+test('чужие слои и слои без показа не показываются, старые остатки убираются', () => {
+    const HOUR = 3600_000
+    const clock = Date.parse('2026-12-23')
+    const [old, recent] = [(clock - 2 * HOUR) * 1000, (clock - HOUR / 2) * 1000]
+    const server = createServer()
+    for (const id of [old, recent]) server.run(drawCommand(layer(id), undefined, placed).command)
+    const now = 30 * 86400
+    const gone = layer(5, now - 7 * 86400 - 30)
+    const kept = layer(6, now - 7 * 86400 - 29)
+    for (const item of [gone, kept]) sync(empty([item]), server)
+    const foreign = { layer: 7, name: '', settings: { source: 'logo.png' }, appointments: [toAppointment(gone, 0)] }
+    const records = [...(Object.values(server.records()) as LayerRecord[]), foreign]
+    const options = { now, clock, dayStart: DAY_START, skip: new Set<number>() }
+
+    assert.deepEqual(expiredLayers(records, options).sort(), [5, old].sort())
+    assert.deepEqual(expiredLayers(records, { ...options, skip: new Set([5]) }), [old])
+    assert.deepEqual(
+        mergeServer(empty(), readLayers(records, DAY_START)).layers.map(({ id }) => id),
+        [5, 6],
+    )
+})
+
+test('черновик закрытого окна продолжает с того же места и не трогает свои правки', () => {
+    const items = new Map<string, string>()
+    const storage = {
+        get length() {
+            return items.size
+        },
+        key: (index: number) => [...items.keys()][index] ?? null,
+        getItem: (key: string) => items.get(key) ?? null,
+        setItem: (key: string, value: string) => void items.set(key, value),
+        removeItem: (key: string) => void items.delete(key),
+    } as Storage
+    const server = createServer()
+    const before = empty([layer(1), layer(2, 200)])
+    sync(before, server)
+    before.layers = [layer(1, 300), layer(3, 400)]
+    createLayerDrafts('w1', () => storage).write(1, { changes: changesOf(before), savedAt: 1 })
+    storage.setItem('pult-layers-draft|1|layers|w2', '{"changes":1}')
+
+    const mine = createLayerDrafts('w3', () => storage)
+    const [stored, ...rest] = mine.list(1)
+    assert.deepEqual([stored!.owner, rest.length], ['w1', 0])
+    const fresh = mergeServer(empty(), server.read())
+    const taken = mergeServer(takeChanges(fresh, stored!.draft.changes), server.read())
+    assert.deepEqual(taken.foreign, {})
+    sync(taken, server)
+    assert.deepEqual(
+        Object.values(server.read()).map(({ layer: { id, start } }) => [id, start]),
+        [
+            [1, 300],
+            [3, 400],
+        ],
+    )
+
+    const busy = { ...fresh, layers: [layer(1, 700), layer(2, 200)] }
+    assert.equal(takeChanges(busy, stored!.draft.changes).layers.find(({ id }) => id === 1)!.start, 700)
+    mine.remove(1, 'w1')
+    assert.equal(items.size, 0)
+})
+
+test('отмена возвращает только слои шага, возврат отмены повторяет правку', () => {
+    const before = [layer(1), layer(2, 200)]
+    const after = [layer(1, 300), layer(3, 400)]
+    const step = { layers: diffLayers(before, after) }
+    const now = [...after, layer(4, 500)]
+    const reverse = reverseLayers(step, { layers: now, kept: [], mainName: null })
+    const undone = revertLayers(now, step.layers, 0) as Layer[]
+    const sorted = (layers: Layer[]) => [...layers].sort((a, b) => a.id - b.id)
+
+    assert.deepEqual(sorted(undone), [layer(1), layer(2, 200), layer(4, 500)])
+    assert.deepEqual(sorted(revertLayers(undone, reverse.layers, 0) as Layer[]), now)
+})
+
+test('отменить нельзя: место занято или слой уже вышел', () => {
+    const moved = diffLayers([layer(1)], [layer(1, 300)])
+
+    assert.equal(revertLayers([layer(1, 300), layer(2, 120)], moved, 0), 'busy')
+    assert.equal(revertLayers([layer(1, 300)], moved, 130), 'aired')
+    assert.equal(typeof revertLayers([layer(1, 300), layer(2, 130)], moved, 129), 'object')
+    // Удалённый слой вернуть можно, даже если его время кончилось, пока плашка была на экране.
+    assert.deepEqual(revertLayers([], diffLayers([layer(1)], []), 500), [layer(1)])
+})
+
+test('сдвиг ролика вместе со слоями — один шаг', () => {
+    const day = (date: string) => ({ date, clips: [], fillers: [] })
+    const [first] = joinSteps([
+        { day: day('2026-12-23') },
+        { layers: { layers: diffLayers([layer(1)], [layer(1, 200)]) } },
+        { layers: { layers: diffLayers([layer(1, 200)], [layer(1, 300)]) } },
+    ])
+
+    assert.equal(first!.day!.date, '2026-12-23')
+    assert.deepEqual(first!.layers!.layers, [{ id: 1, before: layer(1), after: layer(1, 300) }])
+    assert.equal(joinSteps([{ day: day('2026-12-23') }, { day: day('2026-12-24') }]).length, 2)
+})
+
+test('удалённый и переименованный файл в истории', () => {
+    const look = { ...textLook(), picture: { path: 'Новое/a.png', name: 'a.png' } }
+    const layers = { layers: diffLayers([layer(1, 100, { look })], []) }
+    const clip = createClip({ source: 'b.mp4', name: 'b', duration: 60, kind: 'clip' }, 0)
+    const day = { date: '2026-12-23', clips: [clip], fillers: [] }
+    const steps = [{ layers }, { day }]
+    const state = () => ({ clips: [], fillers: [] })
+
+    assert.deepEqual(forgetInSteps(steps, 'Новое', state), [{ day }])
+    assert.deepEqual(forgetInSteps(steps, 'b.mp4', state), [{ layers }])
+    assert.deepEqual(renameInSteps(steps, 'Новое/a.png', 'b.png')[0]!.layers!.layers[0]!.before!.look.picture, {
+        path: 'b.png',
+        name: 'b.png',
+    })
+})
+
+test('опустевшая дорожка остаётся под своим названием', () => {
+    const tracks = [{ id: 1, name: 'Скидка' }]
+
+    assert.deepEqual(keepEmptied([{ id: 1, name: 'Слой 1' }], tracks, []), tracks)
+    assert.deepEqual(keepEmptied([], tracks, [layer(1)]), [])
+})
+
+test('отказ сервера написан по-русски', () => {
+    assert.match(refusalText(409, 'Manual layer limit exceeded (256)'), /нет места для слоёв/)
+    assert.match(refusalText(409, 'stream copy cannot render graphics'), /без перекодирования/)
+    assert.doesNotMatch(refusalText(400, 'Invalid graphic settings'), /[a-z]/i)
+})

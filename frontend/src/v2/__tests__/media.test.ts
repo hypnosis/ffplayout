@@ -4,10 +4,17 @@ import { MAX_UPLOAD_BYTES } from '../../composables/uploadRetry.ts'
 import {
     countFiles,
     durationText,
+    type FolderListing,
+    findFiles,
     flatRows,
+    folderLoss,
     freeFolderName,
+    isPicture,
     isTaken,
+    listFiles,
     nameProblem,
+    pictureFormat,
+    picturesOf,
     totalBytes,
     treeRows,
     freeImageName,
@@ -148,4 +155,82 @@ test('only pictures a browser and the server both open are uploaded as a filler'
 test('an uploaded picture never replaces a file with the same name', () => {
     assert.equal(freeImageName('Фото.png', []), 'Фото.jpg')
     assert.equal(freeImageName('Фото.png', ['фото.jpg', 'Фото 2.mp4']), 'Фото 3.jpg')
+})
+
+/** Папка с роликами и картинками, порядок имён — как на сервере. */
+const mixed = (path: string, subfolders: string[], names: string[]): FolderListing => ({
+    ...content(
+        path,
+        subfolders,
+        names.filter((name) => name.endsWith('.mp4')),
+    ),
+    images: picturesOf(path, names),
+    names,
+})
+const library = {
+    '': mixed('', ['Записи', 'Оформление'], ['Фон.png']),
+    Записи: mixed('Записи', [], ['Открытый урок.mp4']),
+    Оформление: mixed(
+        'Оформление',
+        ['Новый год'],
+        ['Заставка.mp4', 'Ёлка.JPEG', 'Рамка.webp', 'Смета.pdf', 'Титры.mp4'],
+    ),
+    'Оформление/Новый год': mixed('Оформление/Новый год', [], ['Ёлка 2.png', 'анимация.gif']),
+}
+
+test('search looks in every folder by name only, ignoring case and ё', () => {
+    const search = (query: string) => findFiles(listFiles(library), query).map(({ path }) => path)
+
+    assert.deepEqual(search(' елка '), ['Оформление/Ёлка.JPEG', 'Оформление/Новый год/Ёлка 2.png'])
+    assert.deepEqual(search('ЁЛКА 2'), ['Оформление/Новый год/Ёлка 2.png'])
+    assert.deepEqual(search('Е\u0308лка 2'), ['Оформление/Новый год/Ёлка 2.png'])
+    assert.deepEqual(search('Оформление'), [])
+    assert.deepEqual(search('png'), [])
+})
+
+test('pictures are listed between clips but never counted as clips', () => {
+    const { Оформление: design } = library
+    const rows = treeRows({ folders: { '': { ...design, folders: [] } }, opened: [], errors: {}, uploads: [] })
+
+    assert.deepEqual(
+        rows.map((row) => row.type === 'file' && row.file.name),
+        ['Заставка', 'Ёлка', 'Рамка', 'Титры'],
+    )
+    assert.equal(countFiles(library, ''), 3)
+    assert.equal(
+        countFiles(library, '', () => true),
+        7,
+    )
+    assert.deepEqual(design.images?.map(pictureFormat), ['JPG', 'WEBP'])
+})
+
+test('a list of pictures hides folders without them and tells when it is not complete', () => {
+    const keys = (folders: Parameters<typeof treeRows>[0]['folders'], errors = {}) =>
+        treeRows({ folders, errors, opened: [], uploads: [], suits: isPicture, skipEmpty: true }).map((row) =>
+            row.type === 'note' ? row.note : row.key,
+        )
+
+    assert.deepEqual(keys(library), ['folder:Оформление', 'file:Фон.png'])
+    assert.deepEqual(keys({ '': library[''] }), ['file:Фон.png', 'loading'])
+    assert.deepEqual(keys({ '': library[''] }, { Записи: 'нет связи' }), ['file:Фон.png', 'error'])
+    assert.deepEqual(keys({ '': mixed('', [], ['a.mp4']) }), ['empty'])
+})
+
+test('a picture may share its name with a clip but not with another picture', () => {
+    const folder = mixed('', [], ['a.mp4', 'b.png'])
+
+    assert.equal(isTaken(folder, 'a.png', false), false)
+    assert.equal(isTaken(folder, 'b.mp4', false), false)
+    assert.equal(isTaken(folder, 'B.jpg', false), true)
+})
+
+test('the question about a folder counts everything that will be lost', () => {
+    assert.equal(folderLoss(library, 'Оформление'), 'В папке 7 файлов. Вернуть их будет нельзя.')
+    assert.equal(folderLoss(library, 'Записи'), 'В папке 1 файл. Вернуть его будет нельзя.')
+    assert.equal(folderLoss({ '': mixed('', [], []) }, ''), '')
+})
+
+test('a picture for a layer keeps its format and gets its own error text', () => {
+    assert.equal(freeImageName('Рамка.webp', ['рамка.png'], '.png'), 'Рамка 2.png')
+    assert.equal(imageProblem({ name: 'a.gif', type: 'image/gif', size: 1 }, 'Не подходит'), 'Не подходит')
 })

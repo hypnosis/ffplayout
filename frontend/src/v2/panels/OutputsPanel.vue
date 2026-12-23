@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 
 import { LIMIT_TEXT, MAX_CONNECTIONS } from '../outputs'
 import PultIcon from '../PultIcon.vue'
+import RemoveButton from '../RemoveButton.vue'
 import { useBroadcast } from '../stores/broadcast'
 import { useOutputs } from '../stores/outputs'
 import { usePultUi } from '../stores/ui'
@@ -88,16 +89,13 @@ async function toggle(item: OutputItem) {
                     <b>{{ item.label }}</b>
                     <PultIcon name="pencil" />
                 </button>
-                <button
-                    type="button"
+                <RemoveButton
                     class="ic out-del"
+                    :name="item.label"
+                    :hint="noRights"
                     :disabled="offline || !!noRights || isBusy(item)"
-                    :title="noRights ?? TEXTS.remove"
-                    :aria-label="`${TEXTS.remove} «${item.label}»`"
                     @click="outputs.remove(item)"
-                >
-                    <PultIcon name="trash" />
-                </button>
+                />
                 <button
                     type="button"
                     class="sw"

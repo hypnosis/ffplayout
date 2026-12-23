@@ -1,0 +1,446 @@
+import {
+    type Appointment,
+    isOver,
+    isOwn,
+    type Layer,
+    type LayerLook,
+    type LayerRecord,
+    type PlacedPicture,
+    toAppointment,
+    toLayer,
+    toSettings,
+    type Track,
+} from './layers.ts'
+import { baseName } from './media.ts'
+import { forgetInHistory, type HistoryStep, isInside, renameFillers, renameSources } from './schedule.ts'
+
+const DAY = 86400
+/** Столько пульт хранит прошедшие слои. */
+const KEEP_DAYS = 7
+/** Столько слой без показа ждёт: его могут дописывать в другом окне. */
+const ORPHAN_MS = 3600_000
+/** Эти поля сервер дописывает в настройки сам. */
+const SERVICE_FIELDS = ['action', 'at', 'layer']
+
+/** Слой, каким его последний раз видели на сервере. Пока у него нет показа, длина нулевая. */
+export interface SeenLayer {
+    layer: Layer
+    settings: Record<string, unknown>
+}
+
+export interface LayersState {
+    /** Слои, какими они должны быть. */
+    layers: Layer[]
+    /** Слои, какими их последний раз видели на сервере. */
+    base: Record<number, SeenLayer>
+    /** Чем слой станет после отправленной команды, пока сервер не ответил. `null` — его не будет. */
+    sent: Record<number, SeenLayer | null>
+}
+
+/** Правка слоя, которой ещё нет на сервере. */
+export interface LayerChange {
+    id: number
+    want: Layer | null
+    seen: SeenLayer | null
+    sent?: SeenLayer | null
+}
+
+export type LayerCommand =
+    | { action: 'save'; layer: number; name: string; settings: Record<string, unknown> }
+    | { action: 'schedule'; layer: number; appointments: Appointment[] }
+    | { action: 'clear'; layer: number }
+
+/** Что осталось сделать со слоем. `draw` — записать с новой картинкой. */
+export type LayerTask = 'clear' | 'draw' | 'rename' | 'schedule'
+
+/** Правка слоёв и дорожек. `null` — слоя до или после правки нет. */
+export interface LayersStep {
+    layers: { id: number; before: Layer | null; after: Layer | null }[]
+    /** Дорожки, которые помнит браузер, и своё название «Эфира». Есть, если правка их меняла. */
+    tracks?: { before: Track[]; after: Track[] }
+    mainName?: { before: string | null; after: string | null }
+}
+
+/** Одно действие человека: правка дня, слоёв или того и другого сразу. */
+export interface PultStep {
+    day?: HistoryStep
+    layers?: LayersStep
+}
+
+/** Сервер возвращает поля в своём порядке, поэтому перед сравнением их сортируем. */
+export function contentOf(value: unknown): string {
+    return JSON.stringify(value ?? null, (_, item) =>
+        item && typeof item === 'object' && !Array.isArray(item)
+            ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : 1)))
+            : item,
+    )
+}
+
+const isSame = (one: unknown, other: unknown) => one === other || contentOf(one) === contentOf(other)
+
+/** Слои пульта из ответа сервера. Чужие и те, которым показ поменяли не здесь, пропускает. */
+export function readLayers(records: readonly LayerRecord[], dayStart: number): Record<number, SeenLayer> {
+    const seen: Record<number, SeenLayer> = {}
+
+    for (const record of records) {
+        const layer = toLayer(record, dayStart)
+        if (!isOwn(record) || (!layer && record.appointments?.length)) continue
+        const { layer: id, name, settings } = record
+
+        seen[id] = {
+            layer: layer ?? {
+                id,
+                track: Number(settings.z_index) || 0,
+                name,
+                start: 0,
+                duration: 0,
+                look: settings.pult as LayerLook,
+            },
+            settings: Object.fromEntries(Object.entries(settings).filter(([key]) => !SERVICE_FIELDS.includes(key))),
+        }
+    }
+    return seen
+}
+
+/** Следующая команда, чтобы слой на сервере стал таким, как нужно. `null` — он уже такой. */
+export function taskFor(want: Layer | undefined, seen: SeenLayer | undefined): LayerTask | null {
+    if (!want) return seen ? 'clear' : null
+    if (!seen || seen.layer.track !== want.track || !isSame(seen.layer.look, want.look)) return 'draw'
+    if (seen.layer.name !== want.name) return 'rename'
+    return seen.layer.start !== want.start || seen.layer.duration !== want.duration ? 'schedule' : null
+}
+
+export function clearCommand(layer: number): { command: LayerCommand; after: null } {
+    return { command: { action: 'clear', layer }, after: null }
+}
+
+/** Записывает слой с новой картинкой. Показ у него остаётся прежний, у нового его ещё нет. */
+export function drawCommand(want: Layer, seen: SeenLayer | undefined, picture: PlacedPicture) {
+    const settings = toSettings(want, picture)
+    const command: LayerCommand = { action: 'save', layer: want.id, name: want.name, settings }
+    const { start = 0, duration = 0 } = seen?.layer ?? {}
+
+    return { command, after: { layer: { ...want, start, duration }, settings } }
+}
+
+/** Меняет только название дорожки: с прежними настройками слой в эфире не загружается заново. */
+export function renameCommand({ id, name }: Layer, { layer, settings }: SeenLayer) {
+    const command: LayerCommand = { action: 'save', layer: id, name, settings }
+
+    return { command, after: { layer: { ...layer, name }, settings } }
+}
+
+export function scheduleCommand(want: Layer, { layer, settings }: SeenLayer, dayStart: number) {
+    const { id, start, duration } = want
+    const command: LayerCommand = { action: 'schedule', layer: id, appointments: [toAppointment(want, dayStart)] }
+
+    return { command, after: { layer: { ...layer, start, duration }, settings } }
+}
+
+const byId = (layers: readonly Layer[]) => new Map(layers.map((layer) => [layer.id, layer]))
+
+/** Слои с неотправленными правками и что с ними делать. Удаления первые: они освобождают место на сервере. */
+export function pendingTasks({ layers, base }: Pick<LayersState, 'layers' | 'base'>) {
+    const wanted = byId(layers)
+    const ids = [...new Set([...Object.keys(base).map(Number), ...wanted.keys()])]
+    const tasks = ids.flatMap((id) => {
+        const task = taskFor(wanted.get(id), base[id])
+
+        return task ? [{ id, task }] : []
+    })
+
+    return [...tasks.filter(({ task }) => task === 'clear'), ...tasks.filter(({ task }) => task !== 'clear')]
+}
+
+/**
+ * Накладывает свежий ответ сервера. Слои без своих правок становятся как на сервере. `foreign` — слои со своими
+ * правками, которые на сервере изменил кто-то другой: чью версию оставить, решает человек. `changed` — слои, которые
+ * стали другими.
+ */
+export function mergeServer({ layers, base, sent }: LayersState, server: Record<number, SeenLayer>) {
+    const wanted = byId(layers)
+    const result: LayersState = { layers: [], base: {}, sent: {} }
+    const foreign: Record<number, SeenLayer | null> = {}
+    const changed: number[] = []
+    const ids = new Set([...wanted.keys(), ...[base, server].flatMap((list) => Object.keys(list).map(Number))])
+
+    for (const id of ids) {
+        const want = wanted.get(id)
+        const seen = base[id]
+        const now = server[id]
+        const left = taskFor(want, now) !== null
+        const known = isSame(now, seen) || (id in sent && isSame(now, sent[id]))
+
+        if (taskFor(want, seen) !== null && left) {
+            if (want) result.layers.push(want)
+            if (known) {
+                if (now) result.base[id] = now
+                continue
+            }
+            foreign[id] = now ?? null
+            if (seen) result.base[id] = seen
+            if (id in sent) result.sent[id] = sent[id]!
+            continue
+        }
+        const shown = now?.layer.duration ? now.layer : undefined
+
+        // Слой без показа, о котором здесь не знают, возможно, ещё дописывает другое окно.
+        if (now && shown) result.base[id] = now
+        if (isSame(want, shown)) {
+            if (want) result.layers.push(want)
+            continue
+        }
+        if (shown) result.layers.push(shown)
+        changed.push(id)
+    }
+    return { ...result, foreign, changed }
+}
+
+/** Решение человека о слоях, которые изменили на сервере: `mine` оставляет свои правки. */
+export function settleForeign(
+    { layers, base, sent }: LayersState,
+    foreign: Readonly<Record<number, SeenLayer | null>>,
+    choice: 'mine' | 'theirs',
+): LayersState {
+    const ids = Object.keys(foreign).map(Number)
+    const others = <T>(list: Record<number, T>) =>
+        Object.fromEntries(Object.entries(list).filter(([id]) => !(Number(id) in foreign))) as Record<number, T>
+    const theirs = ids.flatMap((id) => foreign[id] ?? [])
+
+    return {
+        layers:
+            choice === 'mine'
+                ? layers
+                : [
+                      ...layers.filter(({ id }) => !(id in foreign)),
+                      ...theirs.map(({ layer }) => layer).filter(({ duration }) => duration > 0),
+                  ],
+        base: { ...others(base), ...Object.fromEntries(theirs.map((seen) => [seen.layer.id, seen])) },
+        sent: others(sent),
+    }
+}
+
+// Черновик
+
+export function changesOf(state: LayersState): LayerChange[] {
+    const wanted = byId(state.layers)
+
+    return pendingTasks(state).map(({ id }) => ({
+        id,
+        want: wanted.get(id) ?? null,
+        seen: state.base[id] ?? null,
+        ...(id in state.sent && { sent: state.sent[id] }),
+    }))
+}
+
+/** Берёт правки из черновика. Слои, у которых уже есть свои правки, не трогает. */
+export function takeChanges(state: LayersState, changes: readonly LayerChange[]): LayersState {
+    const busy = new Set(pendingTasks(state).map(({ id }) => id))
+    const taken = changes.filter(({ id }) => !busy.has(id))
+    const ids = new Set(taken.map(({ id }) => id))
+    const base = { ...state.base }
+    const sent = { ...state.sent }
+
+    for (const change of taken) {
+        delete base[change.id]
+        delete sent[change.id]
+        if (change.seen) base[change.id] = change.seen
+        if (change.sent !== undefined) sent[change.id] = change.sent
+    }
+    return {
+        layers: [...state.layers.filter(({ id }) => !ids.has(id)), ...taken.flatMap(({ want }) => want ?? [])],
+        base,
+        sent,
+    }
+}
+
+// Уборка
+
+export interface SweepOptions {
+    /** Время эфира на оси слоёв. */
+    now: number
+    /** Часы браузера в миллисекундах: из них сделан номер слоя. */
+    clock: number
+    dayStart: number
+    /** Слои из черновиков, их не трогаем. */
+    skip: ReadonlySet<number>
+}
+
+export const newLayerId = () => Date.now() * 1000 + Math.floor(Math.random() * 1000)
+
+/** Слои пульта, которые пора убрать: давно прошли или остались без показа после сбоя. */
+export function expiredLayers(records: readonly LayerRecord[], { now, clock, dayStart, skip }: SweepOptions): number[] {
+    return Object.values(readLayers(records, dayStart))
+        .filter(({ layer }) =>
+            layer.duration ? isOver(layer, now - KEEP_DAYS * DAY) : clock - layer.id / 1000 > ORPHAN_MS,
+        )
+        .map(({ layer }) => layer.id)
+        .filter((id) => !skip.has(id))
+}
+
+/** Дорожки, которые помнит браузер: добавляет те, что опустели после правки. */
+export function keepEmptied(kept: Track[], tracks: readonly Track[], layers: readonly Layer[]): Track[] {
+    const emptied = tracks.filter(
+        ({ id, name }) =>
+            !layers.some(({ track }) => track === id) && !kept.some((item) => item.id === id && item.name === name),
+    )
+    if (!emptied.length) return kept
+    return [...kept.filter(({ id }) => !emptied.some((track) => track.id === id)), ...emptied]
+}
+
+/** Почему сервер отказал. Его собственный текст английский. */
+export function refusalText(status: number, message: string) {
+    if (/limit/i.test(message)) return 'на сервере больше нет места для слоёв'
+    if (/stream copy/i.test(message)) return 'эфир идёт без перекодирования, слои показать нельзя'
+    return status === 404 ? 'картинки слоя нет на сервере' : 'сервер не принял слой'
+}
+
+// Отмена
+
+/** Какие слои изменила правка. */
+export function diffLayers(before: readonly Layer[], after: readonly Layer[]): LayersStep['layers'] {
+    const [was, now] = [byId(before), byId(after)]
+
+    return [...new Set([...was.keys(), ...now.keys()])]
+        .filter((id) => !isSame(was.get(id), now.get(id)))
+        .map((id) => ({ id, before: was.get(id) ?? null, after: now.get(id) ?? null }))
+}
+
+/**
+ * Слои после отмены. Остальные слои не меняются. `aired` — слой уже вышел, и переставлять его поздно, `busy` — его
+ * место занято.
+ */
+export function revertLayers(
+    layers: readonly Layer[],
+    changes: LayersStep['layers'],
+    now: number,
+): Layer[] | 'aired' | 'busy' {
+    const ids = new Set(changes.map(({ id }) => id))
+    const rest = layers.filter(({ id }) => !ids.has(id))
+    const current = byId(layers)
+    const returned: Layer[] = []
+
+    for (const { id, before } of changes) {
+        const layer = current.get(id)
+        if (!before) continue
+        const moved = layer && (layer.start !== before.start || layer.duration !== before.duration)
+        const row = rest.filter(({ track }) => track === before.track)
+
+        if (moved && (isOver(layer, now) || isOver(before, now))) return 'aired'
+        if (row.some((item) => item.start < before.start + before.duration && !isOver(item, before.start))) {
+            return 'busy'
+        }
+        // Дорожку могли переименовать в другом окне.
+        returned.push({ ...before, name: row[0]?.name ?? before.name })
+    }
+    return [...rest, ...returned]
+}
+
+/** Шаг, который вернёт слои из того, к чему ведёт `step`, обратно к тому, что есть сейчас. */
+export function reverseLayers(
+    { layers, tracks, mainName }: LayersStep,
+    now: { layers: readonly Layer[]; kept: Track[]; mainName: string | null },
+): LayersStep {
+    const current = byId(now.layers)
+
+    return {
+        layers: layers.map(({ id, before }) => ({ id, before: current.get(id) ?? null, after: before })),
+        ...(tracks && { tracks: { before: now.kept, after: tracks.before } }),
+        ...(mainName && { mainName: { before: now.mainName, after: mainName.before } }),
+    }
+}
+
+function joinLayers(one: LayersStep | undefined, other: LayersStep | undefined): LayersStep | undefined {
+    if (!one || !other) return one ?? other
+    const layers = new Map(one.layers.map((change) => [change.id, change]))
+
+    for (const change of other.layers) {
+        layers.set(change.id, { ...change, before: (layers.get(change.id) ?? change).before })
+    }
+    const tracks = other.tracks && { before: (one.tracks ?? other.tracks).before, after: other.tracks.after }
+    const mainName = other.mainName && { before: (one.mainName ?? other.mainName).before, after: other.mainName.after }
+
+    return {
+        layers: [...layers.values()],
+        ...((tracks ?? one.tracks) && { tracks: tracks ?? one.tracks }),
+        ...((mainName ?? one.mainName) && { mainName: mainName ?? one.mainName }),
+    }
+}
+
+/** Собирает правки в один шаг. Правки разных дней в один шаг не помещаются. */
+export function joinSteps(steps: readonly PultStep[]): PultStep[] {
+    const result: PultStep[] = []
+
+    for (const step of steps) {
+        const last = result.at(-1)
+
+        if (!last || (last.day && step.day && last.day.date !== step.day.date)) {
+            result.push(step)
+            continue
+        }
+        const layers = joinLayers(last.layers, step.layers)
+        const air = step.day?.air ?? last.day?.air
+        const day = last.day ?? step.day
+
+        result[result.length - 1] = {
+            ...(day && { day: { ...day, ...(air && { air }) } }),
+            ...(layers && { layers }),
+        }
+    }
+    return result
+}
+
+/** Вычищает из истории удалённый файл или папку. Шаги, которые после этого ничего не меняют, пропадают. */
+export function forgetInSteps(
+    steps: readonly PultStep[],
+    path: string,
+    stateOf: (date: string) => Pick<HistoryStep, 'clips' | 'fillers'>,
+): PultStep[] {
+    const uses = ({ layers }: LayersStep) =>
+        layers.some(({ before }) => before?.look.picture && isInside(before.look.picture.path, path))
+    const kept = steps.filter(({ layers }) => !layers || !uses(layers))
+    const days = kept.flatMap(({ day }, index) => (day ? [{ ...day, index }] : []))
+    const cleaned = new Map(
+        forgetInHistory(days, path, stateOf).map(({ index, ...day }) => [index, day as HistoryStep]),
+    )
+
+    return kept.flatMap(({ layers }, index) => {
+        const day = cleaned.get(index)
+
+        return day || layers ? [{ ...(day && { day }), ...(layers && { layers }) }] : []
+    })
+}
+
+function renamePicture(layer: Layer | null, from: string, to: string): Layer | null {
+    const picture = layer?.look.picture
+    if (!layer || !picture || !isInside(picture.path, from)) return layer
+    const path = to + picture.path.slice(from.length)
+
+    return {
+        ...layer,
+        look: { ...layer.look, picture: { path, name: picture.path === from ? baseName(to) : picture.name } },
+    }
+}
+
+/** Меняет в истории путь файла или папки. */
+export function renameInSteps(steps: readonly PultStep[], from: string, to: string): PultStep[] {
+    return steps.map(({ day, layers }) => ({
+        ...(day && {
+            day: {
+                ...day,
+                clips: renameSources(day.clips, from, to),
+                fillers: renameFillers(day.fillers, from, to),
+            },
+        }),
+        ...(layers && {
+            layers: {
+                ...layers,
+                layers: layers.layers.map(({ id, before, after }) => ({
+                    id,
+                    before: renamePicture(before, from, to),
+                    after: renamePicture(after, from, to),
+                })),
+            },
+        }),
+    }))
+}

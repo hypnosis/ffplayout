@@ -1,4 +1,5 @@
 import { followGaps } from './gapFiller.ts'
+import type { LayerChange } from './layerSync.ts'
 import type { SyncState } from './playlistSync.ts'
 import { byStart, clipKey, gapsOf, isLocked, withNewIds } from './schedule.ts'
 import type { Clip, GapFiller } from './types.ts'
@@ -18,15 +19,25 @@ export interface StoredDraft {
     draft: Draft
 }
 
-const PREFIX = 'pult-draft'
+/** Правки слоёв, которых ещё нет на сервере. */
+export interface LayersDraft {
+    changes: LayerChange[]
+    savedAt: number
+}
 
-function parse(text: string | null): Draft | null {
+function parseDay(draft: Partial<Draft> | null) {
+    return Array.isArray(draft?.clips) && Array.isArray(draft.fillers) && typeof draft.saved === 'string'
+}
+
+function parseLayers(draft: Partial<LayersDraft> | null) {
+    return Array.isArray(draft?.changes) && draft.changes.every((change) => typeof change?.id === 'number')
+}
+
+function parse<T>(text: string | null, isValid: (draft: Partial<T> | null) => boolean): T | null {
     try {
         const draft = JSON.parse(text ?? 'null')
 
-        return Array.isArray(draft?.clips) && Array.isArray(draft.fillers) && typeof draft.saved === 'string'
-            ? draft
-            : null
+        return isValid(draft) ? draft : null
     } catch {
         return null
     }
@@ -36,36 +47,41 @@ function parse(text: string | null): Draft | null {
  * Черновики одного окна. У каждого окна свои ключи, поэтому два окна не затирают правки друг друга. `open` может
  * бросить ошибку: браузер бывает настроен не хранить данные сайтов.
  */
-export function createDrafts(owner: string, open: () => Storage = () => localStorage) {
-    const keyOf = (channel: number, date: string, by = owner) => `${PREFIX}|${channel}|${date}|${by}`
+function createStore<T extends { savedAt: number }>(
+    prefix: string,
+    isValid: (draft: Partial<T> | null) => boolean,
+    owner: string,
+    open: () => Storage,
+) {
+    const keyOf = (channel: number, part: string, by = owner) => `${prefix}|${channel}|${part}|${by}`
 
     return {
         /** `false` — положить не удалось, правка живёт только во вкладке. */
-        write(channel: number, draft: Draft) {
+        write(channel: number, part: string, draft: T) {
             try {
-                open().setItem(keyOf(channel, draft.date), JSON.stringify(draft))
+                open().setItem(keyOf(channel, part), JSON.stringify(draft))
                 return true
             } catch {
                 return false
             }
         },
-        remove(channel: number, date: string, by = owner) {
+        remove(channel: number, part: string, by = owner) {
             try {
-                open().removeItem(keyOf(channel, date, by))
+                open().removeItem(keyOf(channel, part, by))
             } catch {
                 // Хранилище закрыто, значит, и черновика в нём нет.
             }
         },
         /** Черновики канала от всех окон, сначала старые. Нечитаемые убирает. */
-        list(channel: number): StoredDraft[] {
+        list(channel: number): { owner: string; draft: T }[] {
             try {
                 const storage = open()
                 const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index)!)
 
                 return keys
-                    .filter((key) => key.startsWith(`${PREFIX}|${channel}|`))
+                    .filter((key) => key.startsWith(`${prefix}|${channel}|`))
                     .flatMap((key) => {
-                        const draft = parse(storage.getItem(key))
+                        const draft = parse(storage.getItem(key), isValid)
 
                         if (!draft) storage.removeItem(key)
                         return draft ? [{ owner: key.split('|').at(-1)!, draft }] : []
@@ -75,6 +91,29 @@ export function createDrafts(owner: string, open: () => Storage = () => localSto
                 return []
             }
         },
+    }
+}
+
+/** Черновики расписания, по одному на день. */
+export function createDrafts(owner: string, open: () => Storage = () => localStorage) {
+    const { write, remove, list } = createStore<Draft>('pult-draft', parseDay, owner, open)
+
+    return {
+        write: (channel: number, draft: Draft) => write(channel, draft.date, draft),
+        remove,
+        list: (channel: number): StoredDraft[] => list(channel),
+    }
+}
+
+/** Черновики слоёв, по одному на канал. */
+export function createLayerDrafts(owner: string, open: () => Storage = () => localStorage) {
+    const { write, remove, list } = createStore<LayersDraft>('pult-layers-draft', parseLayers, owner, open)
+    const part = 'layers'
+
+    return {
+        write: (channel: number, draft: LayersDraft) => write(channel, part, draft),
+        remove: (channel: number, by?: string) => remove(channel, part, by),
+        list,
     }
 }
 

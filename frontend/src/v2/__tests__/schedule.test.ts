@@ -3,6 +3,8 @@ import { test } from 'node:test'
 import {
     afterRemoval,
     airInterval,
+    airOfStep,
+    asksOnAir,
     canRevert,
     clipsToProgram,
     createClip,
@@ -19,6 +21,7 @@ import {
     programToClips,
     renameSources,
     resizeLive,
+    reverseStep,
     segments,
     slotAfter,
     whyMoved,
@@ -542,4 +545,32 @@ test('plus says why the clip does not land on the marker', () => {
     assert.equal(whyMoved(HOUR + 60, 60, day, now), 'Занято')
     // До занятого места ролик не помещается.
     assert.equal(whyMoved(HOUR - 30, 60, day, now), 'Занято')
+})
+
+test('undo and redo find the clip that a step changes on air', () => {
+    const position = 3 * HOUR + 600
+    const [aired, next] = [clip('b', 3 * HOUR), clip('c', 6 * HOUR)]
+    const cut = { ...aired, duration: 300, out: 300 }
+    const step = (clips: Clip[], action: 'remove' | 'trim' | 'play', redo = false) => ({
+        date: '2026-12-23',
+        clips,
+        fillers: [],
+        air: { action, ids: [aired.id], redo },
+    })
+
+    // Убранный из эфира ролик возвращается, а возврат отмены снова его убирает.
+    const removal = step([aired, next], 'remove')
+    assert.deepEqual(airOfStep(removal, [next], position), [aired.id])
+    const again = reverseStep(removal, { clips: [next], fillers: [] })
+    assert.deepEqual(airOfStep(again, [aired, next], position), [aired.id])
+    assert.deepEqual(reverseStep(again, { clips: [aired, next], fillers: [] }), removal)
+    assert.deepEqual([asksOnAir(removal, true), asksOnAir(again, false)], [false, true])
+
+    // Обрезанный ролик уже кончился: вернуть его в эфир отменой нельзя, обрезать задним числом — тоже.
+    assert.deepEqual(airOfStep(step([aired, next], 'trim'), [cut, next], position), [])
+    assert.deepEqual(airOfStep(step([cut, next], 'trim', true), [aired, next], position), [])
+    assert.deepEqual(
+        [false, true].map((shifted) => asksOnAir(step([aired], 'trim'), shifted)),
+        [false, true],
+    )
 })
