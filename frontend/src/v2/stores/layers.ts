@@ -6,6 +6,7 @@ import * as api from '../api'
 import { createLayerDrafts, type SaveProblem } from '../drafts'
 import { drawLayer } from '../layerPicture'
 import {
+    blankPicture,
     isOver,
     isOverlayName,
     type Layer,
@@ -24,6 +25,8 @@ import {
     pictureLook,
     placeSpan,
     type PlacedPicture,
+    present,
+    showsPicture,
     type TimeLimits,
     type Track,
     tracksOf,
@@ -45,12 +48,14 @@ import {
     readLayers,
     refusalText,
     renameCommand,
+    renamePicture,
     reverseLayers,
     revertLayers,
     scheduleCommand,
     type SeenLayer,
     settleForeign,
     takeChanges,
+    taskFor,
 } from '../layerSync'
 import { serverPath, toServerPath } from '../paths'
 import { isInside, relativeSource } from '../schedule'
@@ -77,9 +82,12 @@ export interface LayerCard {
     layer: Layer
     /** Слой только что поставили: «Отмена» его убирает. */
     fresh: boolean
+    /** Картинка, которой больше нет в «Медиа». */
+    gone?: string
 }
 
 export interface LayerUse {
+    id: number
     title: string
     start: RibbonPoint
 }
@@ -144,6 +152,8 @@ export const useLayers = defineStore('pult-layers', {
         saving: false,
         /** Чем кончилась последняя запись. */
         failure: '' as SaveProblem,
+        /** Среди неотправленных правок есть сделанные без связи: о чужих изменениях надо спросить. */
+        offline: false,
         /** Правки лежат в браузере и переживут закрытие вкладки. */
         stored: false,
         /** Дорожки, которые помнит браузер. */
@@ -172,12 +182,12 @@ export const useLayers = defineStore('pult-layers', {
         editHint(): string | undefined {
             return useSchedule().editHint ?? this.blockHint
         },
-        /** Почему слоёв в этом эфире быть не может: он идёт без перекодирования. */
+        /** Почему элементов в этом эфире быть не может: сервер не обрабатывает видео. */
         blockHint: ({ channel }): string | undefined => {
             const { playoutConfigChannel, playoutSaved } = useConfig()
 
             return playoutConfigChannel === channel && playoutSaved.processing?.stream_copy
-                ? 'Эфир идёт без перекодирования, слои показать нельзя'
+                ? TEXTS.noGraphics
                 : undefined
         },
         /** Время по часам канала на оси `layerTime`: по нему сервер показывает слои. `null` — неизвестно. */
@@ -268,6 +278,7 @@ export const useLayers = defineStore('pult-layers', {
 
             for (const { draft } of left) Object.assign(this, takeChanges(this, draft.changes))
             if (!left.length) return false
+            this.offline = true
             this.keepDraft()
             if (this.stored) left.forEach(({ owner }) => drafts.remove(channel, owner))
             return true
@@ -291,20 +302,18 @@ export const useLayers = defineStore('pult-layers', {
             this.revision = revision
             this.canvas = canvas
             this.loaded = true
-            for (const { layer, settings } of Object.values(this.base)) this.remember(layer.look, settings.source)
+            if (!this.pending.length) this.offline = false
+            for (const { layer, settings } of Object.values(this.base)) {
+                if (!layer.missing) this.remember(layer.look, settings.source)
+            }
             this.forget(changed)
         },
 
-        /** Слои изменились не здесь: шаги отмены и открытая карточка описывают прежние. */
+        /** Слои изменились не здесь: шаги отмены описывают прежние. Открытая карточка остаётся со своими правками. */
         forget(changed: number[]) {
             if (!changed.length) return
-            const { card } = this
 
             useHistory().forgetLayers(changed)
-            if (card && !card.fresh && changed.includes(card.layer.id)) {
-                this.card = this.picker = null
-                usePultUi().say(CHANGED)
-            }
             this.selected = this.selected.filter((id) => this.shown.some((layer) => layer.id === id))
         },
 
@@ -339,7 +348,7 @@ export const useLayers = defineStore('pult-layers', {
                         this.accept(status)
                     }
                     if (Object.keys(this.foreign).length) {
-                        const choice = await this.askVersion()
+                        const choice = this.offline ? await this.askVersion() : 'mine'
                         if (own !== session) return false
                         if (choice === null) {
                             this.failure = 'refused'
@@ -381,7 +390,10 @@ export const useLayers = defineStore('pult-layers', {
                 this.keepDraft()
                 if (wrote) this.savedAt = Date.now()
                 const [error] = refused.values()
-                if (!refused.size) return true
+                if (!refused.size) {
+                    this.offline = false
+                    return true
+                }
                 this.fail(error)
                 return false
             } catch (error) {
@@ -393,6 +405,7 @@ export const useLayers = defineStore('pult-layers', {
                     return false
                 }
                 this.failure = 'link'
+                this.offline = true
                 setTimeout(() => {
                     if (own === session && broadcast.online && this.failure === 'link') void this.save()
                 }, RETRY_MS)
@@ -418,8 +431,16 @@ export const useLayers = defineStore('pult-layers', {
             const seen = this.base[id]
             const build = async () => {
                 if (task === 'clear') return clearCommand(id)
-                if (task === 'draw') return drawCommand(want, seen, await this.picture(want.look))
+                if (task === 'draw') {
+                    return drawCommand(
+                        want,
+                        seen,
+                        want.missing ? blankPicture(want.look) : await this.picture(want.look),
+                    )
+                }
                 if (task === 'rename') return renameCommand(want, seen!)
+                // Показ включаем, только когда картинка на месте.
+                if (seen!.layer.missing && !want.missing) await this.picture(want.look)
                 return scheduleCommand(want, seen!, useBroadcast().dayStart)
             }
             const { command, after } = await build()
@@ -581,7 +602,7 @@ export const useLayers = defineStore('pult-layers', {
                 return false
             }
             if (this.blockHint || !this.loaded) {
-                ui.say(this.blockHint ?? 'Слои не загружены', true)
+                ui.say(this.blockHint ?? 'Элементы не загружены', true)
                 return false
             }
             return true
@@ -609,7 +630,9 @@ export const useLayers = defineStore('pult-layers', {
             if (mainName !== undefined) this.mainName = mainName
             writeTracks(this.channel!, { kept: this.kept, mainName: this.mainName })
             this.keepDraft()
-            if (this.pending.length && useBroadcast().online) void this.save()
+            if (!this.pending.length) return
+            if (useBroadcast().online) void this.save()
+            else this.offline = true
         },
 
         /** Почему шаг нельзя отменить: слой уже вышел или его место занято. Пусто — можно. */
@@ -744,12 +767,23 @@ export const useLayers = defineStore('pult-layers', {
             if (isOver(layer, this.now!)) return usePultUi().say(TEXTS.past)
 
             usePultUi().withdraw()
-            this.card = { layer, fresh: false }
+            const { kind, picture } = layer.look
+
+            // Текст и фигуру пульт нарисует заново, картинку должен выбрать человек.
+            if (layer.missing && kind === 'graphic') {
+                this.card = { layer, fresh: false, gone: picture?.path }
+                this.picker = 'replace'
+            } else this.card = { layer: present(layer), fresh: false }
             this.selected = [id]
         },
         /** Правка в карточке, до «Готово» никуда не уходит. */
         editCard(look: LayerLook) {
-            if (this.card) this.card = { ...this.card, layer: { ...this.card.layer, look } }
+            const { card } = this
+            if (!card) return
+            const { layer } = card
+            const missing = layer.missing && look.kind === 'graphic' && look.picture?.path === layer.look.picture?.path
+
+            this.card = { ...card, layer: { ...(missing ? layer : present(layer)), look } }
         },
         /** «Готово». */
         saveCard() {
@@ -777,11 +811,18 @@ export const useLayers = defineStore('pult-layers', {
             if (!card) return
 
             this.card = this.picker = null
-            const { layer } = card
-            const known = this.layers.some(({ id }) => id === layer.id)
+            const stored = this.layers.find(({ id }) => id === card.layer.id)
+            // Вместо заглушки встаёт новый элемент: прежний записан на сервере без места в кадре.
+            const revived = stored?.missing && !card.layer.missing
+            const layer = revived ? { ...card.layer, id: newLayerId() } : card.layer
 
+            if (revived) {
+                this.selected = this.selected.map((id) => (id === stored.id ? layer.id : id))
+                this.commit([...this.layers.filter(({ id }) => id !== stored.id), layer])
+                return
+            }
             this.commit(
-                known ? this.layers.map((item) => (item.id === layer.id ? layer : item)) : [...this.layers, layer],
+                stored ? this.layers.map((item) => (item.id === layer.id ? layer : item)) : [...this.layers, layer],
             )
         },
         /** Сохраняет открытую карточку перед другим действием. `false` — сохранить её нельзя. */
@@ -800,11 +841,20 @@ export const useLayers = defineStore('pult-layers', {
 
             this.picker = null
             if (picker === 'replace') {
-                if (card) this.editCard(withKind({ ...card.layer.look, picture }, 'graphic'))
+                if (!card) return
+                const look = withKind({ ...card.layer.look, picture }, 'graphic')
+
+                this.card = { layer: { ...present(card.layer), look }, fresh: card.fresh }
             } else if (picker) this.create(picker, pictureLook(picture))
         },
 
-        /** Где ещё не вышедшие слои показывают этот файл или файлы из этой папки, по свежему ответу сервера. */
+        /** Файл из этой папки или сам файл нужен элементу. `source` — картинка элемента на сервере. */
+        usesFile(layer: Layer, source: unknown, path: string) {
+            const file = typeof source === 'string' ? relativeSource(source, useBroadcast().storageRoot) : ''
+
+            return !layer.missing && (showsPicture(layer.look, path) || (!!file && isInside(file, path)))
+        },
+        /** Где ещё не вышедшие элементы показывают этот файл или файлы из этой папки, по свежему ответу сервера. */
         async usesOf(path: string): Promise<LayerUse[]> {
             // Пока правка не записана, сервер показывает прежние слои, и ответ был бы неверным.
             if (!(await this.flush())) throw new Error('правки элементов ещё не сохранены')
@@ -812,23 +862,77 @@ export const useLayers = defineStore('pult-layers', {
             const before = commands
             const status = await api.getLayers(this.channel!)
             const { now } = this
-            const { dayStart, storageRoot } = useBroadcast()
             if (now === null) throw new Error('время сервера неизвестно')
 
             if (own === session && before === commands && !this.saving) this.accept(status)
             const { card } = this
-            const seen = Object.values(readLayers(status.layers, dayStart)).map(({ layer, settings }) => ({
-                layer,
-                source: relativeSource(String(settings.source ?? ''), storageRoot),
-            }))
+            const uses = Object.values(readLayers(status.layers, useBroadcast().dayStart))
+                .filter(({ layer, settings }) => !isOver(layer, now) && this.usesFile(layer, settings.source, path))
+                .map(({ layer }) => layer)
 
-            return [...seen, ...(card ? [{ layer: card.layer, source: '' }] : [])]
-                .filter(({ layer, source }) => {
-                    const files = [layer.look.picture?.path, source]
+            if (card && this.usesFile(card.layer, '', path) && !uses.some(({ id }) => id === card.layer.id)) {
+                uses.push(card.layer)
+            }
+            return uses
+                .sort((a, b) => a.start - b.start)
+                .map(({ id, look, start }) => ({ id, title: layerTitle(look), start: layerPoint(start) }))
+        },
 
-                    return !isOver(layer, now) && files.some((file) => file && isInside(file, path))
-                })
-                .map(({ layer }) => ({ title: layerTitle(layer.look), start: layerPoint(layer.start) }))
+        /**
+         * Перед удалением файла убирает из эфира элементы, которым он нужен: на слое остаются заглушки. Возвращает
+         * действие, которое вернёт всё назад, если файл не удалился.
+         */
+        async hidePicture(path: string): Promise<() => void> {
+            const now = this.now ?? -Infinity
+            const ids = this.layers
+                .filter(
+                    (layer) => !isOver(layer, now) && this.usesFile(layer, this.base[layer.id]?.settings.source, path),
+                )
+                .map(({ id }) => id)
+            const mark = (missing: boolean) => {
+                const change = (layer: Layer): Layer => (missing ? { ...layer, missing: true } : present(layer))
+
+                if (ids.length) this.put(this.layers.map((layer) => (ids.includes(layer.id) ? change(layer) : layer)))
+                if (this.card && showsPicture(this.card.layer.look, path)) {
+                    const { layer, fresh } = this.card
+
+                    this.card = { layer: change(layer), fresh, gone: missing ? layer.look.picture?.path : undefined }
+                }
+            }
+
+            mark(true)
+            if (ids.length) await this.flush()
+            if (ids.some((id) => this.base[id] && !this.base[id].layer.missing)) {
+                mark(false)
+                throw new Error('картинка стоит на слое, а убрать её из эфира не вышло')
+            }
+            return () => mark(false)
+        },
+
+        /** Меняет путь картинки в элементах после переименования файла или папки. Не записалось — бросает ошибку. */
+        async renamePicture(from: string, to: string) {
+            const now = this.now ?? -Infinity
+            const next = this.layers.map((layer) => (isOver(layer, now) ? layer : renamePicture(layer, from, to)))
+            const ids = next.filter((layer, index) => layer !== this.layers[index]).map(({ id }) => id)
+            // Нарисованные пультом картинки уехали вместе с папкой: их надо положить на прежнее место.
+            const redraw = next.filter(
+                (layer) =>
+                    !ids.includes(layer.id) &&
+                    !isOver(layer, now) &&
+                    this.usesFile(layer, this.base[layer.id]?.settings.source, from),
+            )
+
+            if (this.card) this.card = { ...this.card, layer: renamePicture(this.card.layer, from, to) }
+            for (const { look } of redraw) await this.picture(look)
+            if (!ids.length) return
+            this.put(next)
+            await this.flush()
+            const wrong = ids.some((id) => {
+                const want = this.layers.find((layer) => layer.id === id)
+
+                return want && taskFor(want, this.base[id])
+            })
+            if (wrong) throw new Error('элементы на слоях не обновились')
         },
     },
 })

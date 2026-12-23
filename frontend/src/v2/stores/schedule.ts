@@ -740,19 +740,8 @@ export const useSchedule = defineStore('pult-schedule', {
                 }
             })
             this.selectClip(null)
-            this.offerRemoved(targets.length, dates.length)
+            useHistory().offer(many ? `Удалено: ${clipCount(targets.length)}` : 'Ролик удалён')
             return true
-        },
-        /** Каждый день отменяется своим шагом, а «Вернуть» возвращает ролики всех `days` дней. */
-        offerRemoved(count: number, days: number) {
-            const run = async () => {
-                for (let left = days; left > 0; left--) await useHistory().undo()
-            }
-
-            usePultUi().offer(count > 1 ? `Удалено: ${clipCount(count)}` : 'Ролик удалён', {
-                label: 'Вернуть',
-                run: () => void run(),
-            })
         },
         /** Что пойдёт в эфир, если убрать из него ролик, а с ним и остальные `ids`. */
         afterRemoval(clip: Clip, date: string, ids: string[] = []) {

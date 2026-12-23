@@ -4,6 +4,7 @@ import type { FolderContent, MediaFile, MediaFolder } from './types.ts'
 
 /** Предел имени в файловой системе сервера. Русская буква занимает два байта. */
 const MAX_NAME_BYTES = 255
+const MAX_IMAGE_MB = 50
 
 /** Содержимое папки вместе с тем, чего нет в списке роликов. */
 export interface FolderListing extends FolderContent {
@@ -53,6 +54,8 @@ export const extensionOf = (fileName: string) => /.(\.[^.]+)$/.exec(fileName)?.[
 
 const NO_FILES: FolderListing = { folders: [], files: [] }
 const PICTURE = /\.(png|jpe?g|webp)$/i
+/** Что «Загрузить» принимает кроме видео. */
+export const PICTURE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp']
 
 export const isPicture = ({ fileName }: Pick<MediaFile, 'fileName'>) => PICTURE.test(fileName)
 export const isClip: FileFilter = (file) => !isPicture(file)
@@ -219,17 +222,21 @@ export function freeFolderName(content: FolderListing) {
     return name
 }
 
-/** Файлы, которых сервер не видит в списке, загружать незачем: `mov` пропал бы сразу после загрузки. */
+/** Почему файл не загрузить, пустая строка — можно. Ролик, которого сервер не видит в списке, загружать незачем. */
 export function uploadProblem(file: { name: string; type: string; size: number }, extensions: readonly string[]) {
     const extension = extensionOf(file.name).slice(1).toLowerCase()
 
-    if (!file.type.startsWith('video/') && !/^(mkv|mp4|mov|ts|webm)$/.test(extension)) return 'не видео'
+    if (isPicture({ fileName: file.name })) {
+        return file.size > MAX_IMAGE_MB * 1024 ** 2 ? `больше ${MAX_IMAGE_MB} МБ` : ''
+    }
+    if (!file.type.startsWith('video/') && !/^(mkv|mp4|mov|ts|webm)$/.test(extension)) {
+        return 'не подходит, нужно видео или картинка PNG, JPG, WebP'
+    }
     if (extensions.length && !extensions.includes(extension)) return `не подходит, нужен ${extensions.join(', ')}`
     if (file.size > MAX_UPLOAD_BYTES) return `больше ${MAX_UPLOAD_GB} ГБ, сервер не примет`
     return ''
 }
 
-const MAX_IMAGE_MB = 50
 /** Форматы, которые принимает «Загрузить картинку». */
 export const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp']
 

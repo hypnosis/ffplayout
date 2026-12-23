@@ -92,7 +92,7 @@ const label = computed(() => {
     return { text, style: { '--x': `${left}px`, '--index': indexOf(track) } }
 })
 const addHint = computed(
-    () => layers.editHint ?? (layers.loadError ? `Слои не загружены: ${layers.loadError}` : undefined),
+    () => layers.editHint ?? (layers.loadError ? `Элементы не загружены: ${layers.loadError}` : undefined),
 )
 
 const indexOf = (track: number) => layers.tracks.findIndex(({ id }) => id === track)
@@ -129,7 +129,7 @@ function follow(event: PointerEvent) {
 }
 
 function press(event: PointerEvent) {
-    if (event.button !== 0 || (event.target as HTMLElement).closest('button, input')) return
+    if (layers.blockHint || event.button !== 0 || (event.target as HTMLElement).closest('button, input')) return
     const { layer, track } = find(event.target)
     if (track === null) return
     pressedBy = event.pointerType
@@ -185,7 +185,14 @@ function tapLayer(id: number, at: number) {
 /** Палец: нажатие приходит, только если таймлайн не прокручивали. */
 function click(event: MouseEvent) {
     const { layer, track } = find(event.target)
-    if (pressedBy !== 'touch' || layer || track === null || (event.target as HTMLElement).closest('button')) return
+    if (
+        layers.blockHint ||
+        pressedBy !== 'touch' ||
+        layer ||
+        track === null ||
+        (event.target as HTMLElement).closest('button')
+    )
+        return
     tapPlace(track, event.clientX)
 }
 
@@ -255,7 +262,7 @@ function pressKey(event: KeyboardEvent) {
     const { layer, track } = find(event.target)
     const target = event.target as HTMLElement
     if (event.metaKey || event.ctrlKey || event.altKey || target.closest('button, input') || track === null) return
-    if (event.key !== 'Enter' && !(event.key === ' ' && layer)) return
+    if (layers.blockHint || (event.key !== 'Enter' && !(event.key === ' ' && layer))) return
 
     event.preventDefault()
     if (!layer) void placeByKey(track, target)
@@ -270,7 +277,7 @@ async function removeSelected() {
 useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     const { key, code, target } = event
     const typing = (target as HTMLElement).closest?.('input, textarea, select, dialog, [contenteditable]')
-    if (event.defaultPrevented || ui.question || typing) return
+    if (layers.blockHint || event.defaultPrevented || ui.question || typing) return
 
     if (withMod(event) && code === 'KeyA' && !event.shiftKey && !event.altKey) {
         const here = layers.selected.length > 0 || scroller()?.contains(document.activeElement)
@@ -307,6 +314,7 @@ watch(
         if (!hint) return
         menu.value = hover.value = null
         props.drag.cancel()
+        if (layers.blockHint) layers.select([])
     },
 )
 </script>
@@ -317,7 +325,8 @@ watch(
             class="add"
             aria-label="Добавить слой"
             :title="addHint ?? 'Добавить слой'"
-            :disabled="addHint !== undefined"
+            :disabled="addHint !== undefined && !layers.blockHint"
+            :aria-disabled="addHint !== undefined"
             @click="add"
         >
             <PultIcon name="plus" />
@@ -327,6 +336,7 @@ watch(
     <div
         ref="root"
         class="rows"
+        :class="{ off: layers.blockHint }"
         @pointerdown="press"
         @pointermove="follow"
         @pointerleave="hover = null"
@@ -398,7 +408,7 @@ watch(
         position: absolute;
         inset: -4px -6px;
     }
-    .corner .add:hover:not(:disabled) {
+    .corner .add:hover:not(:disabled, [aria-disabled='true']) {
         background: #525252;
         color: #fff;
     }

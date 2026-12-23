@@ -15,6 +15,7 @@ export type { LayersStep, PultStep }
 
 /** Правки, которые сейчас собираются в один шаг. */
 let grouped: PultStep[] | null = null
+let lastGroup = 0
 
 /** Отмена и возврат: ролики и слои в одном порядке действий. */
 export const useHistory = defineStore('pult-history', {
@@ -54,7 +55,7 @@ export const useHistory = defineStore('pult-history', {
                 run()
             } finally {
                 grouped = null
-                joinSteps(steps).forEach((step) => this.push(step))
+                joinSteps(steps, ++lastGroup).forEach((step) => this.push(step))
             }
         },
         /** Плашка с кнопкой «Вернуть» для последней правки. */
@@ -68,58 +69,86 @@ export const useHistory = defineStore('pult-history', {
         redo() {
             return this.turn('undone')
         },
-        /** Выполняет последний шаг стека `from`, обратный ему кладёт в другой. */
+        /** Выполняет последнее действие стека `from`. В нём бывает несколько шагов: ролики разных дней двигают вместе. */
         async turn(from: 'done' | 'undone') {
+            const last = this[from].at(-1)
+            if (!last || useLayers().card) return
+            const steps = last.group ? this[from].filter(({ group }) => group === last.group) : [last]
+
+            if (steps.length > 1) {
+                if (!steps.every((step) => this.canTurn(step))) return
+                // Нельзя один — нельзя все: половина правки хуже, чем ничего.
+                const reason = steps.map((step) => this.problemOf(step)).find(Boolean)
+                if (reason) return this.refuse(from, steps, reason)
+            }
+            for (let left = steps.length; left > 0; left--) if (!(await this.turnStep(from))) return
+        },
+        canTurn({ day, layers }: PultStep) {
+            return (!day || useSchedule().checkEdit(undefined, day.date)) && (!layers || useLayers().checkEdit())
+        },
+        /** Почему шаг нельзя выполнить, пустая строка — можно. */
+        problemOf({ day, layers }: PultStep): string {
+            const schedule = useSchedule()
+            if (day && !schedule.canRevert(day, schedule.changedOnAir(day))) return AIRED
+            const reason = layers && useLayers().revertProblem(layers)
+
+            return reason === 'aired' ? AIRED : reason === 'busy' ? 'место на слое занято' : ''
+        },
+        /** Убирает шаги, которые выполнить нельзя, и сообщает почему. */
+        refuse(from: 'done' | 'undone', steps: PultStep[], reason: string) {
+            const ui = usePultUi()
+
+            this[from] = this[from].filter((step) => !steps.includes(step))
+            ui.withdraw()
+            ui.say(`${from === 'done' ? 'Отменить' : 'Вернуть'} нельзя: ${reason}`)
+        },
+        /** Выполняет последний шаг стека `from`, обратный ему кладёт в другой. `false` — не выполнен. */
+        async turnStep(from: 'done' | 'undone'): Promise<boolean> {
             const ui = usePultUi()
             const schedule = useSchedule()
             const layers = useLayers()
             const step = this[from].at(-1)
-            if (!step || layers.card) return
-            const { day, layers: above } = step
-            const canEdit = () => (!day || schedule.checkEdit(undefined, day.date)) && (!above || layers.checkEdit())
-            const drop = () => {
-                this[from] = this[from].filter((item) => item !== step)
-                ui.withdraw()
+            if (!step || layers.card || !this.canTurn(step)) return false
+            const { day, layers: above, group } = step
+            const airOf = () => (day ? schedule.changedOnAir(day) : [])
+            const stop = (text: string) => {
+                ui.say(text)
+                return false
             }
             const refuse = (reason: string) => {
-                drop()
-                ui.say(`${from === 'done' ? 'Отменить' : 'Вернуть'} нельзя: ${reason}`)
+                this.refuse(from, [step], reason)
+                return false
             }
-            const airOf = () => (day ? schedule.changedOnAir(day) : [])
-            const problem = () => {
-                if (day && !schedule.canRevert(day, onAir)) return AIRED
-                const reason = above && layers.revertProblem(above)
-
-                return reason === 'aired' ? AIRED : reason === 'busy' ? 'место на слое занято' : ''
-            }
-            if (!canEdit()) return
             let onAir = airOf()
 
-            if (onAir.length && schedule.airHint) return ui.say(schedule.airHint)
-            let reason = problem()
+            if (onAir.length && schedule.airHint) return stop(schedule.airHint)
+            let reason = this.problemOf(step)
             if (reason) return refuse(reason)
             if (day && onAir.length && schedule.asksBeforeRevert(day)) {
                 const title = from === 'done' ? 'Вернуть, как было?' : 'Вернуть правку?'
                 const text = () => schedule.airAfterUndo(day)
-                if (!(await ui.ask({ title, text, yes: 'Вернуть' }))) return
+                if (!(await ui.ask({ title, text, yes: 'Вернуть' }))) return false
                 // Пока спрашивали, эфир ушёл дальше.
-                if (this[from].at(-1) !== step || layers.card) return ui.say(CHANGED)
-                if (!canEdit()) return
-                if (schedule.airHint) return ui.say(schedule.airHint)
+                if (this[from].at(-1) !== step || layers.card) return stop(CHANGED)
+                if (!this.canTurn(step)) return false
+                if (schedule.airHint) return stop(schedule.airHint)
                 onAir = airOf()
-                reason = onAir.length ? problem() : AIRED
+                reason = onAir.length ? this.problemOf(step) : AIRED
                 if (reason) return refuse(reason)
             }
             const reverse: PultStep = {
                 ...(day && { day: reverseStep(day, schedule.days[day.date]!) }),
                 ...(above && { layers: layers.reverse(above) }),
+                ...(group && { group }),
             }
             const to = from === 'done' ? 'undone' : 'done'
 
-            drop()
+            this[from] = this[from].filter((item) => item !== step)
+            ui.withdraw()
             this[to] = [...this[to], reverse].slice(-LIMIT)
             if (day) schedule.revert(day, onAir)
             if (above) layers.revert(above)
+            return true
         },
 
         /** Меняет шаги обоих стеков. Плашка «Вернуть» остаётся, только если последняя правка та же. */

@@ -1,4 +1,5 @@
 import { clockText, daysBetween, shiftDay } from './format.ts'
+import { isInside } from './schedule.ts'
 import type { RibbonPoint } from './timeline.ts'
 
 /** Короче слой не сделать. */
@@ -65,6 +66,8 @@ export interface Layer {
     start: number
     duration: number
     look: LayerLook
+    /** Картинку удалили из «Медиа»: на слое заглушка, в эфир элемент не выходит. */
+    missing?: true
 }
 
 export interface Track {
@@ -149,7 +152,7 @@ export const isOwn = ({ settings }: LayerRecord) => isLook(settings.pult)
 /** Слой из ответа сервера. `null` — чужой или ещё без времени показа. `dayStart` — начало эфирного дня в секундах. */
 export function toLayer(record: LayerRecord, dayStart: number): Layer | null {
     const { layer: id, name, settings, appointments = [] } = record
-    const { date, start_time, duration_seconds: duration } = appointments[0] ?? {}
+    const { enabled, date, start_time, duration_seconds: duration } = appointments[0] ?? {}
     if (!isOwn(record) || !date || !start_time || !duration) return null
     const [hours = 0, minutes = 0, seconds = 0] = start_time.split(':').map(Number)
     const clock = hours * 3600 + minutes * 60 + Math.floor(seconds)
@@ -161,15 +164,19 @@ export function toLayer(record: LayerRecord, dayStart: number): Layer | null {
         start: layerTime({ date, seconds: clock - dayStart }),
         duration,
         look: settings.pult as LayerLook,
+        ...(enabled === false && { missing: true }),
     }
 }
 
 /** Показ слоя по часам канала: после полуночи дата уже следующая. */
-export function toAppointment({ start, duration }: Pick<Layer, 'start' | 'duration'>, dayStart: number): Appointment {
+export function toAppointment(
+    { start, duration, missing }: Pick<Layer, 'start' | 'duration' | 'missing'>,
+    dayStart: number,
+): Appointment {
     const { date, seconds } = layerPoint(start + dayStart)
 
     return {
-        enabled: true,
+        enabled: !missing,
         date,
         start_time: clockText(seconds),
         end_time: null,
@@ -180,12 +187,15 @@ export function toAppointment({ start, duration }: Pick<Layer, 'start' | 'durati
     }
 }
 
-export function toSettings({ track, look }: Pick<Layer, 'track' | 'look'>, { source, position, size }: PlacedPicture) {
+export function toSettings(
+    { track, look, missing }: Pick<Layer, 'track' | 'look' | 'missing'>,
+    { source, position, size }: PlacedPicture,
+) {
     return {
         source,
         position,
         size,
-        opacity: 1,
+        opacity: missing ? 0 : 1,
         z_index: track,
         fade_in: FADE_SECONDS,
         fade_out: FADE_SECONDS,
@@ -197,6 +207,22 @@ export function toSettings({ track, look }: Pick<Layer, 'track' | 'look'>, { sou
 export const overlayName = (print: string) => `layer-${print}.png`
 /** Картинку нарисовал пульт. Файлы, которые в эту папку положил человек, он не удаляет. */
 export const isOverlayName = (name: string) => /^layer-[0-9a-f]{16,}\.png$/.test(name)
+
+/** Тот же элемент с картинкой: показ снова включён. */
+export function present({ id, track, name, start, duration, look }: Layer): Layer {
+    return { id, track, name, start, duration, look }
+}
+
+/** Место в кадре для заглушки: картинки нет, рисовать нечего. */
+export const blankPicture = ({ picture }: LayerLook): PlacedPicture => ({
+    source: picture?.path ?? `${OVERLAY_FOLDER}/missing.png`,
+    position: [0, 0],
+    size: [2, 2],
+})
+
+/** Элемент показывает картинку из этого файла или из этой папки. */
+export const showsPicture = ({ kind, picture }: LayerLook, path: string) =>
+    kind === 'graphic' && !!picture && isInside(picture.path, path)
 
 // Дорожки
 

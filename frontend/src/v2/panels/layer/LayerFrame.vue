@@ -5,6 +5,7 @@ import { FRAME_UNITS, type LayerBox } from '../../layerPicture'
 import { isShown, type Layer, layerPoint } from '../../layers'
 import { useLayers } from '../../stores/layers'
 import { useSchedule } from '../../stores/schedule'
+import { TEXTS } from '../../texts'
 import FramePlace from './FramePlace.vue'
 import LayerImage from './LayerImage.vue'
 import {
@@ -39,7 +40,7 @@ let listeners: AbortController | undefined
 const point = computed(() => layerPoint(props.layer.start))
 const visible = computed(() =>
     layers.shown
-        .filter((layer) => layer.id === props.layer.id || isShown(layer, props.layer.start))
+        .filter((layer) => !layer.missing && (layer.id === props.layer.id || isShown(layer, props.layer.start)))
         .sort((a, b) => a.track - b.track),
 )
 const ratio = computed(() => `${layers.canvas[0]} / ${layers.canvas[1]}`)
@@ -158,12 +159,13 @@ onBeforeUnmount(() => listeners?.abort())
                 @click="end = name"
             />
         </template>
-        <template v-else-if="box">
+        <template v-else-if="box && !layer.missing">
             <div class="held" :style="boxStyle" @pointerdown="grab($event, 'move')" />
             <i class="corner" :style="cornerStyle" @pointerdown="grab($event, 'resize')" />
         </template>
 
         <b class="when num">Кадр {{ schedule.timeText(point.seconds) }}</b>
-        <p v-if="failed" class="miss" role="status">Картинка не открылась</p>
+        <p v-if="layer.missing" class="miss" role="status">{{ TEXTS.noPicture }}</p>
+        <p v-else-if="failed" class="miss" role="status">Картинка не открылась</p>
     </div>
 </template>

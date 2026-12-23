@@ -25,7 +25,7 @@ const props = defineProps<{
     hint?: string
 }>()
 
-const title = computed(() => layerTitle(props.layer.look))
+const title = computed(() => (props.layer.missing ? TEXTS.noPicture : layerTitle(props.layer.look)))
 const reason = computed(
     () => props.hint ?? (props.stage === 'past' ? TEXTS.past : props.stage === 'now' ? TEXTS.onAir : ''),
 )
@@ -40,7 +40,7 @@ const grip = computed(() => {
     <div
         class="item"
         :class="{ sel: selected, lock: !canMove, old: stage === 'past', drag: dragged }"
-        :data-kind="layer.look.kind"
+        :data-kind="layer.missing ? 'missing' : layer.look.kind"
         :data-layer="layer.id"
         role="button"
         tabindex="0"

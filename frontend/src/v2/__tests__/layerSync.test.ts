@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { createLayerDrafts } from '../drafts.ts'
-import { type Layer, type LayerRecord, textLook, toAppointment } from '../layers.ts'
+import { blankPicture, type Layer, type LayerRecord, pictureLook, present, textLook, toAppointment } from '../layers.ts'
 import {
     changesOf,
     clearCommand,
@@ -87,7 +87,7 @@ function sync(state: LayersState, server: ReturnType<typeof createServer>) {
             task === 'clear'
                 ? clearCommand(id)
                 : task === 'draw'
-                  ? drawCommand(want, seen, placed)
+                  ? drawCommand(want, seen, want.missing ? blankPicture(want.look) : placed)
                   : task === 'rename'
                     ? renameCommand(want, seen!)
                     : scheduleCommand(want, seen!, DAY_START)
@@ -276,26 +276,37 @@ test('отменить нельзя: место занято или слой у�
 
 test('сдвиг ролика вместе со слоями — один шаг', () => {
     const day = (date: string) => ({ date, clips: [], fillers: [] })
-    const [first] = joinSteps([
-        { day: day('2026-12-23') },
-        { layers: { layers: diffLayers([layer(1)], [layer(1, 200)]) } },
-        { layers: { layers: diffLayers([layer(1, 200)], [layer(1, 300)]) } },
-    ])
+    const [first] = joinSteps(
+        [
+            { day: day('2026-12-23') },
+            { layers: { layers: diffLayers([layer(1)], [layer(1, 200)]) } },
+            { layers: { layers: diffLayers([layer(1, 200)], [layer(1, 300)]) } },
+        ],
+        1,
+    )
 
     assert.equal(first!.day!.date, '2026-12-23')
     assert.deepEqual(first!.layers!.layers, [{ id: 1, before: layer(1), after: layer(1, 300) }])
-    assert.equal(joinSteps([{ day: day('2026-12-23') }, { day: day('2026-12-24') }]).length, 2)
+    assert.equal(first!.group, undefined)
+    assert.deepEqual(
+        joinSteps([{ day: day('2026-12-23') }, { day: day('2026-12-24') }], 7).map(({ group }) => group),
+        [7, 7],
+    )
 })
 
 test('удалённый и переименованный файл в истории', () => {
-    const look = { ...textLook(), picture: { path: 'Новое/a.png', name: 'a.png' } }
+    const look = pictureLook({ path: 'Новое/a.png', name: 'a.png' })
     const layers = { layers: diffLayers([layer(1, 100, { look })], []) }
     const clip = createClip({ source: 'b.mp4', name: 'b', duration: 60, kind: 'clip' }, 0)
     const day = { date: '2026-12-23', clips: [clip], fillers: [] }
     const steps = [{ layers }, { day }]
     const state = () => ({ clips: [], fillers: [] })
 
-    assert.deepEqual(forgetInSteps(steps, 'Новое', state), [{ day }])
+    const [hidden, kept] = forgetInSteps(steps, 'Новое', state)
+
+    // Отмена вернёт элемент заглушкой: картинки уже нет.
+    assert.equal(hidden!.layers!.layers[0]!.before!.missing, true)
+    assert.deepEqual(kept, { day })
     assert.deepEqual(forgetInSteps(steps, 'b.mp4', state), [{ layers }])
     assert.deepEqual(renameInSteps(steps, 'Новое/a.png', 'b.png')[0]!.layers!.layers[0]!.before!.look.picture, {
         path: 'b.png',
@@ -312,6 +323,41 @@ test('опустевшая дорожка остаётся под своим н�
 
 test('отказ сервера написан по-русски', () => {
     assert.match(refusalText(409, 'Manual layer limit exceeded (256)'), /нет места для элементов/)
-    assert.match(refusalText(409, 'stream copy cannot render graphics'), /без перекодирования/)
+    assert.match(refusalText(409, 'stream copy cannot render graphics'), /обработка видео выключена/)
     assert.doesNotMatch(refusalText(400, 'Invalid graphic settings'), /[a-z]/i)
+})
+
+test('картинку удалили: показ выключен одной командой, заглушка видна в других окнах и двигается', () => {
+    const server = createServer()
+    const look = pictureLook({ path: 'a.png', name: 'a.png' })
+    const state = empty([layer(1, 100, { look })])
+
+    sync(state, server)
+    state.layers = [{ ...state.layers[0]!, missing: true }]
+    assert.deepEqual(sync(state, server), ['schedule'])
+    assert.equal(server.records()[0]!.appointments![0]!.enabled, false)
+    const other = mergeServer(empty(), server.read())
+
+    assert.deepEqual(other.layers, state.layers)
+    assert.deepEqual(pendingTasks(other), [])
+    state.layers = [{ ...state.layers[0]!, start: 500, track: 2 }]
+    assert.deepEqual(sync(state, server), ['save', 'schedule'])
+    assert.equal(server.read()[1]!.layer.missing, true)
+    // Файл не удалился: показ включается снова.
+    state.layers = state.layers.map(present)
+    sync(state, server)
+    assert.equal(server.records()[0]!.appointments![0]!.enabled, true)
+    assert.equal(server.records()[0]!.settings.opacity, 1)
+    assert.deepEqual(pendingTasks(state), [])
+})
+
+test('заглушка живёт те же 7 дней, что и остальные элементы', () => {
+    const server = createServer()
+    const missing = true as const
+
+    sync(empty([layer(1, 100, { missing })]), server)
+    const options = { clock: 0, dayStart: DAY_START, skip: new Set<number>() }
+
+    assert.deepEqual(expiredLayers(server.records(), { ...options, now: 6 * 86400 }), [])
+    assert.deepEqual(expiredLayers(server.records(), { ...options, now: 8 * 86400 }), [1])
 })

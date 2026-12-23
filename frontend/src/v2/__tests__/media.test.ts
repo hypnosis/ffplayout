@@ -107,12 +107,19 @@ test('names that would leave the folder or hide the file are refused', () => {
     for (const name of ['a/b', '../x', '.hidden', 'я'.repeat(128)]) assert.notEqual(nameProblem(name), '')
 })
 
-test('only files the server will show can be uploaded', () => {
+test('videos the server will show and pictures can be uploaded', () => {
     const allowed = ['mp4', 'mkv', 'webm']
 
     assert.equal(uploadProblem({ name: 'a.MP4', type: 'video/mp4', size: 1 }, allowed), '')
     assert.equal(uploadProblem({ name: 'a.mkv', type: '', size: 1 }, allowed), '')
-    assert.equal(uploadProblem({ name: 'a.pdf', type: 'application/pdf', size: 1 }, allowed), 'не видео')
+    assert.equal(
+        uploadProblem({ name: 'a.pdf', type: 'application/pdf', size: 1 }, allowed),
+        'не подходит, нужно видео или картинка PNG, JPG, WebP',
+    )
+    for (const name of ['a.png', 'a.JPG', 'a.jpeg', 'a.webp']) {
+        assert.equal(uploadProblem({ name, type: '', size: 1 }, allowed), '')
+    }
+    assert.match(uploadProblem({ name: 'a.png', type: 'image/png', size: 51 * 1024 ** 2 }, allowed), /больше 50 МБ/)
     assert.match(uploadProblem({ name: 'a.mov', type: 'video/quicktime', size: 1 }, allowed), /mp4, mkv, webm/)
     assert.equal(uploadProblem({ name: 'a.mp4', type: '', size: MAX_UPLOAD_BYTES }, allowed), '')
     assert.match(uploadProblem({ name: 'a.mp4', type: '', size: MAX_UPLOAD_BYTES + 1 }, allowed), /больше \d+ ГБ/)

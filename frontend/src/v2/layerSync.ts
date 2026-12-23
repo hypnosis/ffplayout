@@ -6,6 +6,8 @@ import {
     type LayerLook,
     type LayerRecord,
     type PlacedPicture,
+    present,
+    showsPicture,
     toAppointment,
     toLayer,
     toSettings,
@@ -65,6 +67,8 @@ export interface LayersStep {
 export interface PultStep {
     day?: HistoryStep
     layers?: LayersStep
+    /** Номер общего действия: шаги с одним номером отменяются вместе. */
+    group?: number
 }
 
 /** Сервер возвращает поля в своём порядке, поэтому перед сравнением их сортируем. */
@@ -105,9 +109,16 @@ export function readLayers(records: readonly LayerRecord[], dayStart: number): R
 /** Следующая команда, чтобы слой на сервере стал таким, как нужно. `null` — он уже такой. */
 export function taskFor(want: Layer | undefined, seen: SeenLayer | undefined): LayerTask | null {
     if (!want) return seen ? 'clear' : null
+    const { missing } = want
+    // Сначала убираем из эфира, остальное потом.
+    if (seen?.layer.duration && missing && !seen.layer.missing) return 'schedule'
     if (!seen || seen.layer.track !== want.track || !isSame(seen.layer.look, want.look)) return 'draw'
+    // Заглушка записана без места в кадре.
+    if (seen.layer.missing && !missing && seen.settings.opacity === 0) return 'draw'
     if (seen.layer.name !== want.name) return 'rename'
-    return seen.layer.start !== want.start || seen.layer.duration !== want.duration ? 'schedule' : null
+    const { start, duration } = seen.layer
+
+    return start !== want.start || duration !== want.duration || seen.layer.missing !== missing ? 'schedule' : null
 }
 
 export function clearCommand(layer: number): { command: LayerCommand; after: null } {
@@ -118,9 +129,9 @@ export function clearCommand(layer: number): { command: LayerCommand; after: nul
 export function drawCommand(want: Layer, seen: SeenLayer | undefined, picture: PlacedPicture) {
     const settings = toSettings(want, picture)
     const command: LayerCommand = { action: 'save', layer: want.id, name: want.name, settings }
-    const { start = 0, duration = 0 } = seen?.layer ?? {}
+    const { start = 0, duration = 0, missing } = seen?.layer ?? {}
 
-    return { command, after: { layer: { ...want, start, duration }, settings } }
+    return { command, after: { layer: { ...present(want), start, duration, ...(missing && { missing }) }, settings } }
 }
 
 /** Меняет только название дорожки: с прежними настройками слой в эфире не загружается заново. */
@@ -131,10 +142,13 @@ export function renameCommand({ id, name }: Layer, { layer, settings }: SeenLaye
 }
 
 export function scheduleCommand(want: Layer, { layer, settings }: SeenLayer, dayStart: number) {
-    const { id, start, duration } = want
+    const { id, start, duration, missing } = want
     const command: LayerCommand = { action: 'schedule', layer: id, appointments: [toAppointment(want, dayStart)] }
 
-    return { command, after: { layer: { ...layer, start, duration }, settings } }
+    return {
+        command,
+        after: { layer: { ...present(layer), start, duration, ...(missing && { missing }) }, settings },
+    }
 }
 
 const byId = (layers: readonly Layer[]) => new Map(layers.map((layer) => [layer.id, layer]))
@@ -291,7 +305,7 @@ export function keepEmptied(kept: Track[], tracks: readonly Track[], layers: rea
 /** Почему сервер отказал. Его собственный текст английский. */
 export function refusalText(status: number, message: string) {
     if (/limit/i.test(message)) return 'на сервере больше нет места для элементов'
-    if (/stream copy/i.test(message)) return 'эфир идёт без перекодирования, слои показать нельзя'
+    if (/stream copy/i.test(message)) return 'обработка видео выключена'
     return status === 404 ? 'картинки элемента нет на сервере' : 'сервер не принял элемент'
 }
 
@@ -367,8 +381,8 @@ function joinLayers(one: LayersStep | undefined, other: LayersStep | undefined):
     }
 }
 
-/** Собирает правки в один шаг. Правки разных дней в один шаг не помещаются. */
-export function joinSteps(steps: readonly PultStep[]): PultStep[] {
+/** Собирает правки в один шаг, а правки разных дней — в шаги с общим номером `group`. */
+export function joinSteps(steps: readonly PultStep[], group: number): PultStep[] {
     const result: PultStep[] = []
 
     for (const step of steps) {
@@ -387,31 +401,38 @@ export function joinSteps(steps: readonly PultStep[]): PultStep[] {
             ...(layers && { layers }),
         }
     }
-    return result
+    return result.length > 1 ? result.map((step) => ({ ...step, group })) : result
 }
 
-/** Вычищает из истории удалённый файл или папку. Шаги, которые после этого ничего не меняют, пропадают. */
+/**
+ * Вычищает из истории удалённый файл или папку. Ролики пропадают вместе с шагами, которые после этого ничего не меняют.
+ * Элементы с такой картинкой становятся заглушками: отмена не вернёт в эфир то, чего нет.
+ */
 export function forgetInSteps(
     steps: readonly PultStep[],
     path: string,
     stateOf: (date: string) => Pick<HistoryStep, 'clips' | 'fillers'>,
 ): PultStep[] {
-    const uses = ({ layers }: LayersStep) =>
-        layers.some(({ before }) => before?.look.picture && isInside(before.look.picture.path, path))
-    const kept = steps.filter(({ layers }) => !layers || !uses(layers))
-    const days = kept.flatMap(({ day }, index) => (day ? [{ ...day, index }] : []))
+    const hide = (layer: Layer | null): Layer | null =>
+        layer && showsPicture(layer.look, path) ? { ...layer, missing: true } : layer
+    const days = steps.flatMap(({ day }, index) => (day ? [{ ...day, index }] : []))
     const cleaned = new Map(
         forgetInHistory(days, path, stateOf).map(({ index, ...day }) => [index, day as HistoryStep]),
     )
 
-    return kept.flatMap(({ layers }, index) => {
+    return steps.flatMap(({ layers: step, group }, index) => {
         const day = cleaned.get(index)
+        const layers = step && {
+            ...step,
+            layers: step.layers.map(({ id, before, after }) => ({ id, before: hide(before), after: hide(after) })),
+        }
 
-        return day || layers ? [{ ...(day && { day }), ...(layers && { layers }) }] : []
+        return day || layers ? [{ ...(day && { day }), ...(layers && { layers }), ...(group && { group }) }] : []
     })
 }
 
-function renamePicture(layer: Layer | null, from: string, to: string): Layer | null {
+/** Элемент, в котором у картинки сменился путь. */
+export function renamePicture<T extends Layer | null>(layer: T, from: string, to: string): T {
     const picture = layer?.look.picture
     if (!layer || !picture || !isInside(picture.path, from)) return layer
     const path = to + picture.path.slice(from.length)
@@ -424,7 +445,8 @@ function renamePicture(layer: Layer | null, from: string, to: string): Layer | n
 
 /** Меняет в истории путь файла или папки. */
 export function renameInSteps(steps: readonly PultStep[], from: string, to: string): PultStep[] {
-    return steps.map(({ day, layers }) => ({
+    return steps.map(({ day, layers, group }) => ({
+        ...(group && { group }),
         ...(day && {
             day: {
                 ...day,

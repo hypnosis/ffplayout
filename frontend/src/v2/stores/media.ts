@@ -24,10 +24,11 @@ import {
     withoutExtension,
 } from '../media'
 import { displayName, isInside, relativeSource } from '../schedule'
+import { TEXTS } from '../texts'
 import type { ClipSource, MediaFile, Permissions } from '../types'
 import { forgetStrips } from '../useStrip'
 import { useBroadcast } from './broadcast'
-import { useLayers } from './layers'
+import { type LayerUse, useLayers } from './layers'
 import { useSchedule } from './schedule'
 import { usePultUi } from './ui'
 
@@ -288,10 +289,11 @@ export const useMedia = defineStore('pult-media', {
                 }
                 // Файл в эфире, заставку и логотип сервер ищет по старому пути.
                 await this.refreshUsage()
-                const block = this.blockNow(item) || (await this.layerBlock(item))
+                const block = this.blockNow(item) || this.layerBlock(item, await useLayers().usesOf(from))
                 if (block) return this.refuse(block)
 
                 await api.renamePath(this.channel!, from, to)
+                await this.updateLayers(from, to)
                 this.follow(from, to)
                 await this.updateSchedule(from, to)
                 await this.load(parentPath(from))
@@ -299,6 +301,24 @@ export const useMedia = defineStore('pult-media', {
                 if (type === 'folder') await this.walk(to)
                 return to
             })
+        },
+
+        /** Меняет путь в элементах на слоях. Не вышло — возвращает файлу прежнее место и бросает ошибку. */
+        async updateLayers(from: string, to: string) {
+            const layers = useLayers()
+
+            try {
+                await layers.renamePicture(from, to)
+            } catch (error) {
+                try {
+                    await api.renamePath(this.channel!, to, from)
+                } catch {
+                    // Назад тоже не вышло: файл остаётся на новом месте, а правки элементов уйдут, когда сервер ответит.
+                    return
+                }
+                await layers.renamePicture(to, from).catch(() => undefined)
+                throw error
+            }
         },
 
         /** Меняет путь в расписании после переноса на сервере. */
@@ -358,23 +378,35 @@ export const useMedia = defineStore('pult-media', {
             if (current && isInside(current.source, path)) return `«${current.name}» сейчас в эфире.`
             return ''
         },
-        /** Почему файл или папку нельзя удалить, пустая строка — можно. */
+        /** Почему файл или папку нельзя удалить из-за эфира и расписания, пустая строка — можно. */
         async removalBlock(item: MediaSelection): Promise<string> {
             const block = this.blockNow(item)
             if (block) return block
             const schedule = useSchedule()
             const use = (await schedule.usesOf(item.path))[0]
 
-            if (!use) return this.layerBlock(item)
+            if (!use) return ''
             const place = this.placeText(use.date, use.clip.start)
             return `«${use.clip.name}» стоит в эфире: ${place}. Сначала уберите его с таймлайна.`
         },
-        /** То же про слои: файл нужен картинке слоя. */
-        async layerBlock({ path }: MediaSelection): Promise<string> {
-            const use = (await useLayers().usesOf(path))[0]
-
+        /** Почему нельзя трогать картинку, которая стоит на слоях: элементы сейчас не изменить. Пустая строка — можно. */
+        layerBlock(item: MediaSelection, uses: LayerUse[]): string {
+            if (!uses.length) return ''
+            if (!useSchedule().canWrite) return `«${labelOf(item)}» стоит на слое, а менять его нельзя: нет прав`
+            return useLayers().blockHint ? `«${labelOf(item)}» стоит на слое. ${TEXTS.noGraphics}` : ''
+        },
+        /** Что будет со слоями после удаления, пустая строка — ничего. */
+        layerLoss({ type }: MediaSelection, uses: LayerUse[]): string {
+            const [use] = uses
             if (!use) return ''
-            return `«${use.title}» стоит слоем: ${this.placeText(use.start.date, use.start.seconds)}. Сначала удалите слой.`
+            const one = new Intl.PluralRules('ru').select(uses.length) === 'one'
+            const place =
+                uses.length > 1
+                    ? `на слоях в ${uses.length} ${one ? 'месте' : 'местах'}`
+                    : `на слое ${this.placeText(use.start.date, use.start.seconds)}`
+
+            if (type === 'folder') return `Картинки из неё стоят ${place}. Там останется пустое место.`
+            return `Она стоит ${place}. Там останется пустое место. Вернуть картинку будет нельзя.`
         },
         /** «завтра в 15:18». */
         placeText(date: string, seconds: number) {
@@ -389,9 +421,17 @@ export const useMedia = defineStore('pult-media', {
 
             return this.change(path, 'Не удалось удалить', async () => {
                 await this.refreshUsage()
-                const block = await this.removalBlock(item)
+                const layers = useLayers()
+                const block = (await this.removalBlock(item)) || this.layerBlock(item, await layers.usesOf(path))
                 if (block) return this.refuse(block)
-                await api.removePath(this.channel!, path, type === 'folder')
+                const restore = await layers.hidePicture(path)
+
+                try {
+                    await api.removePath(this.channel!, path, type === 'folder')
+                } catch (error) {
+                    restore()
+                    throw error
+                }
                 useSchedule().forgetSource(path)
                 this.forget(path)
                 await this.load(parentPath(path))
@@ -493,7 +533,8 @@ export const useMedia = defineStore('pult-media', {
                 delete this.sizes[api.joinPath(folder, file.name)]
                 forgetStrips(this.channel!, api.joinPath(folder, file.name))
                 await this.load(folder)
-                const seen = this.folders[folder]?.files.some((entry) => entry.fileName === file.name)
+                const { files = [], images = [] } = this.folders[folder] ?? {}
+                const seen = [...files, ...images].some((entry) => entry.fileName === file.name)
 
                 if (seen || this.errors[folder]) ui.say(`«${label}» в медиа`)
                 else ui.say(`«${label}» загружен, но сервер не смог его прочитать`, true)

@@ -2,11 +2,12 @@
 import { useEventListener, useIntervalFn } from '@vueuse/core'
 import { computed, nextTick, ref, shallowRef, useTemplateRef, watch } from 'vue'
 
-import { baseName, countFiles, folderLoss, isClip, parentPath } from '../media'
+import { baseName, countFiles, folderLoss, isClip, parentPath, PICTURE_EXTENSIONS } from '../media'
 import PultIcon from '../PultIcon.vue'
 import RemoveButton from '../RemoveButton.vue'
 import { isInside } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
+import { type LayerUse, useLayers } from '../stores/layers'
 import { labelOf, type MediaSelection, useMedia } from '../stores/media'
 import { useSchedule } from '../stores/schedule'
 import { usePultUi } from '../stores/ui'
@@ -24,6 +25,7 @@ const SCROLL_STEP = 6
 
 const broadcast = useBroadcast()
 const schedule = useSchedule()
+const layers = useLayers()
 const media = useMedia()
 const ui = usePultUi()
 
@@ -65,10 +67,14 @@ const targetFolder = computed(() => {
     return selection.value.type === 'folder' ? selection.value.path : parentPath(selection.value.path)
 })
 const target = computed(() => baseName(targetFolder.value))
-const accept = computed(() => media.extensions.map((item) => `.${item}`).join() || 'video/*,.mkv')
+const accept = computed(() => {
+    const videos = media.extensions.map((item) => `.${item}`)
+
+    return [...(videos.length ? videos : ['video/*', '.mkv']), ...PICTURE_EXTENSIONS].join()
+})
 const uploadHint = computed(() => {
     if (media.rights?.upload === false) return TEXTS.noRights
-    return target.value ? `Перетащите видео в папку «${target.value}»` : 'Перетащите видео сюда'
+    return target.value ? `Перетащите видео или картинки в папку «${target.value}»` : 'Перетащите видео или картинки'
 })
 
 function can(action: 'upload' | 'delete' | 'move' | 'create_directory') {
@@ -118,21 +124,26 @@ async function moveTo(item: MediaSelection, folder: string) {
     list.value?.openFolder(folder)
 }
 
-/** Почему файл или папку нельзя удалить, по свежим настройкам и расписанию. Пустая строка — можно. */
-async function checkRemoval(item: MediaSelection) {
+/**
+ * Почему файл или папку нельзя удалить, по свежим настройкам и расписанию. Пустая строка — можно. `uses` — где на слоях
+ * стоит картинка.
+ */
+async function checkRemoval(item: MediaSelection): Promise<{ block: string; uses: LayerUse[] }> {
     try {
         await media.refreshUsage()
         const block = media.blockNow(item)
-        if (block) return block
+        if (block) return { block, uses: [] }
 
         await media.refreshSchedule()
         if (item.type === 'folder') {
             await media.walk(item.path)
             if (countFiles(media.folders, item.path) === null) throw new Error('папка не открылась')
         }
-        return await media.removalBlock(item)
+        const uses = await layers.usesOf(item.path)
+
+        return { block: (await media.removalBlock(item)) || media.layerBlock(item, uses), uses }
     } catch (error) {
-        return `Удалить сейчас нельзя: ${error instanceof Error ? error.message : ''}`
+        return { block: `Удалить сейчас нельзя: ${error instanceof Error ? error.message : ''}`, uses: [] }
     }
 }
 
@@ -141,7 +152,13 @@ async function askRemoval() {
     if (!item || !can('delete') || media.busy !== null) return
     /** Причина отказа, `null` — ещё проверяем. */
     const block = ref<string | null>(null)
-    const loss = () => (item.type === 'folder' ? folderLoss(media.folders, item.path) : 'Вернуть файл будет нельзя.')
+    const uses = ref<LayerUse[]>([])
+    const loss = () => {
+        const above = media.layerLoss(item, uses.value)
+
+        if (item.type === 'folder') return [folderLoss(media.folders, item.path), above].filter(Boolean).join(' ')
+        return above || 'Вернуть файл будет нельзя.'
+    }
     const answer = ui.choose({
         title: () => block.value || `Удалить «${labelOf(item)}»?`,
         text: () => (block.value === null ? 'Проверяем расписание…' : block.value ? '' : loss()),
@@ -151,7 +168,10 @@ async function askRemoval() {
         danger: true,
     })
 
-    void checkRemoval(item).then((reason) => (block.value = reason))
+    void checkRemoval(item).then((result) => {
+        uses.value = result.uses
+        block.value = result.block
+    })
     if ((await answer) === null) return list.value?.focusRow(item.path)
     if (await media.remove(item)) newFolder.value?.focus()
 }
@@ -323,8 +343,8 @@ watch(
                 v-if="compact"
                 type="button"
                 class="sq"
-                aria-label="Загрузить видео"
-                :title="`Загрузить видео. ${uploadHint}`"
+                aria-label="Загрузить"
+                :title="`Загрузить. ${uploadHint}`"
                 :disabled="!canUpload"
                 @click="picker?.click()"
             >

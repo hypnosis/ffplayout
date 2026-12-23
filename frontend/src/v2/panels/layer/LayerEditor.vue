@@ -53,7 +53,8 @@ const valueOf = (event: Event) => (event.target as HTMLInputElement).value
 
 async function setKind(kind: LayerKind) {
     if (kind === look.value.kind) return
-    if (kind === 'graphic' && !look.value.picture) {
+    const { picture } = look.value
+    if (kind === 'graphic' && (!picture || picture.path === layers.card?.gone)) {
         layers.picker = 'replace'
         return
     }

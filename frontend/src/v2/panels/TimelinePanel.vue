@@ -629,6 +629,15 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                 />
             </label>
         </div>
+        <p v-if="layers.blockHint && layers.tracks.length" class="nogr" role="status">
+            {{ layers.blockHint }}
+            <RouterLink
+                v-if="broadcast.canControl"
+                class="pbtn"
+                :to="{ path: '/configure/general', query: { channel: broadcast.channel } }"
+                >Открыть настройки</RouterLink
+            >
+        </p>
         <div
             class="scw"
             :class="{ many: layers.tracks.length > 0 }"

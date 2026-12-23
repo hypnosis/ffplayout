@@ -22,4 +22,6 @@ export const TEXTS = {
     unlock: 'Открыть замок',
     locked: 'Закрыто замком',
     noRights: 'Недостаточно прав',
+    noPicture: 'Нет картинки',
+    noGraphics: 'Картинки и текст недоступны: обработка видео выключена.',
 } as const
