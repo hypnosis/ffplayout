@@ -1,8 +1,10 @@
 import { ref } from 'vue'
 
-import { authFetch, authFetchRaw } from '@/composables/authFetch'
+import { authFetchRaw } from '@/composables/authFetch'
 import { useHelper } from '@/composables/helper'
 import { randomId } from '@/composables/randomId'
+import { isFinishedEarlier, sendWithRetry, UploadError } from '@/composables/uploadRetry'
+import { useAuth } from '@/stores/auth'
 
 interface UploadRequestOptions {
     url: string
@@ -22,12 +24,19 @@ interface UploadFilesOptions<T = unknown> {
     onFileComplete?: (response: T, file: globalThis.File, currentIndex: number) => void | Promise<void>
 }
 
-const DEFAULT_CHUNK_SIZE = 1024 * 512
+const DEFAULT_CHUNK_SIZE = 1024 * 1024 * 4
 const DEFAULT_PARALLEL_UPLOADS = 4
 const MAX_HISTORY = 5
+/**
+ * Batch ids of unfinished uploads. Shared by all callers: the server refuses the same file under another id
+ * for half an hour, and with the same id it resumes.
+ */
+const uploadBatches = new Map<string, string>()
 
 export const useFileUpload = () => {
     const { errMsg } = useHelper()
+    const auth = useAuth()
+    const isLoggedIn = () => auth.isLogin
 
     const uploadTask = ref('')
     const currentNumber = ref(0)
@@ -37,7 +46,6 @@ export const useFileUpload = () => {
     const error = ref('')
 
     const speedHistory: number[] = []
-    const uploadBatches = new Map<string, string>()
 
     let lastLoaded = 0
     const lastTime = ref(Date.now())
@@ -88,9 +96,12 @@ export const useFileUpload = () => {
         url.searchParams.set('size', file.size.toString())
         url.searchParams.set('batch_id', batchId)
 
-        return authFetch<{ received_ranges: [number, number][] }>(url, {
-            headers: request.headers,
-        })
+        const { response } = await sendWithRetry(() => authFetchRaw(url, { headers: request.headers }), { isLoggedIn })
+        if (!response.ok) {
+            throw new UploadError(await errMsg(response), response.status)
+        }
+
+        return response.json()
     }
 
     async function parseResponse<T>(resp: Response, responseType: 'json' | 'text' = 'text'): Promise<T> {
@@ -115,6 +126,7 @@ export const useFileUpload = () => {
         let offset = 0
         let completedBytes = 0
         let lastResponse: T | undefined
+        let stopped = false
 
         const queue: { start: number; end: number; blob: Blob }[] = []
 
@@ -133,7 +145,7 @@ export const useFileUpload = () => {
         updateProgress(completedBytes, fileSize, currentIndex, batchCount)
 
         async function worker() {
-            while (queue.length) {
+            while (queue.length && !stopped) {
                 const nextChunk = queue.shift()
 
                 if (!nextChunk) {
@@ -154,25 +166,37 @@ export const useFileUpload = () => {
                     }
                 }
 
-                const resp = await authFetchRaw(request.url, {
-                    method: request.method || 'PUT',
-                    headers: request.headers,
-                    body: form,
-                })
+                const { response: resp, interrupted } = await sendWithRetry(
+                    () =>
+                        authFetchRaw(request.url, {
+                            method: request.method || 'PUT',
+                            headers: request.headers,
+                            body: form,
+                        }),
+                    { isLoggedIn, isStopped: () => stopped },
+                )
 
                 if (!resp.ok) {
-                    throw new Error(await errMsg(resp))
+                    const message = await errMsg(resp)
+                    if (!isFinishedEarlier(interrupted, resp.status, message)) {
+                        throw new UploadError(message, resp.status)
+                    }
                 }
 
                 completedBytes += nextChunk.end - nextChunk.start
                 updateProgress(completedBytes, fileSize, currentIndex, batchCount)
-                lastResponse = await parseResponse<T>(resp, request.responseType)
+                if (resp.ok) lastResponse = await parseResponse<T>(resp, request.responseType)
             }
         }
 
         const workers = Array(Math.min(parallelUploads, queue.length))
             .fill(0)
-            .map(() => worker())
+            .map(() =>
+                worker().catch((err) => {
+                    stopped = true
+                    throw err
+                }),
+            )
 
         await Promise.all(workers)
         uploadBatches.delete(uploadKey)

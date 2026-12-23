@@ -22,6 +22,7 @@ import { authFetch } from '@/composables/authFetch'
 import { stringFormatter } from '@/composables/helper'
 import { createFilePreviewUrl } from '@/composables/fileAccess'
 import { useFileUpload } from '@/composables/useFileUpload'
+import { MAX_UPLOAD_BYTES, MAX_UPLOAD_GB } from '@/composables/uploadRetry'
 import { usePastRecordings, type PastRecordingFile } from '@/composables/usePastRecordings'
 
 const { t } = useI18n()
@@ -374,6 +375,10 @@ async function uploadFiles(upl: boolean) {
         const filesToUpload = Array.from(inputFiles.value).filter((file) => {
             if (mediaStore.folderTree.files.find((f) => f.name === file.name)) {
                 indexStore.msgAlert('warning', t('media.fileExists'), 3)
+                return false
+            }
+            if (file.size > MAX_UPLOAD_BYTES) {
+                indexStore.msgAlert('error', t('media.fileTooLarge', { name: file.name, limit: MAX_UPLOAD_GB }), 8)
                 return false
             }
             return true

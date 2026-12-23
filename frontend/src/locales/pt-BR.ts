@@ -204,6 +204,7 @@ export default {
         media: 'Mídia',
         message: 'Mensagens',
         logging: 'Registro',
+        newPanel: 'Novo painel',
         channels: 'Canais',
         configure: 'Configurar',
         logout: 'Sair',
@@ -358,6 +359,7 @@ export default {
         folderError: 'Erro ao criar pasta',
         uploadError: 'Erro ao carregar',
         fileExists: 'O arquivo já existe!',
+        fileTooLarge: '“{name}” tem mais de {limit} GB',
         recursive: 'Recursivo',
         past: {
             title: 'Gravações passadas',

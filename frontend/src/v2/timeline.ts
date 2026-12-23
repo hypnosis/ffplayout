@@ -1,0 +1,110 @@
+import type { Clip, Segment } from './types.ts'
+
+/** Масштаб в пикселях на час. На самом крупном 30-секундный ролик шириной с палец. */
+export const MIN_SCALE = 40
+export const MAX_SCALE = 7200
+export const DEFAULT_SCALE = 88
+/** Уже этого клип не рисуем: несколько таких подряд показываем одной полосой. */
+export const MIN_CLIP_WIDTH = 8
+
+const HOUR = 3600
+const MIN_TICK_WIDTH = 58
+const TICK_STEPS = [60, 300, 600, 1800, HOUR, 2 * HOUR]
+
+export type BlockState = 'past' | 'now' | 'future'
+
+/** Прямоугольник на таймлайне: один отрезок или пачка роликов, которые слишком узки по отдельности. */
+export interface Block {
+    key: string
+    segment: Segment | Clip
+    start: number
+    duration: number
+    state: BlockState
+    /** Сколько роликов в пачке, у обычного отрезка 1. */
+    count: number
+}
+
+export interface BlockOptions {
+    /** Номер отрезка, где сейчас эфир. Всё до него прошло. */
+    nowIndex: number
+    /** Этот клип рисуем отдельно при любой ширине. */
+    selected?: string | null
+}
+
+export function clipId(segment: Segment | Clip) {
+    return 'id' in segment ? segment.id : ''
+}
+
+export function toBlocks(list: readonly (Segment | Clip)[], scale: number, options: BlockOptions): Block[] {
+    const { nowIndex, selected } = options
+    const narrow = (MIN_CLIP_WIDTH / scale) * HOUR
+    const blocks: Block[] = []
+    let run: Block[] = []
+
+    const flush = () => {
+        const count = run.filter((block) => block.segment.kind !== 'filler').length
+
+        if (count > 1) {
+            const first = run[0]!
+            const last = run.at(-1)!
+
+            blocks.push({
+                ...first,
+                key: `pack-${first.key}`,
+                duration: last.start + last.duration - first.start,
+                count,
+            })
+        } else blocks.push(...run)
+        run = []
+    }
+
+    list.forEach((segment, index) => {
+        const { start, duration } = segment
+        const id = clipId(segment)
+        const state = index < nowIndex ? 'past' : index === nowIndex ? 'now' : 'future'
+        const block: Block = { key: id || `filler-${start}`, segment, start, duration, state, count: 1 }
+
+        if (duration < narrow && (!id || id !== selected)) {
+            if (run.length && run[0]!.state !== state) flush()
+            run.push(block)
+        } else {
+            flush()
+            blocks.push(block)
+        }
+    })
+    flush()
+    return blocks
+}
+
+export interface TimeRange {
+    from: number
+    to: number
+}
+
+export function inRange<T extends { start: number; duration: number }>(items: readonly T[], { from, to }: TimeRange) {
+    return items.filter((item) => item.start < to && item.start + item.duration > from)
+}
+
+/** Отметки шкалы в секундах от начала дня. Стоят на ровном времени суток, даже если день начинается не с полуночи. */
+export function ticks(scale: number, range: TimeRange, dayStart: number) {
+    const step = TICK_STEPS.find((seconds) => (seconds / HOUR) * scale >= MIN_TICK_WIDTH) ?? TICK_STEPS.at(-1)!
+    const result: number[] = []
+
+    for (let time = Math.ceil((dayStart + range.from) / step) * step; time < dayStart + range.to; time += step) {
+        result.push(time - dayStart)
+    }
+    return result
+}
+
+/** Ползунок от 0 до 100 меняет масштаб в одно и то же число раз на каждом шаге. */
+export function sliderToScale(value: number) {
+    return MIN_SCALE * (MAX_SCALE / MIN_SCALE) ** (value / 100)
+}
+
+export function scaleToSlider(scale: number) {
+    return (Math.log(scale / MIN_SCALE) / Math.log(MAX_SCALE / MIN_SCALE)) * 100
+}
+
+export function clampScale(scale: number) {
+    return Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale))
+}

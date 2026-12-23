@@ -312,6 +312,14 @@ impl fmt::Display for SystemStat {
     }
 }
 
+/// Returns the free bytes of the volume holding `path`, or `None` if the volume is unknown.
+pub(crate) fn free_space(path: &Path) -> Option<u64> {
+    let disks = Disks::new_with_refreshed_list().ok()?;
+    let storage = storage_for_path(path, &disks);
+
+    (storage.total > 0).then_some(storage.free)
+}
+
 fn storage_for_path(path: &Path, disks: &[Disk]) -> Storage {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     // macOS firmlinks (e.g. /Users -> the Data volume) are not resolved by

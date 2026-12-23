@@ -202,6 +202,7 @@ export default {
         media: 'Media',
         message: 'Message',
         logging: 'Logging',
+        newPanel: 'New panel',
         channels: 'Channels',
         configure: 'Configure',
         logout: 'Log out',
@@ -355,6 +356,7 @@ export default {
         folderError: 'Folder create error',
         uploadError: 'Upload error',
         fileExists: 'File exists already!',
+        fileTooLarge: '“{name}” is larger than {limit} GB',
         recursive: 'Recursive',
         past: {
             title: 'Past recordings',

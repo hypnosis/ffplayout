@@ -204,6 +204,7 @@ export default {
         media: 'Medien',
         message: 'Nachrichten',
         logging: 'Protokollierung',
+        newPanel: 'Neue Konsole',
         channels: 'Kanäle',
         configure: 'Einstellungen',
         logout: 'Abmelden',
@@ -358,6 +359,7 @@ export default {
         folderError: 'Fehler beim Erstellen des Ordners',
         uploadError: 'Fehler beim Hochladen',
         fileExists: 'Datei existiert bereits!',
+        fileTooLarge: '„{name}“ ist größer als {limit} GB',
         recursive: 'Rekursiv',
         past: {
             title: 'Vergangene Aufzeichnungen',

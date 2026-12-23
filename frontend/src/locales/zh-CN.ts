@@ -197,6 +197,7 @@ export default {
         media: '媒体',
         message: '消息',
         logging: '日志',
+        newPanel: '新版控制台',
         channels: '频道',
         configure: '配置',
         logout: '退出登录',
@@ -350,6 +351,7 @@ export default {
         folderError: '文件夹创建错误',
         uploadError: '上传错误',
         fileExists: '文件已存在！',
+        fileTooLarge: '“{name}”超过 {limit} GB',
         recursive: '递归',
         past: {
             title: '已播出的录像',

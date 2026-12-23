@@ -1,0 +1,306 @@
+import { authFetch, AuthFetchError, type AuthFetchOptions, authFetchRaw } from '@/composables/authFetch'
+import { createFilePreviewUrl } from '@/composables/fileAccess'
+import { UploadError } from '@/composables/uploadRetry'
+import { useFileUpload } from '@/composables/useFileUpload'
+import { useConfig } from '@/stores/config'
+import { toConfigPath, toServerPath } from './paths'
+import type {
+    BroadcastStatus,
+    ChannelConfig,
+    ClockSample,
+    DayPlaylist,
+    FolderContent,
+    OnAirStatus,
+    OutputRow,
+    ProgramItem,
+    SystemStats,
+} from './types'
+
+/** Единственное место, где пульт обращается к серверу. Сменится ядро эфира — меняется только этот файл. */
+
+const JSON_HEADERS = { 'Content-Type': 'application/json' }
+/** Паузы перед повторами, когда сервер просит подождать. Его лимит считается за секунду. */
+const RETRY_DELAYS_MS = [300, 800, 1600]
+
+/** Повторяет запрос на 429: так отвечает только ограничитель, до выполнения команды дело ещё не дошло. */
+async function patiently<T>(task: () => Promise<T>): Promise<T> {
+    for (const delay of RETRY_DELAYS_MS) {
+        try {
+            return await task()
+        } catch (error) {
+            if (!isStatus(error, 429)) throw error
+        }
+        // Разброс, чтобы запросы, отклонённые вместе, не пришли вместе снова.
+        await new Promise((resolve) => setTimeout(resolve, delay * (1 + Math.random() / 2)))
+    }
+    return task()
+}
+
+function request<T>(url: string, options?: AuthFetchOptions) {
+    return patiently(() => authFetch<T>(url, options))
+}
+
+function send<T>(method: 'POST' | 'PUT', url: string, body: unknown) {
+    return request<T>(url, { method, headers: JSON_HEADERS, body: JSON.stringify(body) })
+}
+
+export function isStatus(error: unknown, status: number) {
+    return (error instanceof AuthFetchError || error instanceof UploadError) && error.status === status
+}
+
+/** Текст ошибки для пользователя. */
+export function errorText(error: unknown) {
+    if (isStatus(error, 401)) return 'Нужно войти заново'
+    if (isStatus(error, 403)) return 'Недостаточно прав'
+    if (isStatus(error, 429)) return 'Слишком много запросов, подождите минуту'
+    if (isStatus(error, 507)) return 'Мало места на диске'
+    // fetch без ответа сервера бросает TypeError. На 502–504 отвечает прокси, и вместо текста там страница HTML.
+    if (error instanceof TypeError) return 'Сервер не отвечает'
+    if (error instanceof UploadError && [502, 503, 504].includes(error.status)) return 'Сервер не отвечает'
+    return error instanceof Error && error.message ? error.message : 'Неизвестная ошибка'
+}
+
+// Эфир
+
+type StatusPayload = Partial<OnAirStatus> & { running?: boolean }
+
+function parseStatus(payload: StatusPayload): BroadcastStatus {
+    // Когда эфир идёт, поля `running` в ответе нет.
+    if (payload.running === false || !payload.media) return { running: false }
+    return { ...(payload as OnAirStatus), running: true }
+}
+
+export interface StatusStream {
+    onStatus: (status: BroadcastStatus) => void
+    onError: () => void
+}
+
+/** Состояние эфира четыре раза в секунду. Возвращает функцию, которая закрывает поток. */
+export async function openStatusStream(channel: number, { onStatus, onError }: StatusStream) {
+    // Ключ потока живёт полчаса, поэтому на каждое подключение берём новый.
+    const { uuid } = await request<{ uuid: string }>('/api/generate-uuid', { method: 'POST' })
+    const query = new URLSearchParams({ endpoint: 'playout', uuid })
+    const source = new EventSource(`/data/event/${channel}?${query}`)
+
+    source.onmessage = ({ data }: MessageEvent<string>) => {
+        // Первым приходит слово «connected», а не JSON.
+        if (data.startsWith('{')) onStatus(parseStatus(JSON.parse(data)))
+    }
+    source.onerror = () => {
+        source.close()
+        onError()
+    }
+    return () => source.close()
+}
+
+/** 409 — эфир уже запускается или останавливается. */
+export function setProcess(channel: number, command: 'start' | 'stop' | 'restart') {
+    return send<string>('POST', `/api/control/${channel}/process`, { command })
+}
+
+export interface NavigationResult {
+    operation?: string
+    /** `live_ingest_active` — идёт прямой эфир, `no_playable_clip` — переходить некуда. */
+    reason?: string
+    shifted_seconds?: number
+}
+
+export function navigate(channel: number, control: 'next' | 'back' | 'reset') {
+    return send<NavigationResult>('POST', `/api/control/${channel}/playout`, { control })
+}
+
+/** Громкость эфира от 0 до 1.5, меняется на ходу. */
+export function setVolume(channel: number, volume: number) {
+    return send<string>('PUT', `/api/control/${channel}/audio`, { volume })
+}
+
+// Сервер
+
+/** Нагрузка и заодно время сервера: точнее, чем дата в заголовке, сервер его не сообщает. */
+export function getSystem(channel: number) {
+    return patiently(() => measureSystem(channel))
+}
+
+async function measureSystem(channel: number): Promise<{ stats: SystemStats; clock: ClockSample | null }> {
+    const url = `/api/system/${channel}`
+    const sentAt = Date.now()
+    const response = await authFetchRaw(url)
+    const receivedAt = Date.now()
+    const dateMs = Date.parse(response.headers.get('Date') ?? '')
+
+    if (!response.ok) throw new AuthFetchError(response, await response.text())
+    return {
+        stats: (await response.json()) as SystemStats,
+        clock: Number.isNaN(dateMs) ? null : { dateMs, sentAt, receivedAt },
+    }
+}
+
+// Расписание
+
+export async function getPlaylist(channel: number, date: string): Promise<DayPlaylist> {
+    // Плейлиста на день нет — сервер отвечает 204 без тела.
+    const day = await request<Partial<DayPlaylist> | undefined>(`/api/playlist/${channel}?date=${date}`)
+
+    return {
+        exists: day !== undefined && day.exists !== false,
+        channel: day?.channel ?? '',
+        date,
+        program: day?.program ?? [],
+    }
+}
+
+/** Пустой список тоже сохраняется: иначе эфир доиграет старый. Содержимое без изменений сервер отклоняет с 409. */
+export function savePlaylist(channel: number, date: string, channelName: string, program: ProgramItem[]) {
+    return send<string>('POST', `/api/playlist/${channel}`, { channel: channelName, date, program })
+}
+
+// Медиа. Все пути считаются от корня хранилища, корень — пустая строка.
+
+type BrowseResponse = {
+    folders?: string[]
+    files?: { name: string; duration: number }[]
+}
+
+function storageOf(channel: number) {
+    const storage = useConfig().channels.find(({ id }) => id === channel)?.storage
+
+    // Без корня сервер мог бы понять путь по-своему и тронуть другой файл.
+    if (!storage) throw new Error('не загружены настройки канала')
+    return storage
+}
+
+/** Все пути к файлам уходят на сервер только через эту функцию. */
+const filePath = (channel: number, path: string) => toServerPath(path, storageOf(channel))
+
+export function joinPath(folder: string, name: string) {
+    return folder ? `${folder}/${name}` : name
+}
+
+/** Сервер измеряет длину каждого файла, поэтому большая папка отвечает не сразу. */
+export async function browse(channel: number, folder: string): Promise<FolderContent> {
+    const body = { source: filePath(channel, folder), folders_only: false }
+    const { folders = [], files = [] } = await send<BrowseResponse>('POST', `/api/file/${channel}/browse`, body)
+
+    return {
+        folders: folders.map((name) => ({ name, path: joinPath(folder, name) })),
+        files: files.map(({ name, duration }) => ({
+            path: joinPath(folder, name),
+            name: name.replace(/(.)\.[^.]+$/, '$1'),
+            fileName: name,
+            folder,
+            duration,
+        })),
+    }
+}
+
+/** Имена всех файлов папки, в том числе картинок: в `browse` попадают только ролики. */
+export async function listFileNames(channel: number, folder: string): Promise<string[]> {
+    const body = { source: filePath(channel, folder), initial: false }
+    const { files } = await send<{ files: { name: string }[] }>('POST', `/api/file/${channel}/browse-selection`, body)
+
+    return files.map(({ name }) => name)
+}
+
+export async function createFolder(channel: number, path: string) {
+    return send<unknown>('POST', `/api/file/${channel}/create-folder`, { source: filePath(channel, path) })
+}
+
+/** Переименование и перенос — одна операция. Если `target` уже есть и это папка, файл уйдёт внутрь неё. */
+export async function renamePath(channel: number, source: string, target: string) {
+    return send<unknown>('POST', `/api/file/${channel}/rename`, {
+        source: filePath(channel, source),
+        target: filePath(channel, target),
+    })
+}
+
+/** Удаляет насовсем, корзины на сервере нет. */
+export async function removePath(channel: number, path: string, recursive = false) {
+    return send<unknown>('POST', `/api/file/${channel}/remove`, { source: filePath(channel, path), recursive })
+}
+
+/** Временная ссылка на файл для просмотра в браузере. */
+export async function getPreviewUrl(channel: number, path: string) {
+    const source = filePath(channel, path)
+
+    return patiently(() => createFilePreviewUrl(channel, source))
+}
+
+/** Размер файла в байтах. Само содержимое не скачивается. */
+export function getFileSize(channel: number, path: string) {
+    const url = `/file/${channel}/${filePath(channel, path).replace(/^\/+/, '')}`
+
+    return patiently(async () => {
+        const response = await authFetchRaw(url.split('/').map(encodeURIComponent).join('/'), { method: 'HEAD' })
+        if (!response.ok) throw new AuthFetchError(response, '')
+        const size = Number(response.headers.get('Content-Length') ?? NaN)
+
+        if (!Number.isFinite(size)) throw new Error('сервер не сообщил размер файла')
+        return size
+    })
+}
+
+export interface Upload {
+    /** Доля от 0 до 1. */
+    progress: () => number
+    done: Promise<void>
+    cancel: () => void
+}
+
+export class UploadCancelled extends Error {}
+
+export function uploadFile(channel: number, folder: string, file: File): Upload {
+    const { uploadFile: start, currentProgress } = useFileUpload()
+    let cancelled = false
+    let stop!: (reason: UploadCancelled) => void
+    // Между повторами проходит до 30 секунд, отмена столько ждать не должна.
+    const cancellation = new Promise<never>((_, reject) => (stop = reject))
+    const upload = async () =>
+        start(file, {
+            url: `/api/file/${channel}/upload?path=${encodeURIComponent(filePath(channel, folder))}`,
+            method: 'PUT',
+            // Заголовки читаются перед каждым куском. Другого места остановить общую загрузку нет.
+            get headers() {
+                if (cancelled) throw new UploadCancelled('Загрузка отменена')
+                return undefined
+            },
+        })
+    const done = Promise.race([upload(), cancellation]).then(() => undefined)
+    const cancel = () => {
+        cancelled = true
+        stop(new UploadCancelled('Загрузка отменена'))
+    }
+
+    return { progress: () => currentProgress.value / 100, done, cancel }
+}
+
+// Подключения и настройки канала
+
+export function getOutputs(channel: number) {
+    return request<OutputRow[]>(`/api/playout/outputs/${channel}`)
+}
+
+export function getConfig(channel: number) {
+    return request<ChannelConfig>(`/api/playout/config/${channel}`)
+}
+
+let configQueue: Promise<unknown> = Promise.resolve()
+
+/**
+ * Читает настройки канала, меняет и записывает целиком: по частям сервер их не принимает. Правки идут по одной,
+ * чтобы две панели не затёрли друг друга.
+ * `requires_restart: true` — сохранено, но эфир подхватит настройку только после перезапуска.
+ */
+export function changeConfig(channel: number, change: (config: ChannelConfig) => ChannelConfig) {
+    const result = configQueue.then(async () => {
+        const config = change(await getConfig(channel))
+        const root = storageOf(channel)
+
+        return send<{ requires_restart: boolean }>('PUT', `/api/playout/config/${channel}`, {
+            ...config,
+            storage: { ...config.storage, filler: toConfigPath(config.storage.filler, root) },
+            processing: { ...config.processing, logo: toConfigPath(config.processing.logo, root) },
+        })
+    })
+    configQueue = result.catch(() => undefined)
+    return result
+}

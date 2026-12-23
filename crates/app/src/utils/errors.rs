@@ -36,6 +36,10 @@ pub enum ServiceError {
     #[display("ServiceUnavailable: {_0}")]
     ServiceUnavailable(String),
 
+    // 507 Insufficient Storage
+    #[display("InsufficientStorage: {_0}")]
+    InsufficientStorage(String),
+
     // 429 Too Many Requests
     #[display("ToManyRequests")]
     ToManyRequests,
@@ -80,6 +84,11 @@ impl IntoResponse for ServiceError {
             )
                 .into_response(),
 
+            Self::InsufficientStorage(message) => (
+                StatusCode::INSUFFICIENT_STORAGE,
+                Json(serde_json::json!(message)),
+            )
+                .into_response(),
             Self::ToManyRequests => (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(serde_json::json!("Too Many Requests.")),

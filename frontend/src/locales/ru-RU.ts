@@ -203,6 +203,7 @@ export default {
         media: 'Медиа',
         message: 'Сообщение',
         logging: 'Логи',
+        newPanel: 'Новый пульт',
         channels: 'Каналы',
         configure: 'Настройки',
         logout: 'Выйти',
@@ -357,6 +358,7 @@ export default {
         folderError: 'Ошибка Создания папки',
         uploadError: 'Ошибка Загрузки',
         fileExists: 'Файл уже имеется!',
+        fileTooLarge: 'Файл «{name}» больше {limit} ГБ',
         recursive: 'Рекурсивный',
         past: {
             title: 'Прошедшие записи',

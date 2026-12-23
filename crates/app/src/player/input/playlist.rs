@@ -1,7 +1,7 @@
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -156,6 +156,15 @@ impl CurrentProgram {
         }
     }
 
+    // Let navigation notice an edited file before the next clip reloads it.
+    fn publish_modified(&self) {
+        self.manager
+            .playlist_modified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(&self.json_playlist.modified);
+    }
+
     // Check if there is no current playlist or file got updated,
     // and when is so load/reload it.
     async fn load_or_update_playlist(&mut self) {
@@ -263,6 +272,7 @@ impl CurrentProgram {
                 .lock()
                 .await
                 .clone_from(&self.json_playlist.program);
+            self.publish_modified();
 
             if self.json_playlist.path.is_none() {
                 trace!("missing playlist");
@@ -395,6 +405,7 @@ impl CurrentProgram {
                 .lock()
                 .await
                 .clone_from(&self.json_playlist.program);
+            self.publish_modified();
             self.manager.current_index.store(0, Ordering::SeqCst);
             self.end_padding = false;
         } else {

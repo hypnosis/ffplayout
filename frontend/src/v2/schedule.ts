@@ -1,0 +1,499 @@
+import { cardName, cardTime, FILLER_NAME, fillerItems, type Gap, isFillerItem, itemToFiller } from './gapFiller.ts'
+import type { Clip, ClipSource, GapFiller, OnAir, OnAirStatus, ProgramItem, Segment } from './types.ts'
+
+export const DAY_SECONDS = 86400
+/** По этому названию у элемента без файла пульт узнаёт в плейлисте бронь времени под прямой эфир. */
+export const LIVE_TITLE = 'Прямой эфир'
+
+/** Короче миллисекунды — погрешность дробных чисел, а не промежуток. */
+const EPSILON = 0.001
+/** Шаги прилипания в секундах. Крупный масштаб — мелкий шаг. */
+const SNAP_STEPS = [300, 60, 10]
+/** За столько секунд правка успевает дойти до сервера. */
+const SAVE_SECONDS = 2
+const MIN_LIVE_SECONDS = 300
+/** Короче ролик не обрезать: на таймлайне его уже не найти. */
+const MIN_CLIP_SECONDS = 5
+/** Более короткий остаток сервер пропускает, поэтому рядом с пределом край встаёт ровно на предел. */
+const MIN_REST_SECONDS = 1
+/** К этим отметкам прилипает край ролика. */
+const EDGE_STEP = 300
+const LIVE_SOURCE = /^(rtmps?|rtp|rtsp|srt|udp|tcp|rist):\/\//i
+
+let lastId = 0
+
+const nextId = () => `clip-${++lastId}`
+const roundMs = (seconds: number) => Math.round(seconds * 1000) / 1000
+const end = (segment: Segment) => segment.start + segment.duration
+
+export function byStart<T extends Segment>(clips: readonly T[]): T[] {
+    return [...clips].sort((a, b) => a.start - b.start)
+}
+
+export function isLive(source: string) {
+    return LIVE_SOURCE.test(source)
+}
+
+/** Один и тот же файл сервер называет то полным путём, то путём от хранилища. */
+export function relativeSource(source: string, root: string) {
+    const base = root.replace(/\/+$/, '')
+
+    if (base && source.startsWith(`${base}/`)) return source.slice(base.length + 1)
+    return isLive(source) ? source : source.replace(/^\/+/, '')
+}
+
+export function isInside(source: string, folder: string) {
+    return source === folder || source.startsWith(`${folder}/`)
+}
+
+export function displayName(source: string, title?: string | null) {
+    if (title) return title
+    if (isLive(source)) return LIVE_TITLE
+    const file = source.split('/').pop() ?? source
+
+    return file.replace(/(.)\.[^.]+$/, '$1')
+}
+
+/** Бронь времени под прямой эфир: файла нет, сервер играет заставку, пока не подключится OBS. */
+export function isReservation(clip: Segment) {
+    return clip.kind === 'live' && clip.source === ''
+}
+
+/** Заставки и пустые элементы сервера, кроме броней, — это промежутки: в клипы не попадают, но сдвигают следующий ролик. */
+export function programToClips(program: readonly ProgramItem[], root = ''): Clip[] {
+    const clips: Clip[] = []
+    let start = 0
+
+    for (const item of program) {
+        const duration = Math.max(0, item.out - item.in)
+
+        const reserved = !item.source && item.title === LIVE_TITLE
+
+        if ((item.source || reserved) && !isFillerItem(item)) {
+            const source = relativeSource(item.source, root)
+            clips.push({
+                id: nextId(),
+                kind: reserved || isLive(source) ? 'live' : 'clip',
+                name: displayName(source, item.title),
+                source,
+                start: roundMs(start),
+                duration,
+                in: item.in,
+                out: item.out,
+                raw: item,
+            })
+        }
+        start += duration
+    }
+    return clips
+}
+
+/** Промежутки между роликами, от начала до конца дня. */
+export function gapsOf(clips: readonly Clip[], length = DAY_SECONDS): Gap[] {
+    const gaps: Gap[] = []
+    let cursor = 0
+
+    for (const clip of byStart(clips)) {
+        if (clip.start - cursor > EPSILON) gaps.push({ start: cursor, end: clip.start })
+        cursor = Math.max(cursor, end(clip))
+    }
+    if (length - cursor > EPSILON) gaps.push({ start: cursor, end: length })
+    return gaps
+}
+
+const fillerFileName = (source: string) => {
+    const time = cardTime(source)
+
+    return time ? cardName(time) : displayName(source)
+}
+
+/** Свои заставки дня. Если в одном промежутке их записано несколько, берём первую. */
+export function programToFillers(
+    program: readonly ProgramItem[],
+    root: string,
+    clips: readonly Clip[],
+    length = DAY_SECONDS,
+): GapFiller[] {
+    const gaps = gapsOf(clips, length)
+    const fillers = new Map<Gap, GapFiller>()
+    let start = 0
+
+    for (const item of program) {
+        const gap = isFillerItem(item) && gaps.find((one) => start >= one.start - EPSILON && start < one.end - EPSILON)
+
+        if (gap && !fillers.has(gap)) {
+            const source = relativeSource(item.source, root)
+
+            fillers.set(gap, itemToFiller(item, source, fillerFileName(source), gap))
+        }
+        start += Math.max(0, item.out - item.in)
+    }
+    return [...fillers.values()]
+}
+
+/** Хвост дня без своей заставки не дописываем: после последнего ролика сервер сам играет общую. */
+export function clipsToProgram(clips: readonly Clip[], fillers: readonly GapFiller[] = []): ProgramItem[] {
+    const program: ProgramItem[] = []
+    let cursor = 0
+
+    for (const clip of byStart(clips)) {
+        const gap = roundMs(clip.start - cursor)
+
+        if (gap > EPSILON) {
+            const filler = fillers.find((item) => Math.abs(item.end - clip.start) <= EPSILON)
+
+            if (filler) program.push(...fillerItems({ ...filler, start: cursor }))
+            else program.push({ source: '', in: 0, out: gap, duration: gap })
+            cursor += gap
+        }
+        program.push({ ...clip.raw, in: clip.in, out: clip.out })
+        cursor += clip.out - clip.in
+    }
+    const tail = fillers.find((item) => item.end - cursor > EPSILON)
+
+    if (tail) program.push(...fillerItems({ ...tail, start: cursor }))
+    return program
+}
+
+export function createClip(media: ClipSource, start: number): Clip {
+    const { source, name, duration, kind } = media
+    const raw: ProgramItem = { source, in: 0, out: duration, duration }
+
+    if (kind === 'live' && !source) raw.title = LIVE_TITLE
+
+    return {
+        id: nextId(),
+        kind,
+        name,
+        source,
+        start,
+        duration,
+        in: 0,
+        out: duration,
+        raw,
+    }
+}
+
+/** Допустимая длина прямого эфира, ближайшая к желаемой: до следующего клипа или конца дня. */
+export function liveLength(clip: Clip, wanted: number, clips: readonly Clip[], length = DAY_SECONDS) {
+    const next = clips.reduce((edge, item) => (item.start > clip.start ? Math.min(edge, item.start) : edge), length)
+
+    return Math.min(next - clip.start, Math.max(MIN_LIVE_SECONDS, wanted))
+}
+
+/** Меняет длину прямого эфира. У ролика длину задаёт файл. */
+export function resizeLive(clip: Clip, duration: number): Clip {
+    const out = clip.in + duration
+
+    return { ...clip, duration, out, raw: { ...clip.raw, duration: out } }
+}
+
+export type ClipEdge = 'start' | 'end'
+
+export const edgeTime = (clip: Segment, edge: ClipEdge) => (edge === 'start' ? clip.start : end(clip))
+
+/**
+ * Передвигает один край ролика на ближайшее к `wanted` допустимое время, второй остаётся на месте. Файл не меняется:
+ * левый край задаёт, с какой секунды его играть, правый — до какой. Предел — границы файла, соседи и край дня.
+ */
+export function trimClip(
+    clip: Clip,
+    edge: ClipEdge,
+    wanted: number,
+    clips: readonly Clip[],
+    { from, length = DAY_SECONDS }: Omit<SlotOptions, 'ignoreId'>,
+): Clip {
+    const others = clips.filter((item) => item.id !== clip.id)
+    const until = end(clip)
+    const shortest = Math.min(MIN_CLIP_SECONDS, clip.duration)
+
+    if (edge === 'start') {
+        const busy = others.filter((item) => item.start < clip.start).map(end)
+        // Ролик может уже стоять раньше `from`: тогда назад его не растянуть, но и с места он не сдвинется.
+        const first = Math.min(clip.start, Math.max(clip.start - clip.in, from, 0, ...busy))
+        const start = wanted - first < MIN_REST_SECONDS ? first : roundMs(Math.min(wanted, until - shortest))
+
+        return { ...clip, start, in: roundMs(clip.in + start - clip.start), duration: roundMs(until - start) }
+    }
+    const file = Math.max(clip.raw.duration, clip.out)
+    const busy = others.filter((item) => item.start > clip.start).map((item) => item.start)
+    const last = Math.max(until, Math.min(clip.start + file - clip.in, length, ...busy))
+    const stop = last - wanted < MIN_REST_SECONDS ? last : roundMs(Math.max(wanted, clip.start + shortest))
+    const duration = roundMs(stop - clip.start)
+
+    return { ...clip, duration, out: roundMs(clip.in + duration) }
+}
+
+/** Притягивает край к соседям, потом к пяти минутам. Если они дальше `tolerance` секунд, остаётся точная секунда. */
+export function snapEdge(wanted: number, clips: readonly Clip[], tolerance: number, ignoreId?: string) {
+    const near = (time: number) => Math.abs(time - wanted) < tolerance
+    const edges = clips.filter((clip) => clip.id !== ignoreId).flatMap((clip) => [clip.start, end(clip)])
+    const [neighbour] = edges.filter(near).sort((a, b) => Math.abs(a - wanted) - Math.abs(b - wanted))
+    const mark = Math.round(wanted / EDGE_STEP) * EDGE_STEP
+
+    return neighbour ?? (near(mark) ? mark : Math.round(wanted))
+}
+
+export function renameSources(clips: readonly Clip[], from: string, to: string): Clip[] {
+    return clips.map((clip) => {
+        if (!isInside(clip.source, from)) return clip
+        const source = to + clip.source.slice(from.length)
+
+        return {
+            ...clip,
+            source,
+            name: displayName(source, clip.raw.title),
+            raw: { ...clip.raw, source },
+        }
+    })
+}
+
+export function renameFillers(fillers: readonly GapFiller[], from: string, to: string): GapFiller[] {
+    return fillers.map((filler) => {
+        if (!isInside(filler.source, from)) return filler
+        const source = to + filler.source.slice(from.length)
+
+        return { ...filler, source, name: displayName(source), raw: { ...filler.raw, source } }
+    })
+}
+
+/** Клипы вместе с заставкой между ними, от начала до конца дня. */
+export function segments(
+    clips: readonly Clip[],
+    length = DAY_SECONDS,
+    fillers: readonly GapFiller[] = [],
+): (Clip | Segment)[] {
+    const gaps = gapsOf(clips, length).map(({ start, end: until }): Segment => {
+        const own = fillers.find((item) => Math.abs(item.start - start) <= EPSILON)
+        const { name, source } = own ?? { name: FILLER_NAME, source: '' }
+
+        return { kind: 'filler', name, source, start, duration: until - start, ...(own && { own: true }) }
+    })
+
+    return byStart<Clip | Segment>([...clips, ...gaps])
+}
+
+/** Имя заставки там, где рядом стоят и ролики. */
+export function fillerTitle({ own, name }: Pick<Segment, 'own' | 'name'>) {
+    return own ? `${FILLER_NAME} «${name}»` : FILLER_NAME
+}
+
+export function segmentIndexAt(list: readonly Segment[], position: number) {
+    return list.findIndex((item) => position >= item.start && position < end(item))
+}
+
+/**
+ * Есть ли отрезок до и после текущего. Общая заставка в хвосте дня не в счёт: для сервера это не элемент списка. Повторы
+ * своей заставки сервер переключает как один ролик.
+ */
+export function neighboursAt(list: readonly Segment[], position: number) {
+    const index = segmentIndexAt(list, position)
+    const tail = list.at(-1)
+    const last = list.length - (tail?.kind === 'filler' && !tail.own ? 2 : 1)
+
+    return { back: index > 0, next: index >= 0 && index < last }
+}
+
+export interface SlotOptions {
+    /** Раньше этого времени ставить нельзя: там прошлое или ролик в эфире. */
+    from: number
+    length?: number
+    ignoreId?: string
+}
+
+/** Ближайшее к желаемому свободное место или `null`, если ролик никуда не помещается. */
+export function findSlot(wanted: number, duration: number, clips: readonly Clip[], options: SlotOptions) {
+    const { length = DAY_SECONDS, ignoreId } = options
+    const busy = byStart(clips).filter((clip) => clip.id !== ignoreId && end(clip) > options.from)
+    let from = options.from
+    let best: number | null = null
+
+    for (const next of [
+        ...busy.map((clip) => ({ start: clip.start, end: end(clip) })),
+        { start: length, end: length },
+    ]) {
+        if (next.start - from >= duration - EPSILON) {
+            const start = Math.max(from, Math.min(Math.max(wanted, from), next.start - duration))
+            if (best === null || Math.abs(start - wanted) < Math.abs(best - wanted)) best = start
+        }
+        from = Math.max(from, next.end)
+    }
+    return best
+}
+
+/** Притягивает к краям соседей, а если они дальше `tolerance` секунд — к ровному времени. */
+export function snapStart(
+    wanted: number,
+    duration: number,
+    clips: readonly Clip[],
+    tolerance: number,
+    ignoreId?: string,
+) {
+    const step = SNAP_STEPS.find((seconds) => seconds <= tolerance * 10) ?? SNAP_STEPS.at(-1)!
+    let best = Math.round(wanted / step) * step
+    let distance = tolerance
+
+    for (const clip of clips) {
+        if (clip.id === ignoreId) continue
+        for (const edge of [end(clip), clip.start - duration]) {
+            if (Math.abs(edge - wanted) < distance) {
+                distance = Math.abs(edge - wanted)
+                best = edge
+            }
+        }
+    }
+    return Math.max(0, best)
+}
+
+/**
+ * Начало первой свободной минуты: сейчас или сразу после ролика, который в эфире. `fillerLoop` — длина показа заставки,
+ * которая сейчас играет: сервер её не прерывает, и ролик, поставленный раньше, потерял бы начало.
+ */
+export function earliestStart(clips: readonly Clip[], position: number, running: boolean, fillerLoop = 0) {
+    const current = running ? clips.find((clip) => position >= clip.start && position < end(clip)) : undefined
+
+    const from = Math.max(current ? end(current) : 0, fillerLoop ? position + fillerLoop + SAVE_SECONDS : 0)
+
+    return current && from === end(current) ? from : Math.ceil(Math.max(from, position) / 60) * 60
+}
+
+export function isLocked(clip: Segment, position: number, running: boolean) {
+    return running ? position >= clip.start : position >= end(clip)
+}
+
+/** Прежний список дня, к которому возвращает «Отменить». */
+export interface HistoryStep {
+    date: string
+    clips: Clip[]
+    fillers: GapFiller[]
+}
+
+export interface RevertOptions {
+    /** Место эфира в этом дне. */
+    position: number
+    /** Раньше этого времени ставить нельзя. */
+    from: number
+}
+
+const clipKey = (clip: Clip) => JSON.stringify([clip.kind, clip.source, clip.start, clip.in, clip.out])
+
+/** Можно ли вернуть прежний список: уже вышедшее остаётся на месте, и ничего не появляется там, где поздно ставить. */
+export function canRevert(now: readonly Clip[], before: readonly Clip[], { position, from }: RevertOptions) {
+    const keys = (clips: readonly Clip[], until: number) =>
+        clips.filter((clip) => clip.start < until - EPSILON).map(clipKey)
+    const current = new Set(now.map(clipKey))
+    const restored = new Set(before.map(clipKey))
+
+    return (
+        keys(now, position).every((item) => restored.has(item)) && keys(before, from).every((item) => current.has(item))
+    )
+}
+
+/**
+ * Вычищает из отмены удалённый файл или папку. Что стоит в самом дне, остаётся: это уже вышло в эфир. Шаги, которые после
+ * этого ничего не меняют, пропадают.
+ */
+export function forgetInHistory(
+    history: readonly HistoryStep[],
+    path: string,
+    stateOf: (date: string) => Pick<HistoryStep, 'clips' | 'fillers'>,
+): HistoryStep[] {
+    const following = new Map<string, string>()
+    const signature = ({ clips, fillers }: Pick<HistoryStep, 'clips' | 'fillers'>) =>
+        JSON.stringify([
+            byStart(clips).map(clipKey),
+            fillers.map(({ start, end: until, source }) => [start, until, source]),
+        ])
+    const result: HistoryStep[] = []
+
+    for (const step of [...history].reverse()) {
+        const now = stateOf(step.date)
+        const kept = new Set(now.clips.map((clip) => clip.id))
+        const clips = step.clips.filter((clip) => kept.has(clip.id) || !isInside(clip.source, path))
+        const fillers = step.fillers.filter((filler) => !isInside(filler.source, path))
+        const cleaned = { ...step, clips, fillers }
+        const next = following.get(step.date) ?? signature(now)
+
+        if (signature(cleaned) === next) continue
+        following.set(step.date, signature(cleaned))
+        result.unshift(cleaned)
+    }
+    return result
+}
+
+function isFiller(source: string, filler: string, root: string) {
+    return filler !== '' && isInside(source, relativeSource(filler, root))
+}
+
+export interface OnAirContext {
+    clips: readonly Clip[]
+    fillers?: readonly GapFiller[]
+    /** Секунды от начала дня с учётом сдвига расписания. */
+    position: number
+    filler: string
+    root: string
+    length?: number
+}
+
+/**
+ * Что играет сейчас. Главный источник — статус сервера: ролик, поставленный поверх идущей заставки, начнётся только
+ * после её повтора. Из расписания берутся начало и длина слота, которых в статусе нет.
+ */
+export function onAirNow(status: OnAirStatus, context: OnAirContext): OnAir {
+    const { clips, fillers, position, filler, root, length = DAY_SECONDS } = context
+    const list = segments(clips, length, fillers)
+    const slot = list[segmentIndexAt(list, position)]
+    const source = relativeSource(status.media.source, root)
+
+    if (status.ingest) {
+        const name = status.ingest_listener_name || LIVE_TITLE
+
+        return { kind: 'live', name, source: '', start: position, duration: 0, elapsed: 0, remaining: null }
+    }
+    // Тот же файл может стоять и роликом, и заставкой перед ним.
+    if (slot?.source && slot.source === source && (slot.kind === 'filler') === isFillerItem(status.media)) {
+        const elapsed = position - slot.start
+
+        const name = slot.kind === 'filler' ? fillerTitle(slot) : slot.name
+
+        return { ...slot, name, elapsed, remaining: slot.duration - elapsed }
+    }
+
+    const elapsed = Math.max(0, status.elapsed < -1 ? status.elapsed + DAY_SECONDS : status.elapsed)
+    const duration = Math.max(0, status.media.out - status.media.in)
+
+    const own = isFillerItem(status.media)
+    const fillerOnAir = !source || own || isFiller(source, filler, root)
+    const fillerName = own ? fillerTitle({ own, name: fillerFileName(source) }) : FILLER_NAME
+
+    // Бронь прямого эфира, к которой никто не подключился, — тоже заставка.
+    if (slot && fillerOnAir && (slot.kind === 'filler' || isReservation(slot))) {
+        const { start, duration: slotDuration } = slot
+        const played = position - start
+
+        return {
+            kind: 'filler',
+            name: fillerName,
+            source,
+            start,
+            duration: slotDuration,
+            elapsed: played,
+            remaining: slotDuration - played,
+        }
+    }
+    if (fillerOnAir) {
+        // Ролик по расписанию уже должен идти, но сервер доигрывает заставку: сколько ещё, он не сообщает.
+        const start = position - elapsed
+
+        return { kind: 'filler', name: fillerName, source, start, duration, elapsed, remaining: null }
+    }
+    return {
+        kind: isLive(source) ? 'live' : 'clip',
+        name: displayName(source, status.media.title),
+        source,
+        start: position - elapsed,
+        duration,
+        elapsed,
+        remaining: Math.max(0, duration - elapsed),
+    }
+}

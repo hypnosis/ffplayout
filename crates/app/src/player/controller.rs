@@ -137,6 +137,8 @@ pub struct ChannelManager {
     pub(crate) current_media: Arc<Mutex<Option<(Media, Instant)>>>,
     pub(crate) graphics: Arc<GraphicsPreparer>,
     pub current_list: Arc<Mutex<Vec<Media>>>,
+    /// Modification time of the playlist file behind `current_list`.
+    pub(crate) playlist_modified: Arc<StdMutex<Option<String>>>,
     pub filler_list: Arc<Mutex<Vec<Media>>>,
     pub current_index: Arc<AtomicUsize>,
     pub(crate) navigation_target: Arc<Mutex<Option<usize>>>,
@@ -254,6 +256,7 @@ impl ChannelManager {
             current_media: Arc::new(Mutex::new(None)),
             graphics,
             current_list: Arc::new(Mutex::new(vec![Media::default()])),
+            playlist_modified: Arc::new(StdMutex::new(None)),
             filler_list: Arc::new(Mutex::new(vec![])),
             current_index: Arc::new(AtomicUsize::new(0)),
             navigation_target: Arc::new(Mutex::new(None)),

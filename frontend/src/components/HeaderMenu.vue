@@ -26,6 +26,7 @@ const menuItems = ref([
     { label: 'media', name: t('button.media'), link: '/media' },
     { label: 'message', name: t('graphicsPage.title'), link: '/graphics' },
     { label: 'logging', name: t('button.logging'), link: '/logging' },
+    { label: 'pult', name: t('button.newPanel'), link: '/v2/' },
 ])
 
 function closeMenu() {

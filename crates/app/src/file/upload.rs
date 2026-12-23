@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use log::{error, info};
+use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use tokio::{
     fs,
@@ -14,7 +14,7 @@ use tokio::{
     sync::Mutex,
 };
 
-use crate::utils::errors::ServiceError;
+use crate::utils::{errors::ServiceError, system::free_space};
 
 const ALLOWED_MIME_TYPES: &[&str] = &[
     "audio/aac",
@@ -42,9 +42,15 @@ const ALLOWED_MIME_TYPES: &[&str] = &[
     "video/webm",
 ];
 
-pub(crate) const MAX_UPLOAD_SIZE: u64 = 4096 * 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+/// The frontend repeats this limit in `frontend/src/composables/uploadRetry.ts`.
+pub(crate) const MAX_UPLOAD_SIZE: u64 = 12 * GIB;
+/// Space that must stay free after an upload, so that playout, database and logs keep working.
+const MIN_FREE_SPACE_AFTER_UPLOAD: u64 = 10 * GIB;
 pub(crate) const MAX_CHUNK_SIZE: u64 = 10 * 1024 * 1024;
 pub(crate) const MAX_UPLOAD_REQUEST_SIZE: usize = MAX_CHUNK_SIZE as usize + 64 * 1024;
+/// An abandoned upload stops reserving disk space after this pause.
+const SPACE_RESERVATION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const ACTIVE_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const UPLOAD_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_BATCH_ID_LENGTH: usize = 128;
@@ -78,6 +84,23 @@ struct UploadState {
     ranges: Vec<Range<u64>>,
     finalizing: bool,
     last_activity: Instant,
+}
+
+impl UploadState {
+    /// Bytes this upload is still going to write.
+    fn reserved_space(&self, now: Instant) -> u64 {
+        if now.saturating_duration_since(self.last_activity) >= SPACE_RESERVATION_TIMEOUT {
+            return 0;
+        }
+
+        let received: u64 = self
+            .ranges
+            .iter()
+            .map(|range| range.end - range.start)
+            .sum();
+
+        self.total_size.saturating_sub(received)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +177,57 @@ pub(super) fn validate_chunk(
     }
 
     Ok(())
+}
+
+fn ensure_space_for_upload(free: u64, missing: u64) -> Result<(), ServiceError> {
+    if free.saturating_sub(missing) >= MIN_FREE_SPACE_AFTER_UPLOAD {
+        return Ok(());
+    }
+
+    Err(ServiceError::InsufficientStorage(format!(
+        "Not enough disk space: {:.1} GB free, unfinished uploads need {:.1} GB and {} GB must stay free",
+        free as f64 / GIB as f64,
+        missing as f64 / GIB as f64,
+        MIN_FREE_SPACE_AFTER_UPLOAD / GIB
+    )))
+}
+
+/// Counts all channels together, even if they use different volumes.
+async fn reserved_space() -> u64 {
+    let uploads = UPLOADS.lock().await.values().cloned().collect::<Vec<_>>();
+    let now = Instant::now();
+    let mut reserved = 0;
+
+    for upload in uploads {
+        reserved += upload.state.lock().await.reserved_space(now);
+    }
+
+    reserved
+}
+
+/// Rejects an upload that would fill the disk together with the other running uploads.
+/// Runs before an upload starts or resumes.
+pub(super) async fn check_free_space(
+    upload: &Upload,
+    output_file: &Path,
+) -> Result<(), ServiceError> {
+    let missing = reserved_space().await;
+    let directory = output_file.parent().unwrap_or(output_file).to_path_buf();
+    let Ok(Some(free)) = tokio::task::spawn_blocking(move || free_space(&directory)).await else {
+        warn!("Free disk space is unknown, upload is not checked: {output_file:?}");
+        return Ok(());
+    };
+
+    let result = ensure_space_for_upload(free, missing);
+    if result.is_err() {
+        // A refused upload must not keep space reserved for itself.
+        let is_empty = upload.state.lock().await.ranges.is_empty();
+        if is_empty {
+            remove_tracked_upload(output_file, upload).await;
+        }
+    }
+
+    result
 }
 
 fn merge_ranges(ranges: &mut Vec<Range<u64>>) {
@@ -526,6 +600,32 @@ mod tests {
         assert!(validate_chunk(4, 7, 6, 3).is_err());
         assert!(sanitize_upload_filename("/").is_err());
         assert!(sanitize_upload_filename("video.exe").is_err());
+    }
+
+    #[test]
+    fn limits_upload_size_and_keeps_reserve_on_disk() {
+        assert!(validate_upload_metadata(12 * GIB, "batch").is_ok());
+        assert!(validate_upload_metadata(12 * GIB + 1, "batch").is_err());
+
+        assert!(ensure_space_for_upload(22 * GIB, 12 * GIB).is_ok());
+        assert!(ensure_space_for_upload(22 * GIB - 1, 12 * GIB).is_err());
+        assert!(ensure_space_for_upload(5 * GIB, 12 * GIB).is_err());
+    }
+
+    #[test]
+    fn reserves_only_missing_bytes_of_running_uploads() {
+        let now = Instant::now();
+        let state = UploadState {
+            batch_id: "batch".to_string(),
+            user_id: 1,
+            total_size: 10,
+            ranges: vec![0..3, 5..6],
+            finalizing: false,
+            last_activity: now,
+        };
+
+        assert_eq!(state.reserved_space(now), 6);
+        assert_eq!(state.reserved_space(now + SPACE_RESERVATION_TIMEOUT), 0);
     }
 
     #[test]
