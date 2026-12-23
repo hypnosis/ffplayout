@@ -262,13 +262,20 @@ export type Spans = readonly TimeLimits[]
 const spanAt = (spans: Spans, time: number): TimeLimits =>
     spans.find(({ to }) => time < to) ?? { from: -Infinity, to: Infinity }
 
-/** Ролик элемента: стоит через границу — тот, где его больше. */
-function spanOf(layer: Layer, spans: Spans): TimeLimits {
-    const size = ({ from, to }: TimeLimits) => Math.min(end(layer), to) - Math.max(layer.start, from)
-    const [best] = spans.filter((span) => size(span) > 0).sort((a, b) => size(b) - size(a))
+/** Сколько секунд элемент стоит внутри этих границ. */
+export const overlap = (layer: Layer, { from, to }: TimeLimits) =>
+    Math.min(end(layer), to) - Math.max(layer.start, from)
 
-    return best ?? { from: -Infinity, to: Infinity }
+/** Над чем из `items` стоит элемент. Стоит через границу — над тем, где его больше. */
+export function mostUnder<T>(layer: Layer, items: readonly T[], limitsOf: (item: T) => TimeLimits): T | null {
+    const size = (item: T) => overlap(layer, limitsOf(item))
+
+    return items.reduce<T | null>((best, item) => (size(item) > (best ? size(best) : 0) ? item : best), null)
 }
+
+/** Границы ролика под элементом. */
+const spanOf = (layer: Layer, spans: Spans): TimeLimits =>
+    mostUnder(layer, spans, (span) => span) ?? { from: -Infinity, to: Infinity }
 
 /** Элемент, обрезанный по границе своего ролика. */
 export function cropToSpan(layer: Layer, spans: Spans): Layer {

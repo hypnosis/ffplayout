@@ -1,4 +1,4 @@
-import { end, isOver, type Layer, layerTime, MIN_LAYER_SECONDS, type TimeLimits } from './layers.ts'
+import { end, isOver, type Layer, layerTime, MIN_LAYER_SECONDS, mostUnder, overlap, type TimeLimits } from './layers.ts'
 import { shiftDay } from './format.ts'
 import { gapsOf } from './schedule.ts'
 import type { Clip } from './types.ts'
@@ -63,20 +63,10 @@ const spanOf = ({ start, end: until }: Slot): TimeLimits => ({
 })
 export const spansOf = (slots: readonly Slot[]) => slots.map(spanOf).filter(({ from, to }) => to > from)
 
-const overlap = (layer: Layer, { start, end: until }: Slot) =>
-    Math.min(end(layer), until) - Math.max(layer.start, start)
+const limitsOf = ({ start, end: until }: Slot): TimeLimits => ({ from: start, to: until })
 
 /** Над каким роликом стоит элемент. Стоит через границу — над тем, где его больше. */
-export function slotOf(layer: Layer, slots: readonly Slot[]): Slot | null {
-    let best: Slot | null = null
-
-    for (const slot of slots) {
-        const size = overlap(layer, slot)
-
-        if (size > 0 && (!best || size > overlap(layer, best))) best = slot
-    }
-    return best
-}
+export const slotOf = (layer: Layer, slots: readonly Slot[]) => mostUnder(layer, slots, limitsOf)
 
 /** Элементы ролика. */
 export const layersOver = (layers: readonly Layer[], slots: readonly Slot[], id: string) =>
@@ -122,6 +112,17 @@ function stretch(layer: Layer, slot: Slot, layers: readonly Layer[]): Layer {
     return { ...layer, start, duration: until - start }
 }
 
+/** Сдвиг ролика бывает дробным. Элемент встаёт на целую секунду, но не раньше самого ролика. */
+const roundUp = (seconds: number) => Math.ceil(seconds - EPSILON)
+const isInteger = (seconds: number) => Math.abs(seconds - Math.round(seconds)) < EPSILON
+
+/** Из-за округления элемент у конца ролика теряет секунду. Перед ним свободно — встаёт раньше и остаётся целым. */
+function keepLength(layer: Layer, duration: number, { from }: TimeLimits, layers: readonly Layer[]): Layer {
+    const whole = { ...layer, start: layer.start - 1, duration }
+
+    return duration - layer.duration === 1 && whole.start >= from && !collides(whole, layers) ? whole : layer
+}
+
 const collides = (layer: Layer, layers: readonly Layer[]) =>
     layers.some(
         (item) =>
@@ -142,51 +143,75 @@ function slotAfter(slot: Slot, slots: readonly Slot[]) {
 /**
  * Новые места элементов после того, как ролики переставили из `before` в `after`. Элемент едет со своим роликом. Стоял
  * на всю длину — тянется вместе с ним, короткий остаётся, а что не влезло — обрезается. Ролик убрали — элементы на
- * месте. `played` — ролик, который поставили под LIVE: элементы над тем, что из-за него не вышло, пропадают. `null` —
- * два элемента съехались на одном слое.
+ * месте. `played` — ролик, который поставили под LIVE: элементы над тем, что из-за него не вышло, пропадают, а до
+ * `now` всё уже показано и не меняется. `null` — два элемента съехались на одном слое.
  */
 export function followClips(
     layers: readonly Layer[],
     before: readonly Slot[],
     after: readonly Slot[],
-    played?: string,
+    { played, now = -Infinity }: { played?: string; now?: number } = {},
 ): Layer[] | null {
     const target = after.find(({ id }) => id !== null && id === played)
-    const skipped = target && skippedBy(target, before)
+    const isKept = (slot: Slot) => after.some((item) => isSameSlot(item, slot))
+    const skipped =
+        target &&
+        skippedBy(
+            target,
+            before.filter((slot) => slot.id !== null),
+            isKept,
+            now,
+        )
+    const full = new Map<number, { duration: number; span: TimeLimits }>()
     const whole = new Map<number, Slot>()
     const changed = new Set<number>()
     const placed = layers.flatMap((layer): Layer[] => {
         const slot = slotOf(layer, before)
-        const cut = skipped && slot?.id !== played ? cutOut(layer, skipped) : layer
+        const kept = slot !== null && isKept(slot)
+        const stays = slot !== null && slot.id !== null && (kept || slot.id === played)
+        const cut = skipped && !stays ? cutOut(layer, skipped) : layer
         if (!cut) return []
-        if (!slot || after.some((item) => isSameSlot(item, slot))) return [cut]
+        if (!slot || kept) return [cut]
         const next = slotAfter(slot, after)
         const shift = slot.id !== null && next ? next.anchor - slot.anchor : 0
-        const moved = shift ? { ...cut, start: Math.round(cut.start + shift) } : cut
+        const moved = shift ? { ...cut, start: roundUp(cut.start + shift) } : cut
         // Место, откуда ролик убрали или до которого он больше не достаёт, теперь под другим роликом или заставкой.
-        const home = next && overlap(moved, next) > 0 ? next : slotOf(moved, after)
+        const home = next && overlap(moved, limitsOf(next)) > 0 ? next : slotOf(moved, after)
         const fitted = home ? (cut === layer ? fitInto(moved, home) : moved) : moved
 
         if (cut === layer && next && home === next && isWhole(layer, slot)) whole.set(layer.id, next)
+        else if (home && !isInteger(shift)) full.set(layer.id, { duration: moved.duration, span: spanOf(home) })
         changed.add(layer.id)
         return [fitted]
     })
     const result = placed.map((layer) => {
         const slot = whole.get(layer.id)
+        const own = full.get(layer.id)
+        if (slot) return stretch(layer, slot, placed)
 
-        return slot ? stretch(layer, slot, placed) : layer
+        return own ? keepLength(layer, own.duration, own.span, placed) : layer
     })
     const clash = result.some((layer) => changed.has(layer.id) && collides(layer, result))
 
     return clash ? null : result
 }
 
-/** Время, которое не выйдет из-за ролика под LIVE: он сам, остаток прерванного и всё до прежнего места ролика. */
-function skippedBy({ id, start, end: until }: Slot, before: readonly Slot[]): TimeLimits {
-    const own = before.find((slot) => slot.id === id)
-    const broken = before.find((slot) => slot.id !== null && slot.id !== id && slot.start < start && slot.end > start)
+/**
+ * Время, которое не выйдет из-за ролика под LIVE: он сам, остаток прерванного и всё до прежнего места ролика. Дальше
+ * ролика, который остался на своём месте, пропуска нет.
+ */
+function skippedBy(
+    { id, start, end: until }: Slot,
+    clips: readonly Slot[],
+    isKept: (clip: Slot) => boolean,
+    now: number,
+): TimeLimits {
+    const from = Math.max(start, now)
+    const own = clips.find((clip) => clip.id === id)
+    const broken = clips.find((clip) => clip.id !== id && clip.start < start && clip.end > start)
+    const next = clips.filter((clip) => clip.id !== id && clip.start >= from && isKept(clip)).map((clip) => clip.start)
 
-    return { from: start, to: Math.max(until, own?.start ?? 0, broken?.end ?? 0) }
+    return { from, to: Math.min(Math.max(until, own?.start ?? 0, broken?.end ?? 0), ...next) }
 }
 
 /** Что останется от элемента без этого времени. Уже начатый элемент обрывается на LIVE, даже если успел мало. */
@@ -203,12 +228,16 @@ function cutOut(layer: Layer, { from, to }: TimeLimits): Layer | null {
  * начинается уже после него, не копируется.
  */
 export function copiesOver(layers: readonly Layer[], slot: Slot, newId: () => number): Layer[] {
-    return layers.flatMap((layer) => {
-        const moved = { ...layer, start: Math.round(slot.start + layer.start) }
-        const cropped = crop(moved, spanOf(slot), Math.min(MIN_LAYER_SECONDS, layer.duration))
+    const span = spanOf(slot)
+    const copies = layers.flatMap((layer) => {
+        const moved = { ...layer, start: roundUp(slot.start + layer.start) }
+        const cropped = crop(moved, span, Math.min(MIN_LAYER_SECONDS, layer.duration))
 
-        return cropped ? [{ ...cropped, id: newId() }] : []
+        return cropped ? [{ copy: { ...cropped, id: newId() }, duration: layer.duration }] : []
     })
+    const placed = copies.map(({ copy }) => copy)
+
+    return copies.map(({ copy, duration }) => keepLength(copy, duration, span, placed))
 }
 
 /** Элемент, время которого ещё не вышло, с таким временем ролика в надписи. */

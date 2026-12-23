@@ -1255,7 +1255,10 @@ export const useSchedule = defineStore('pult-schedule', {
             const list = layers ?? above.shown
             if (above.blockHint || !list.length) return [...list]
 
-            return followClips(list, slotsOf(this.days, useBroadcast().dayLength), this.slotsAfter(next), played)
+            return followClips(list, slotsOf(this.days, useBroadcast().dayLength), this.slotsAfter(next), {
+                played,
+                now: above.now ?? undefined,
+            })
         },
 
         /** Любая правка дня: запоминает шаг для отмены и сразу сохраняет. `false` — элементам нет места. */

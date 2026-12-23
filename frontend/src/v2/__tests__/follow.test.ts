@@ -129,10 +129,47 @@ test('«Следующий»: элементы следующего едут п�
         layer(5, 405, 20), // дальше
     ]
 
-    assert.deepEqual(places(followClips(layers, before, after, 'b')), [
+    assert.deepEqual(places(followClips(layers, before, after, { played: 'b' })), [
         [1, 130, 11],
         [4, 141, 20],
         [5, 405, 20],
+    ])
+})
+
+test('ролик под LIVE перескочил через чужой: элементы чужого остаются', () => {
+    const [b, c] = [clip('b', 300, 50), clip('c', 600, 100)]
+    const layers = [layer(1, 320, 30), layer(2, 200, 20), layer(3, 295, 20, 2), layer(4, 400, 20), layer(5, 610, 20)]
+    const moved = followClips(layers, slots(b, c), slots({ ...c, start: 150 }, b), { played: 'c' })
+
+    assert.deepEqual(places(moved), [
+        [1, 320, 30],
+        [3, 295, 20],
+        [4, 400, 20],
+        [5, 160, 20],
+    ])
+})
+
+test('ролик пустили с середины: показанное до LIVE остаётся', () => {
+    const b = clip('b', 600, 200)
+    const layers = [layer(1, 120, 20), layer(2, 170, 60), layer(3, 300, 20)]
+    const moved = followClips(layers, slots(b), slots({ ...b, start: 100 }), { played: 'b', now: zero + 200 })
+
+    assert.deepEqual(places(moved), [
+        [1, 120, 20],
+        [2, 170, 30],
+    ])
+})
+
+test('дробный сдвиг: длина элементов прежняя', () => {
+    const b = clip('b', 300, 100)
+    const layers = [layer(1, 300, 30), layer(2, 370, 30), layer(3, 340, 30, 2), layer(4, 370, 30, 2)]
+
+    assert.deepEqual(places(followClips(layers, slots(b), slots({ ...b, start: 150.3 }), { played: 'b' })), [
+        [1, 151, 30],
+        [2, 220, 30],
+        [3, 191, 30],
+        // Перед ним вплотную другой элемент: встать раньше некуда.
+        [4, 221, 29],
     ])
 })
 
