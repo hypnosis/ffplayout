@@ -18,6 +18,10 @@ const ORIGIN = '1970-01-01'
 const FADE_SECONDS = 0.4
 const MAIN_NAME = 'Эфир'
 
+/**
+ * Слова на экране другие: полоса над эфиром там «слой», здесь `Track`, а картинка, текст или фигура на ней — «элемент»,
+ * здесь `Layer`, как на сервере.
+ */
 export type LayerKind = 'graphic' | 'text' | 'shape'
 export type ShapeKind = 'rect' | 'circle' | 'line'
 export type LineTip = 'none' | 'arrow' | 'dot'
@@ -444,9 +448,9 @@ export function layerTitle({ kind, text, shape, picture }: LayerLook) {
     return SHAPES.find((item) => item.kind === shape)?.name ?? 'Фигура'
 }
 
-/** «1 слой», «2 слоя», «5 слоёв». */
+/** «1 элемент», «2 элемента», «5 элементов». */
 export function layerCount(count: number) {
     const form = new Intl.PluralRules('ru').select(count)
 
-    return `${count} ${form === 'one' ? 'слой' : form === 'few' ? 'слоя' : 'слоёв'}`
+    return `${count} ${form === 'one' ? 'элемент' : form === 'few' ? 'элемента' : 'элементов'}`
 }

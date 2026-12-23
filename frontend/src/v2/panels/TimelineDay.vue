@@ -37,6 +37,8 @@ const props = defineProps<{
     headX: number | null
     /** Клип этого дня, который тащат. */
     draft: ClipDraft | null
+    /** Остальные выбранные ролики этого дня, которые едут вместе с ним. */
+    along: readonly Clip[]
     /** Куда встанет ролик из «Медиа». */
     drop: { media: ClipSource; start: number } | null
 }>()
@@ -61,14 +63,16 @@ const filler = computed(() => broadcast.airFiller || broadcast.fillerSource)
 /** Отрезки дня. Пока клип тащат, он уже стоит на новом месте. */
 const shown = computed(() => {
     const change = props.draft
-    if (!change) return schedule.segmentsOf(props.date)
+    if (!change && !props.along.length) return schedule.segmentsOf(props.date)
     const own = schedule.clipsOf(props.date)
-    const dragged = own.find(({ id }) => id === change.id)
+    const dragged = own.find(({ id }) => id === change?.id)
     const clips =
-        change.air && dragged
+        change?.air && dragged
             ? placeOnAir(own, dragged, change.start)
             : own.map((clip) =>
-                  clip.id === change.id ? { ...clip, start: change.start, duration: change.duration } : clip,
+                  clip.id === change?.id
+                      ? { ...clip, start: change.start, duration: change.duration }
+                      : (props.along.find(({ id }) => id === clip.id) ?? clip),
               )
     const { dayLength } = broadcast
 
@@ -90,7 +94,7 @@ const nowIndex = computed(() => {
     return index < 0 ? shown.value.length : index
 })
 const blocks = computed(() =>
-    toBlocks(shown.value, props.scale, { nowIndex: nowIndex.value, selected: schedule.selectedClip }),
+    toBlocks(shown.value, props.scale, { nowIndex: nowIndex.value, selected: schedule.selectedClips }),
 )
 const visible = computed(() => {
     // Узкий клип нарисован шире, чем длится, и у края не должен пропадать.
@@ -143,28 +147,33 @@ function played(block: Block) {
 const isSelected = ({ segment }: Block) =>
     segment.kind === 'filler'
         ? schedule.selectedDate === props.date && segment.start === schedule.gap?.start
-        : clipId(segment) !== '' && clipId(segment) === schedule.selectedClip
+        : schedule.selectedClips.includes(clipId(segment))
 const isRemovable = ({ segment, count, state }: Block) =>
     count === 1 &&
     state === 'now' &&
     segment.kind !== 'filler' &&
     schedule.removeHint(segment as Clip, props.date) === undefined
-const isDragged = ({ segment }: Block) => props.draft !== null && clipId(segment) === props.draft.id
+const isHeld = ({ segment }: Block) => props.draft !== null && clipId(segment) === props.draft.id
+const isDragged = (block: Block) => isHeld(block) || props.along.some(({ id }) => id === clipId(block.segment))
 const isLocked = (block: Block) =>
     !schedule.canEdit || (block.segment.kind !== 'filler' && schedule.isLocked(block.segment, props.date))
 </script>
 <template>
     <div class="day" :data-day="date" role="group" :aria-label="name" :style="{ width: `${width}px` }">
-        <div
-            v-for="mark in marks"
-            :key="mark"
-            class="tick num"
-            :class="{ hid: isCovered(mark) }"
-            :style="{ left: `${mark * pixels}px` }"
-        >
-            {{ schedule.timeText(mark) }}
+        <!-- Шкала остаётся сверху, когда слои листают, а линии идут через всю высоту. -->
+        <div class="ruler">
+            <div
+                v-for="mark in marks"
+                :key="mark"
+                class="tick num"
+                :class="{ hid: isCovered(mark) }"
+                :style="{ left: `${mark * pixels}px` }"
+            >
+                {{ schedule.timeText(mark) }}
+            </div>
+            <b class="dname" :style="{ left: `${nameLeft}px` }">{{ name }}</b>
         </div>
-        <b class="dname" :style="{ left: `${nameLeft}px` }">{{ name }}</b>
+        <i v-for="mark in marks" :key="mark" class="tick" :style="{ left: `${mark * pixels}px` }" />
         <div class="lane" :class="{ wait: !day }">
             <TimelineClip
                 v-for="block in visible"
@@ -177,7 +186,7 @@ const isLocked = (block: Block) =>
                 :locked="isLocked(block)"
                 :removable="isRemovable(block)"
                 :dragged="isDragged(block)"
-                :class="{ lifted: isDragged(block) && draft?.lift !== undefined }"
+                :class="{ lifted: isHeld(block) && draft?.lift !== undefined }"
                 :played="played(block)"
             />
             <TimelineClip
@@ -204,6 +213,15 @@ const isLocked = (block: Block) =>
     top: 0;
     bottom: 0;
     border-left: 2px solid #e4e4e4;
+    .ruler {
+        position: sticky;
+        top: 0;
+        z-index: 9;
+        height: var(--ruler);
+        margin-left: -2px;
+        border-left: 2px solid #e4e4e4;
+        background: var(--bg);
+    }
     .dname {
         position: absolute;
         top: 0;
@@ -220,9 +238,9 @@ const isLocked = (block: Block) =>
     }
     .dhint {
         position: absolute;
-        top: 40px;
+        bottom: var(--foot);
         display: grid;
-        height: 126px;
+        height: var(--air);
         place-items: center;
         z-index: 7;
         pointer-events: none;

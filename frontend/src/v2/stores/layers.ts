@@ -68,7 +68,7 @@ const PAUSE_MS = 100
 const RETRY_MS = 5000
 /** Столько картинка должна быть лишней до удаления: её могли загрузить в другом окне и ещё не записать в слой. */
 const UNUSED_MS = 5 * 60_000
-const CHANGED = 'Слои изменились, повторите'
+const CHANGED = 'Элементы изменились, повторите'
 /** На эти ответы сервер пишет свой английский текст. */
 const REFUSALS = [400, 404, 409, 500]
 
@@ -407,7 +407,7 @@ export const useLayers = defineStore('pult-layers', {
             const reason = status ? new Error(refusalText(status, (error as Error).message)) : error
 
             this.failure = 'refused'
-            usePultUi().fail('Слои не сохранены', reason)
+            usePultUi().fail('Элементы не сохранены', reason)
         },
 
         /** Делает для слоя одну команду. */
@@ -462,7 +462,7 @@ export const useLayers = defineStore('pult-layers', {
 
         /** Чью версию изменившихся слоёв оставить. `null` — закрыли без выбора. */
         askVersion() {
-            return useSchedule().askWhich('Слои изменились на сервере', () => {
+            return useSchedule().askWhich('Элементы изменились на сервере', () => {
                 const id = Object.keys(this.foreign).map(Number).at(-1)
 
                 if (id !== undefined && this.layers.some((layer) => layer.id === id)) this.revealed = { id }
@@ -668,7 +668,7 @@ export const useLayers = defineStore('pult-layers', {
             if (!track || !this.checkEdit()) return
             if (count()) {
                 const title = `Удалить «${track.name}»?`
-                const text = () => `На дорожке ${layerCount(count())}.`
+                const text = () => `На слое ${layerCount(count())}.`
 
                 if (!(await usePultUi().ask({ title, text, yes: TEXTS.remove, danger: true }))) return
                 if (!this.checkEdit()) return
@@ -680,7 +680,7 @@ export const useLayers = defineStore('pult-layers', {
                 { kept: this.kept.filter((item) => item.id !== id) },
             )
             this.selected = this.selected.filter((item) => this.shown.some((layer) => layer.id === item))
-            useHistory().offer('Дорожка удалена')
+            useHistory().offer('Слой удалён')
         },
 
         /** Ставит новый слой и открывает его карточку. На сервер он уйдёт после «Готово». */
@@ -733,7 +733,7 @@ export const useLayers = defineStore('pult-layers', {
             this.selected = []
             if (!count) return true
             this.commit(left)
-            useHistory().offer(count > 1 ? `Удалено: ${layerCount(count)}` : 'Слой удалён')
+            useHistory().offer(count > 1 ? `Удалено: ${layerCount(count)}` : 'Элемент удалён')
             return true
         },
 
@@ -807,7 +807,7 @@ export const useLayers = defineStore('pult-layers', {
         /** Где ещё не вышедшие слои показывают этот файл или файлы из этой папки, по свежему ответу сервера. */
         async usesOf(path: string): Promise<LayerUse[]> {
             // Пока правка не записана, сервер показывает прежние слои, и ответ был бы неверным.
-            if (!(await this.flush())) throw new Error('правки слоёв ещё не сохранены')
+            if (!(await this.flush())) throw new Error('правки элементов ещё не сохранены')
             const own = session
             const before = commands
             const status = await api.getLayers(this.channel!)

@@ -7,6 +7,7 @@ import PultIcon from '../PultIcon.vue'
 import { type ClipEdge, edgeTime } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
 import { useHistory } from '../stores/history'
+import { useLayers } from '../stores/layers'
 import { useSchedule } from '../stores/schedule'
 import { usePultUi } from '../stores/ui'
 import { TEXTS } from '../texts'
@@ -14,14 +15,17 @@ import { type Block, clampScale, DEFAULT_SCALE, type RibbonPoint, scaleToSlider,
 import type { Clip, ClipSource } from '../types'
 import { type AirMove, type ClipAction, type ClipDraft, useClipDrag } from '../useClipDrag'
 import { useCardSync } from '../useCardSync'
+import { useLayerDrag } from '../useLayerDrag'
 import { drag, type DragItem, type DropPoint, refreshDrag, useDropTarget } from '../useDrag'
 import { useMarker } from '../useMarker'
 import { useRibbon } from '../useRibbon'
+import { useTogether, withMod } from '../useTogether'
 import HoverFrame from './media/HoverFrame.vue'
 import TimelineClip from './TimelineClip.vue'
 import TimelineDay from './TimelineDay.vue'
 import TimelineEdit from './TimelineEdit.vue'
 import TimelineFiller from './TimelineFiller.vue'
+import TimelineTracks from './TimelineTracks.vue'
 
 const KEY_STEP = 300
 const MARKER_KEY_STEP = 60
@@ -32,18 +36,26 @@ const PACK_CLIP_WIDTH = 60
 const LOCK_HINT_MS = 2000
 /** Столько же длится анимация облачка. */
 const PUFF_MS = 500
-/** Место под подпись «Убрать» у правого края. */
+/** Место под подпись «Удалить» у правого края. */
 const LABEL_ROOM = 80
 /** В самой последней секунде файла кадра уже может не быть. */
 const LAST_FRAME = 0.1
+const NONE: readonly Clip[] = []
 
 const broadcast = useBroadcast()
 const schedule = useSchedule()
+const layers = useLayers()
 const history = useHistory()
 const ui = usePultUi()
+const section = useTemplateRef('section')
 const scroller = useTemplateRef<HTMLElement>('scroller')
 /** Пока что-то тащат, ленту под указателем не перестраиваем. */
-const view = useRibbon(scroller, () => shownDraft.value !== null || drag.item !== null || marker.held.value)
+const view = useRibbon(
+    scroller,
+    () => shownDraft.value !== null || drag.item !== null || marker.held.value || layerDrag.action.value !== null,
+)
+const layerDrag = useLayerDrag(view, () => [...(scroller.value?.querySelectorAll<HTMLElement>('[data-track]') ?? [])])
+const together = useTogether()
 const marker = useMarker(view, scroller)
 const { scale, pixels } = view
 
@@ -64,7 +76,7 @@ const headTime = computed(() => (position.value === null ? '' : schedule.timeTex
 const puff = refAutoReset<{ id: string; left: string; top: string } | null>(null, PUFF_MS)
 
 async function dragOut(id: string, { x, y }: { x: number; y: number }) {
-    if (!(await schedule.remove(id)) || !scroller.value) return
+    if (!(await together.removeSelected()) || !scroller.value) return
     const { left, top } = scroller.value.getBoundingClientRect()
 
     puff.value = { id, left: `${x - left}px`, top: `${y - top}px` }
@@ -81,10 +93,21 @@ const {
     draft,
     start: startClipDrag,
     cancel: cancelClipDrag,
-} = useClipDrag({
-    allowed: (clip) => schedule.checkRemove(clip, schedule.dateOf(clip.id)),
+} = useClipDrag(view, {
+    allowed: (clip, action) =>
+        action === 'move' && together.isGroup.value
+            ? together.check()
+            : schedule.checkRemove(clip, schedule.dateOf(clip.id)),
     move: (clip, shift) => {
         const { id, duration } = clip
+
+        if (together.isGroup.value) {
+            const plan = together.planFor(clip, clip.start + shift, tolerance.value)
+
+            together.plan.value = plan
+            layerDrag.show(plan?.layers ?? [])
+            return { id, start: clip.start + (plan?.shift ?? 0), duration }
+        }
         const date = schedule.dateOf(id)
         const wanted = clip.start + shift
         const onAir = schedule.isLocked(clip, date)
@@ -112,16 +135,31 @@ const {
         const { id, start, duration, edge, out, air } = change
 
         if (out) void dragOut(id, out)
+        else if (action === 'move' && together.isGroup.value) dropGroup(id, start)
         else if (air) void dropOnAir(change, air)
         else if (action === 'move') schedule.move(id, start)
         else if (edge) schedule.trim(id, edge, edge === 'start' ? start : start + duration)
         else schedule.resize(id, duration)
     },
-    tap: marker.set,
-    timeAt: view.timeAt,
-    edgeScroll: view.edgeScroll,
-    stopEdgeScroll: view.stopEdgeScroll,
+    // Выбранные элементы выносом не удаляются, а с ними и ролики.
+    isOut: (clientY) => !together.isMixed.value && clientY < (section.value?.getBoundingClientRect().top ?? 0),
 })
+
+function dropGroup(id: string, start: number) {
+    const clip = findClip(id)
+
+    if (clip) together.moveTo(clip, start)
+}
+
+watch(
+    draft,
+    (change) => {
+        if (change) return
+        together.plan.value = null
+        layerDrag.show([])
+    },
+    { flush: 'sync' },
+)
 
 /** Ролик, который отпустили в эфире: пока вопрос на экране, он стоит на новом месте. */
 const asked = ref<ClipDraft | null>(null)
@@ -162,7 +200,7 @@ const days = computed(() => {
 
         return {
             date,
-            x,
+            place: { left: `${x}px` },
             range: { from: from - start, to: to - start },
             seen: { left, width: Math.max(0, right - left) },
             headX: headX.value === null ? null : headX.value - x,
@@ -195,6 +233,7 @@ watch(
     () => {
         lockHint.value = false
         cancelClipDrag()
+        layerDrag.cancel()
         leaveDrop()
     },
 )
@@ -264,7 +303,8 @@ const dropPlace = ref<{ date: string; media: ClipSource; start: number } | null>
 
 function placeFor(item: DragItem, { clientX }: DropPoint) {
     if (item.type === 'folder' || !schedule.canEdit || item.clip.duration <= 0) return null
-    const { date, seconds } = view.pointAt(clientX)
+    // Над столбцом названий ролик встаёт к левому краю ленты.
+    const { date, seconds } = view.pointAt(Math.max(clientX, view.viewLeft()))
     if (!schedule.days[date]) return null
     const start = schedule.snappedSlotFor(seconds, item.clip.duration, tolerance.value, date)
 
@@ -330,18 +370,19 @@ const lifted = computed(() => {
         out: out !== undefined,
         air: air !== undefined && !out,
         day: `${day}px`,
-        top: `${-lift}px`,
+        top: `calc(var(--row) * ${layers.tracks.length} - ${view.scrollTop.value + lift}px)`,
         label:
             air && !out
                 ? `clamp(90px, ${(headX.value ?? 0) - view.scrollLeft.value}px, 100% - 90px)`
                 : `${Math.min(Math.max(day + start * pixels.value, 0), view.width.value - LABEL_ROOM)}px`,
-        text: out ? 'Убрать' : air ? airText(clip, start, air) : schedule.timeText(start),
+        text: out ? TEXTS.remove : air ? airText(clip, start, air) : schedule.timeText(start),
     }
 })
 /** Какой вид у указателя, пока тянут. */
 const dragKind = computed(() => {
-    if (marker.dragging.value || lifted.value) return 'move'
-    return draft.value ? 'edge' : undefined
+    const { action } = layerDrag
+    if (marker.dragging.value || lifted.value || together.plan.value || action.value === 'move') return 'move'
+    return draft.value || action.value ? 'edge' : undefined
 })
 /** Жёлтые линии: маркер и время под мышью. */
 const markerLine = computed(() => (schedule.marker ? lineAt(schedule.marker) : null))
@@ -391,40 +432,78 @@ function findClip(id: string | undefined) {
 let pressedBy = ''
 
 function press(event: PointerEvent) {
-    if (event.button !== 0 || (event.target as HTMLElement).closest('button') || marker.onScrollbar(event)) return
+    if (event.button !== 0 || (event.target as HTMLElement).closest('button, .rows, .corner')) return
+    if (marker.onScrollbar(event)) return
     pressedBy = event.pointerType
     if ((event.target as HTMLElement).closest('.mk')) return marker.grab(event, true)
     const target = targetOf(event)
     const clip = findClip(target?.dataset.id)
 
+    // Полоса «Эфир» — тоже нажатие мимо карточки: её правки сохраняются.
+    layers.picker = null
+    if (layers.card && (event.target as HTMLElement).closest('.lane') && !layers.closeCard()) return
+    const mod = withMod(event)
+
+    if (clip && mod) {
+        const chosen = schedule.selectedClips.includes(clip.id)
+
+        together.join(() => schedule.toggleClip(clip.id))
+        if (chosen) return
+        return startClipDrag(event, clip, 'move', () => {})
+    }
+    const action = ((event.target as HTMLElement).dataset.grip ?? 'move') as ClipAction
+
+    // Выбранное вместе остаётся выбранным, пока не ясно, тащат его или просто нажали.
+    if (clip && action === 'move' && schedule.selectedClips.includes(clip.id)) {
+        return grabClip(event, clip, action, () => {
+            together.clear()
+            schedule.selectClip(clip.id)
+            marker.set(event.clientX)
+        })
+    }
+    if (!layers.card) layers.select([])
     if (target?.dataset.gap !== undefined) schedule.selectGap(Number(target.dataset.gap), dateOf(target))
     else schedule.selectClip(clip?.id ?? null)
     if (!clip) {
         if (event.pointerType !== 'touch' && !target?.dataset.pack) marker.grab(event, false)
         return
     }
-    const action = ((event.target as HTMLElement).dataset.grip ?? 'move') as ClipAction
+    grabClip(event, clip, action, () => marker.set(event.clientX))
+}
+
+function grabClip(event: PointerEvent, clip: Clip, action: ClipAction, tap: () => void) {
     const locked = !schedule.canEdit || schedule.isLocked(clip, schedule.dateOf(clip.id))
 
     // Палец по закрытому клипу прокручивает таймлайн. Край у него есть, только если ролик в эфире можно сократить.
     if (event.pointerType === 'touch' && locked && action === 'move') return
-    startClipDrag(event, clip, action)
+    startClipDrag(event, clip, action, tap)
+}
+
+/** Взялись за элемент, вместе с которым выбраны ролики: прилипает последний выбранный ролик. */
+function grabByLayer(event: PointerEvent, tap: () => void) {
+    const clip = findClip(schedule.selectedClips[0])
+
+    if (clip) startClipDrag(event, clip, 'move', tap, { lifted: false })
 }
 
 function click(event: MouseEvent) {
     const target = targetOf(event)
+    if ((event.target as HTMLElement).closest('.rows, .corner')) return
 
     if (target?.dataset.pack) openPack(target, event.clientX)
     else if (pressedBy === 'touch' && !(event.target as HTMLElement).closest('button, .mk')) marker.set(event.clientX)
 }
 
 async function moveByKey(clip: Clip, shift: number) {
-    if (schedule.move(clip.id, clip.start + shift) === null) return
-    await nextTick()
-    const moved = findClip(clip.id)
-
+    const moved = together.isGroup.value
+        ? together.moveTo(clip, clip.start + shift)
+        : schedule.move(clip.id, clip.start + shift) !== null
     if (!moved) return
-    const point = { date: schedule.dateOf(moved.id), seconds: moved.start }
+    await nextTick()
+    const now = findClip(clip.id)
+
+    if (!now) return
+    const point = { date: schedule.dateOf(now.id), seconds: now.start }
 
     if (!view.isVisible(point)) void view.show(point)
 }
@@ -436,7 +515,7 @@ function pressKey(event: KeyboardEvent) {
     if (event.metaKey || event.ctrlKey || event.altKey) return
     if (key === 'Escape') {
         // Перетаскивание отменяет свой обработчик, выбор и маркер остаются.
-        if (draft.value || marker.held.value) return
+        if (draft.value || marker.held.value || layers.card || layers.picker) return
         schedule.selectClip(null)
         if ((event.target as HTMLElement).closest('.mk')) scroller.value?.focus({ preventScroll: true })
         schedule.marker = null
@@ -463,8 +542,10 @@ function pressKey(event: KeyboardEvent) {
     const { clip } = schedule
     if (!clip) return
     if (key === 'Delete' || key === 'Backspace') {
+        // Когда выбраны и элементы, отвечает TimelineTracks.
+        if (layers.selected.length) return
         event.preventDefault()
-        void schedule.remove(clip.id)
+        void together.removeSelected()
         scroller.value?.focus({ preventScroll: true })
     } else if (key === 'ArrowLeft' || key === 'ArrowRight') {
         event.preventDefault()
@@ -473,14 +554,14 @@ function pressKey(event: KeyboardEvent) {
 }
 
 useEventListener(window, 'keydown', (event: KeyboardEvent) => {
-    if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.code !== 'KeyZ') return
-    if (ui.question || (event.target as HTMLElement).closest?.('input, textarea, dialog')) return
+    if (!(event.metaKey || event.ctrlKey) || event.altKey || event.code !== 'KeyZ') return
+    if (ui.question || layers.card || (event.target as HTMLElement).closest?.('input, textarea, dialog')) return
     event.preventDefault()
-    void history.undo()
+    void (event.shiftKey ? history.redo() : history.undo())
 })
 </script>
 <template>
-    <section class="tl" aria-label="Таймлайн" :data-drag="dragKind">
+    <section ref="section" class="tl" aria-label="Таймлайн" :data-drag="dragKind">
         <div class="tb">
             <span class="lkw">
                 <button
@@ -502,7 +583,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                 class="ic"
                 aria-label="Отменить"
                 :title="schedule.editHint ?? 'Отменить (⌘Z)'"
-                :disabled="!history.canUndo || !schedule.canEdit"
+                :disabled="!history.canUndo || !schedule.canEdit || layers.card !== null"
                 @click="history.undo()"
             >
                 <PultIcon name="undo" />
@@ -522,7 +603,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                 <PultIcon name="caretRight" />
             </button>
             <TimelineEdit
-                v-if="schedule.clip && schedule.selectedDate"
+                v-if="schedule.clip && schedule.selectedDate && !together.isGroup.value"
                 :key="schedule.clip.id"
                 :clip="schedule.clip"
                 :date="schedule.selectedDate"
@@ -548,7 +629,11 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                 />
             </label>
         </div>
-        <div class="scw">
+        <div
+            class="scw"
+            :class="{ many: layers.tracks.length > 0 }"
+            :style="{ '--count': layers.tracks.length, '--seen': `${view.height.value}px` }"
+        >
             <button
                 v-if="away"
                 type="button"
@@ -571,7 +656,39 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                 @click="click"
                 @keydown="pressKey"
             >
-                <div class="tk" :style="{ width: `${view.length.value}px` }">
+                <div class="tk" :style="{ '--length': `${view.length.value}px` }">
+                    <!-- Линии и подписи времени: на месте, когда слои листают вверх и вниз. -->
+                    <div class="over">
+                        <div v-if="headX !== null" class="ph" :class="{ no: !live }" :style="{ left: `${headX}px` }">
+                            <b class="num">{{ live ? `LIVE ${headTime}` : headTime }}</b>
+                        </div>
+                        <div v-if="hoverLine" class="hv" aria-hidden="true" :style="{ left: hoverLine.x }">
+                            <b class="num">{{ hoverLine.time }}</b>
+                        </div>
+                        <div v-if="markerLine" class="ml" :style="{ left: markerLine.x }">
+                            <b
+                                class="mk num"
+                                role="slider"
+                                tabindex="0"
+                                aria-label="Маркер: место для нового ролика"
+                                aria-valuemin="0"
+                                :aria-valuemax="broadcast.dayLength"
+                                :aria-valuenow="markerLine.seconds"
+                                :aria-valuetext="markerLine.label"
+                            >
+                                {{ markerLine.time }}
+                            </b>
+                            <i class="mk" />
+                        </div>
+                        <b
+                            v-if="dragged"
+                            class="at num"
+                            :class="{ mid: dragged.air }"
+                            :style="{ left: `${dragged.x}px` }"
+                        >
+                            {{ dragged.text }}
+                        </b>
+                    </div>
                     <TimelineDay
                         v-for="day in days"
                         :key="day.date"
@@ -584,35 +701,23 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                         :head-x="day.headX"
                         :draft="day.date === draftDate ? shownDraft : null"
                         :drop="day.date === dropPlace?.date ? dropPlace : null"
-                        :style="{ left: `${day.x}px` }"
+                        :along="together.plan.value?.days.find(({ date }) => date === day.date)?.clips ?? NONE"
+                        :style="day.place"
                     />
-                    <div v-if="headX !== null" class="ph" :class="{ no: !live }" :style="{ left: `${headX}px` }">
-                        <b class="num">{{ live ? `LIVE ${headTime}` : headTime }}</b>
-                    </div>
-                    <div v-if="hoverLine" class="hv" aria-hidden="true" :style="{ left: hoverLine.x }">
-                        <b class="num">{{ hoverLine.time }}</b>
-                    </div>
-                    <div v-if="markerLine" class="ml" :style="{ left: markerLine.x }">
-                        <b
-                            class="mk num"
-                            role="slider"
-                            tabindex="0"
-                            aria-label="Маркер: место для нового ролика"
-                            aria-valuemin="0"
-                            :aria-valuemax="broadcast.dayLength"
-                            :aria-valuenow="markerLine.seconds"
-                            :aria-valuetext="markerLine.label"
-                        >
-                            {{ markerLine.time }}
-                        </b>
-                        <i class="mk" />
-                    </div>
-                    <b v-if="dragged" class="at num" :class="{ mid: dragged.air }" :style="{ left: `${dragged.x}px` }">
-                        {{ dragged.text }}
-                    </b>
+                    <TimelineTracks
+                        :view="view"
+                        :drag="layerDrag"
+                        :together="together"
+                        :head-x="headX"
+                        @grab="grabByLayer"
+                    />
                 </div>
             </div>
-            <div v-if="trimming" class="edge" :style="{ '--x': `${trimming.x - view.scrollLeft.value}px` }">
+            <div
+                v-if="trimming"
+                class="edge"
+                :style="{ '--x': `calc(var(--names) + ${trimming.x - view.scrollLeft.value}px)` }"
+            >
                 <HoverFrame :file="trimming.file" :seconds="trimming.seconds" />
                 <b class="at num">{{ trimming.text }}</b>
             </div>
@@ -757,13 +862,17 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     }
     .lift {
         position: absolute;
-        left: 0;
+        left: var(--names);
         z-index: 30;
-        width: 100%;
+        width: calc(100% - var(--names));
         height: 100%;
         /* Длинный ролик не вылезает за края таймлайна, а вверх уходит свободно. */
         overflow-x: clip;
         pointer-events: none;
+    }
+    .lift .lane {
+        top: var(--ruler);
+        bottom: auto;
     }
     .lift.out .clip {
         opacity: 0.45;

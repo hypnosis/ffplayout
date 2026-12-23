@@ -1,0 +1,155 @@
+import { computed, ref, shallowRef } from 'vue'
+
+import { clockText, timer } from './format'
+import { type Layer, type LayerPlace, layerPoint, moveLayers, resizeLayer, roomAt, stretchTo } from './layers'
+import { useBroadcast } from './stores/broadcast'
+import { useLayers } from './stores/layers'
+import { usePultUi } from './stores/ui'
+import { TEXTS } from './texts'
+import { nearestRow, stageOf, xToTime } from './tracks'
+import { type DragPoint, useSpanDrag } from './useClipDrag'
+import type { useRibbon } from './useRibbon'
+
+export type LayerAction = 'move' | 'start' | 'end'
+
+/** Подпись у элемента, который тащат. */
+export interface DragLabel {
+    text: string
+    time: number
+    track: number
+}
+
+const NOTHING: ReadonlyMap<number, Layer> = new Map()
+
+/** Перетаскивание элементов по времени и слоям, их краёв и пустого места. До отпускания слои не меняются. */
+export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTMLElement[]) {
+    const broadcast = useBroadcast()
+    const layers = useLayers()
+    const ui = usePultUi()
+    const pointer = useSpanDrag(view)
+    /** Где сейчас элементы, которые тащат. */
+    const moved = shallowRef(NOTHING)
+    const action = ref<LayerAction | 'stretch' | null>(null)
+    const label = shallowRef<DragLabel | null>(null)
+    /** Место, которое протягивают. */
+    const place = shallowRef<Required<LayerPlace> | null>(null)
+    /** Слои, куда встанут элементы. */
+    const targets = computed(
+        () => new Set(action.value === 'move' ? [...moved.value.values()].map(({ track }) => track) : []),
+    )
+
+    const timeText = (time: number) => clockText(broadcast.dayStart + layerPoint(time).seconds)
+    /** Время под указателем на оси элементов. */
+    const timeAt = (clientX: number) => xToTime(view.timeAt(clientX) * view.pixels.value, view.ribbon.value)
+
+    function show(list: readonly Layer[]) {
+        moved.value = list.length ? new Map(list.map((layer) => [layer.id, layer])) : NOTHING
+    }
+
+    function finish() {
+        show([])
+        action.value = label.value = place.value = null
+    }
+
+    /** Почему элементы не тащат: замок, нет прав или уже поздно. */
+    function check(group: readonly Layer[], kind: LayerAction, silent: boolean): boolean {
+        const { limits } = layers
+        if (!limits) return false
+        const allowed = kind === 'end' ? ['now', 'future'] : ['future']
+        const stuck = group.map((layer) => stageOf(layer, limits.from)).find((stage) => !allowed.includes(stage))
+
+        // Палец по такому элементу прокручивает таймлайн, причина тут ни к чему.
+        if (silent && (stuck || layers.editHint)) return false
+        if (!layers.checkEdit()) return false
+        if (stuck) ui.say(stuck === 'past' ? TEXTS.past : TEXTS.onAir)
+        return !stuck
+    }
+
+    /** Берёт элемент за середину вместе с остальными выбранными или за край. */
+    function grab(event: PointerEvent, layer: Layer, kind: LayerAction, tap: () => void) {
+        const group = kind === 'move' ? layers.shown.filter(({ id }) => layers.selected.includes(id)) : [layer]
+        const from = layers.tracks.findIndex(({ id }) => id === layer.track)
+        let last: Layer[] | null = null
+
+        const next = ({ shift, clientY }: DragPoint) => {
+            const { shown, tracks, limits } = layers
+            if (!limits) return null
+            if (kind === 'move') {
+                const row = nearestRow(
+                    clientY,
+                    rows().map((element) => element.getBoundingClientRect()),
+                )
+
+                return moveLayers(group, { shift, rows: from - row }, shown, tracks, limits)
+            }
+            const edge = kind === 'start' ? layer.start : layer.start + layer.duration
+
+            return [resizeLayer(layer, kind, edge + shift, shown, limits)]
+        }
+
+        pointer.start(event, {
+            begin: () => {
+                if (!check(group, kind, event.pointerType === 'touch')) return false
+                action.value = kind
+                return true
+            },
+            move: (point) => {
+                last = next(point)
+                show(last ?? group)
+                const own = moved.value.get(layer.id)!
+
+                label.value = {
+                    text: kind === 'move' ? timeText(own.start) : timer(own.duration),
+                    time: kind === 'end' ? own.start + own.duration : own.start,
+                    track: own.track,
+                }
+            },
+            drop: () => {
+                finish()
+                if (last) layers.change(last)
+            },
+            cancel: finish,
+            tap,
+            rows: kind === 'move',
+        })
+    }
+
+    /** Протягивает пустое место слоя от `anchor`. Без него только ждёт простого нажатия. */
+    function stretch(
+        event: PointerEvent,
+        track: number,
+        anchor: number | null,
+        { done, tap }: { done: (place: LayerPlace) => void; tap: () => void },
+    ) {
+        const { limits } = layers
+        const room = anchor === null || !limits ? null : roomAt(layers.shown, track, anchor, limits)
+
+        pointer.start(event, {
+            begin: () => {
+                if (!layers.checkEdit() || !room) return false
+                action.value = 'stretch'
+                return true
+            },
+            move: ({ clientX }) => {
+                const span = stretchTo(anchor!, timeAt(clientX), room!)
+
+                place.value = { track, ...span }
+                label.value = {
+                    text: `${timeText(span.start)}–${timeText(span.end)}`,
+                    time: (span.start + span.end) / 2,
+                    track,
+                }
+            },
+            drop: () => {
+                const chosen = place.value
+
+                finish()
+                if (chosen) done(chosen)
+            },
+            cancel: finish,
+            tap,
+        })
+    }
+
+    return { moved, action, label, place, targets, show, timeAt, timeText, grab, stretch, cancel: pointer.cancel }
+}

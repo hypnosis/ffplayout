@@ -311,7 +311,7 @@ test('опустевшая дорожка остаётся под своим н�
 })
 
 test('отказ сервера написан по-русски', () => {
-    assert.match(refusalText(409, 'Manual layer limit exceeded (256)'), /нет места для слоёв/)
+    assert.match(refusalText(409, 'Manual layer limit exceeded (256)'), /нет места для элементов/)
     assert.match(refusalText(409, 'stream copy cannot render graphics'), /без перекодирования/)
     assert.doesNotMatch(refusalText(400, 'Invalid graphic settings'), /[a-z]/i)
 })

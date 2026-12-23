@@ -33,7 +33,7 @@ test('a day of 30-second clips is drawn as one strip and opens into clips when z
 
 test('a strip breaks at the clip on air and at the selected clip', () => {
     const day = Array.from({ length: 9 }, (_, index) => clip(index * 30, 30))
-    const blocks = toBlocks(segments(day, 270), 88, { nowIndex: 3, selected: day[6]!.id })
+    const blocks = toBlocks(segments(day, 270), 88, { nowIndex: 3, selected: [day[6]!.id] })
 
     assert.deepEqual(
         blocks.map(({ state, count }) => [state, count]),

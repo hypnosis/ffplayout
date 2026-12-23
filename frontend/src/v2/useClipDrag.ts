@@ -5,8 +5,103 @@ import type { Clip } from './types'
 
 /** Сдвиг в пикселях, после которого нажатие становится перетаскиванием. */
 const THRESHOLD = 4
-/** На сколько пикселей вверх увести ролик, чтобы убрать его. На высокой дорожке — на её высоту. */
-const OUT_MIN = 60
+
+export interface SpanDragView {
+    timeAt: (clientX: number) => number
+    edgeScroll: (clientX: number, onScroll: () => void, clientY?: number) => void
+    stopEdgeScroll: () => void
+}
+
+export interface DragPoint {
+    /** На сколько секунд увели указатель от места, где нажали. */
+    shift: number
+    clientX: number
+    clientY: number
+}
+
+export interface SpanDrag {
+    /** Спрашиваем, когда потянули, а не на простое нажатие. `false` — тащить нельзя. */
+    begin: () => boolean
+    move: (point: DragPoint) => void
+    drop: () => void
+    /** Перетаскивание отменили: Esc, замок или прокрутка пальцем. */
+    cancel: () => void
+    /** Нажали и отпустили, не потянув. */
+    tap: () => void
+    /** Тащат и по слоям: у верхнего и нижнего края они прокручиваются. */
+    rows?: boolean
+    /** Сейчас лента у края не едет. */
+    still?: () => boolean
+}
+
+/** Указатель при перетаскивании отрезка времени: ролика, элемента или пустого места на слое. */
+export function useSpanDrag(view: SpanDragView) {
+    let stop: ((done: boolean) => void) | undefined
+
+    function start(event: PointerEvent, drag: SpanDrag) {
+        stop?.(false)
+        const { clientX, clientY, pointerId } = event
+        const grabbed = view.timeAt(clientX)
+        const listeners = new AbortController()
+        const { signal } = listeners
+        let moving = false
+        let lastX = clientX
+        let lastY = clientY
+
+        stop = (done) => {
+            stop = undefined
+            listeners.abort()
+            view.stopEdgeScroll()
+            if (moving) (done ? drag.drop : drag.cancel)()
+            else if (done) drag.tap()
+        }
+        const update = () => drag.move({ shift: view.timeAt(lastX) - grabbed, clientX: lastX, clientY: lastY })
+        const ours = (handler: (move: PointerEvent) => void) => (move: PointerEvent) => {
+            if (move.pointerId === pointerId) handler(move)
+        }
+
+        window.addEventListener(
+            'pointermove',
+            ours((move) => {
+                if (!moving && Math.hypot(move.clientX - clientX, move.clientY - clientY) < THRESHOLD) return
+                if (!moving && !drag.begin()) return stop?.(false)
+                moving = true
+                lastX = move.clientX
+                lastY = move.clientY
+                update()
+                if (drag.still?.()) view.stopEdgeScroll()
+                else view.edgeScroll(lastX, update, drag.rows ? lastY : undefined)
+            }),
+            { signal },
+        )
+        window.addEventListener(
+            'pointerup',
+            ours(() => stop?.(true)),
+            { signal },
+        )
+        window.addEventListener(
+            'pointercancel',
+            ours(() => stop?.(false)),
+            { signal },
+        )
+        // Раньше остальных: этот Esc отменяет только перетаскивание, выбор и карточка остаются.
+        window.addEventListener(
+            'keydown',
+            (key) => {
+                if (key.key !== 'Escape' || !moving) return
+                key.preventDefault()
+                key.stopPropagation()
+                stop?.(false)
+            },
+            { signal, capture: true },
+        )
+    }
+
+    const cancel = () => stop?.(false)
+
+    onBeforeUnmount(cancel)
+    return { start, cancel }
+}
 
 /** Что будет с эфиром: перемотка ролика, старт с начала или с середины. */
 export type AirMove = 'seek' | 'start' | 'middle'
@@ -20,104 +115,60 @@ export interface ClipDraft {
     at?: number
     /** Клип тащат по эфиру: отпустят — эфир изменится. */
     air?: AirMove
-    /** На сколько пикселей клип подняли над дорожкой. Нет — поднимать нельзя: тянут край или ведут пальцем. */
+    /** На сколько пикселей клип подняли над дорожкой. Нет — поднимать нельзя: тянут край, элемент рядом или ведут пальцем. */
     lift?: number
-    /** Клип утащили вверх, отпустят — уберём. Здесь указатель в окне. */
+    /** Клип вынесли выше таймлайна, отпустят — спросим об удалении. Здесь указатель в окне. */
     out?: { x: number; y: number }
 }
 
 export type ClipAction = 'move' | 'resize' | 'trimStart' | 'trimEnd'
 
 export interface ClipDragOptions {
-    /** Можно ли сдвинуть клип. Спрашиваем, когда его потянули, а не на простое нажатие. */
-    allowed: (clip: Clip) => boolean
+    /** Можно ли сдвинуть клип. */
+    allowed: (clip: Clip, action: ClipAction) => boolean
     /** Каким станет клип, если отпустить его, сдвинув на `shift` секунд. */
     move: (clip: Clip, shift: number) => ClipDraft
     resize: (clip: Clip, shift: number) => ClipDraft
     trimStart: (clip: Clip, shift: number) => ClipDraft
     trimEnd: (clip: Clip, shift: number) => ClipDraft
     drop: (draft: ClipDraft, action: ClipAction) => void
-    /** Нажали и отпустили, не потянув. */
-    tap: (clientX: number) => void
-    timeAt: (clientX: number) => number
-    edgeScroll: (clientX: number, onScroll: () => void) => void
-    stopEdgeScroll: () => void
+    /** Указатель там, куда ролик выносят, чтобы удалить. */
+    isOut: (clientY: number) => boolean
 }
 
 /** Перетаскивание клипа по таймлайну, обрезка его краёв и растягивание прямого эфира. До отпускания расписание не меняется. */
-export function useClipDrag(options: ClipDragOptions) {
+export function useClipDrag(view: SpanDragView, options: ClipDragOptions) {
     const draft = ref<ClipDraft | null>(null)
-    let listeners: AbortController | undefined
+    const pointer = useSpanDrag(view)
 
-    function finish(action?: ClipAction) {
-        const result = draft.value
-
-        listeners?.abort()
-        listeners = undefined
-        options.stopEdgeScroll()
-        draft.value = null
-        if (result && action) options.drop(result, action)
-    }
-
-    function start(event: PointerEvent, clip: Clip, action: ClipAction) {
-        finish()
-        const { clientX, clientY, pointerId, pointerType } = event
-        const outShift = Math.max(
-            OUT_MIN,
-            (event.target as HTMLElement).closest<HTMLElement>('.clip')?.offsetHeight ?? 0,
-        )
-        const grabbed = options.timeAt(clientX)
+    /** `lifted: false` — клип едет вместе с элементом, за который взялись, и над полосой не поднимается. */
+    function start(event: PointerEvent, clip: Clip, action: ClipAction, tap: () => void, { lifted = true } = {}) {
+        const { clientY, pointerType } = event
         // Пальцем вверх прокручивают страницу, поэтому касанием не поднимаем и не убираем.
-        const liftable = action === 'move' && pointerType !== 'touch'
-        let lastX = clientX
-        let lastY = clientY
+        const liftable = lifted && action === 'move' && pointerType !== 'touch'
 
-        listeners = new AbortController()
-        const { signal } = listeners
-        const update = () => {
-            const next = options[action](clip, options.timeAt(lastX) - grabbed)
+        pointer.start(event, {
+            begin: () => options.allowed(clip, action),
+            move: (point) => {
+                const next = options[action](clip, point.shift)
 
-            if (liftable) {
-                next.lift = Math.max(0, clientY - lastY)
-                if (next.lift >= outShift) next.out = { x: lastX, y: lastY }
-            }
-            draft.value = next
-        }
-        const ours = (handler: (move: PointerEvent) => void) => (move: PointerEvent) => {
-            if (move.pointerId === pointerId) handler(move)
-        }
+                if (liftable) {
+                    next.lift = Math.max(0, clientY - point.clientY)
+                    if (options.isOut(point.clientY)) next.out = { x: point.clientX, y: point.clientY }
+                }
+                draft.value = next
+            },
+            drop: () => {
+                const result = draft.value
 
-        window.addEventListener(
-            'pointermove',
-            ours((move) => {
-                if (!draft.value && Math.hypot(move.clientX - clientX, move.clientY - clientY) < THRESHOLD) return
-                if (!draft.value && !options.allowed(clip)) return finish()
-                lastX = move.clientX
-                lastY = move.clientY
-                update()
-                if (draft.value?.out) options.stopEdgeScroll()
-                else options.edgeScroll(lastX, update)
-            }),
-            { signal },
-        )
-        window.addEventListener(
-            'pointerup',
-            ours(() => {
-                const tapped = !draft.value
-
-                finish(action)
-                if (tapped) options.tap(clientX)
-            }),
-            { signal },
-        )
-        window.addEventListener(
-            'pointercancel',
-            ours(() => finish()),
-            { signal },
-        )
-        window.addEventListener('keydown', (key) => key.key === 'Escape' && finish(), { signal })
+                draft.value = null
+                if (result) options.drop(result, action)
+            },
+            cancel: () => (draft.value = null),
+            tap,
+            still: () => draft.value?.out !== undefined,
+        })
     }
 
-    onBeforeUnmount(() => finish())
-    return { draft, start, cancel: () => finish() }
+    return { draft, start, cancel: pointer.cancel }
 }

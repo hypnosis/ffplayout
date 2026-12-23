@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 
 import { useConfig } from '@/stores/config'
 import * as api from '../api'
-import { clockText, dayName, hoursMinutes, lengthText, shiftDay, timer } from '../format'
+import { clipCount, clockText, dayName, hoursMinutes, lengthText, shiftDay, timer } from '../format'
 import { createDrafts, type Draft, mergeDraft, missedClips, reviveDraft, type SaveProblem } from '../drafts'
 import { cardTime, createFiller, followGaps, shortestLoop, splitByRepeats } from '../gapFiller'
 import { airRange, changedIds, placeOnAir, type Range, seekStart, startOnAir } from '../onAir'
@@ -105,6 +105,8 @@ export const useSchedule = defineStore('pult-schedule', {
         /** День выбранного ролика или заставки. Показанный день может быть уже другим. */
         selectedDate: null as string | null,
         selectedClip: null as string | null,
+        /** Ролики, выбранные вместе с `selectedClip`. */
+        alsoSelected: [] as string[],
         /** Начало выбранного промежутка с заставкой. Действует, пока не выбран ролик. */
         selectedGap: null as number | null,
         /** Сколько раз пробовали править при закрытом замке. На каждую попытку таймлайн подсвечивает замок. */
@@ -134,6 +136,12 @@ export const useSchedule = defineStore('pult-schedule', {
         },
         clip(): Clip | null {
             return this.days[this.selectedDate ?? '']?.clips.find((clip) => clip.id === this.selectedClip) ?? null
+        },
+        /** Все выбранные ролики. */
+        selectedClips(): string[] {
+            const known = new Set(Object.values(this.days).flatMap(({ clips }) => clips.map(({ id }) => id)))
+
+            return [this.selectedClip ?? '', ...this.alsoSelected].filter((id) => known.has(id))
         },
         /** Выбранная заставка. */
         gap(): Segment | null {
@@ -385,9 +393,20 @@ export const useSchedule = defineStore('pult-schedule', {
             this.selectedClip = id
             this.selectedDate = id === null ? null : this.dateOf(id)
             this.selectedGap = null
+            this.alsoSelected = []
+        },
+        /** Добавляет ролик к выбранным или убирает из них. */
+        toggleClip(id: string) {
+            const { selectedClips } = this
+            const [first, ...others] = selectedClips.includes(id)
+                ? selectedClips.filter((item) => item !== id)
+                : [id, ...selectedClips]
+
+            this.selectClip(first ?? null)
+            this.alsoSelected = others
         },
         selectGap(start: number, date: string) {
-            this.selectedClip = null
+            this.selectClip(null)
             this.selectedDate = date
             this.selectedGap = start
         },
@@ -678,44 +697,73 @@ export const useSchedule = defineStore('pult-schedule', {
             void this.followSchedule(date)
         },
 
-        /** Удаляет ролик после вопроса. `false` — не удалён, причину уже показали. */
-        async remove(id: string): Promise<boolean> {
+        /** Удаляет ролики после вопроса. `false` — не удалены, причину уже показали. */
+        async remove(...ids: string[]): Promise<boolean> {
             const ui = usePultUi()
-            const date = this.dateOf(id)
-            const find = () => this.clipsOf(date).find((item) => item.id === id)
-            const isAired = (item: Clip) => this.lockReason(item, date) === TEXTS.onAir
-            let clip = find()
-            if (!clip || !this.checkRemove(clip, date)) return false
-            const aired = isAired(clip)
-            const title = `Удалить «${clip.name}»?`
-            const text = aired ? `Сейчас в эфире. ${this.afterRemoval(clip, date)}` : undefined
+            const find = () =>
+                ids.flatMap((id) => {
+                    const date = this.dateOf(id)
+
+                    return this.clipsOf(date).flatMap((clip) => (clip.id === id ? [{ clip, date }] : []))
+                })
+            const canRemove = (list: ReturnType<typeof find>) =>
+                list.every(({ clip, date }) => this.checkRemove(clip, date))
+            const airedOf = (list: ReturnType<typeof find>) =>
+                list.find(({ clip, date }) => this.lockReason(clip, date) === TEXTS.onAir)
+            const targets = find()
+            const [first] = targets
+            if (!first || !canRemove(targets)) return false
+            const aired = airedOf(targets)
+            const many = targets.length > 1
+            const title = many ? `Удалить ${clipCount(targets.length)}?` : `Удалить «${first.clip.name}»?`
+            const subject = many ? `«${aired?.clip.name}» сейчас в эфире.` : 'Сейчас в эфире.'
+            const text = aired ? `${subject} ${this.afterRemoval(aired.clip, aired.date, ids)}` : undefined
 
             if (!(await ui.ask({ title, text, yes: TEXTS.remove, danger: true }))) return false
             // Пока спрашивали, ролик мог начаться или кончиться, а расписание — измениться.
-            clip = find()
-            if (!clip) ui.say(CHANGED)
-            if (!clip || !this.checkRemove(clip, date)) return false
-            if (isAired(clip) !== aired) {
+            const left = find()
+            const same = left.length === targets.length
+            if (!same) ui.say(CHANGED)
+            if (!same || !canRemove(left)) return false
+            if (airedOf(left)?.clip.id !== aired?.clip.id) {
                 ui.say(CHANGED)
                 return false
             }
-            const rest = this.clipsOf(date).filter((item) => item.id !== id)
+            const dates = [...new Set(left.map(({ date }) => date))]
 
-            if (aired) this.changeAir(rest, date, 'remove')
-            else this.change(rest, date)
+            useHistory().group(() => {
+                for (const date of dates) {
+                    const rest = this.clipsOf(date).filter(({ id }) => !ids.includes(id))
+
+                    if (aired?.date === date) this.changeAir(rest, date, 'remove')
+                    else this.change(rest, date)
+                }
+            })
             this.selectClip(null)
-            useHistory().offer('Ролик удалён')
+            this.offerRemoved(targets.length, dates.length)
             return true
         },
-        /** Что пойдёт в эфир, если убрать из него ролик. */
-        afterRemoval(clip: Clip, date: string) {
+        /** Каждый день отменяется своим шагом, а «Вернуть» возвращает ролики всех `days` дней. */
+        offerRemoved(count: number, days: number) {
+            const run = async () => {
+                for (let left = days; left > 0; left--) await useHistory().undo()
+            }
+
+            usePultUi().offer(count > 1 ? `Удалено: ${clipCount(count)}` : 'Ролик удалён', {
+                label: 'Вернуть',
+                run: () => void run(),
+            })
+        },
+        /** Что пойдёт в эфир, если убрать из него ролик, а с ним и остальные `ids`. */
+        afterRemoval(clip: Clip, date: string, ids: string[] = []) {
             const { plannedPosition, dayLength, airDays } = useBroadcast()
+            const clips = this.clipsOf(date).filter(({ id }) => id === clip.id || !ids.includes(id))
             // Чтобы сервер бросил ролик, эфир возвращают к расписанию, и сдвиг пропадает.
-            const { segment, end } = afterRemoval(
-                { clips: this.clipsOf(date), fillers: this.fillersOf(date) },
-                clip.id,
-                { position: plannedPosition ?? 0, days: airDays, length: dayLength },
-            )
+            const { segment, end } = afterRemoval({ clips, fillers: this.fillersOf(date) }, clip.id, {
+                position: plannedPosition ?? 0,
+                days: airDays,
+                length: dayLength,
+            })
 
             if (segment && segment.kind !== 'filler' && !isReservation(segment)) return `Пойдёт «${segment.name}».`
             if (end === null) return 'Пойдёт заставка.'

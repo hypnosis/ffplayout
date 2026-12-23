@@ -810,13 +810,22 @@
     .li button:hover {
         background: #555;
     }
+    /* Размеры таймлайна, `--names`, `--ruler` и `--foot` читает и useTimelineView. `--count` слоёв и видимую
+     * высоту `--seen` задаёт TimelinePanel. */
     .scw {
+        --names: 88px;
+        --ruler: 40px;
+        --row: 44px;
+        --air: 126px;
+        --foot: 24px;
+        --full: calc(var(--ruler) + var(--row) * var(--count) + var(--air) + var(--foot));
+        --view: min(var(--full), var(--seen));
         position: relative;
     }
     .nowb {
         position: absolute;
         top: 5px;
-        left: 8px;
+        left: calc(var(--names) + 8px);
         z-index: 9;
         height: 23px;
         padding: 0 9px;
@@ -840,16 +849,45 @@
         background: #a8a8a8;
         color: #111;
     }
+    .many .nowb.r {
+        right: 22px;
+    }
+    /* Отступы прокрутки: выбранное с клавиатуры не прячется под названиями, шкалой и временем маркера. */
     .sc {
-        overflow-x: auto;
-        overflow-y: hidden;
+        overflow: auto hidden;
+        isolation: isolate;
+        scroll-padding: var(--ruler) 0 var(--foot) var(--names);
         background: var(--bg);
-        height: 206px;
+        height: min(252px, var(--full) + 16px);
         scrollbar-color: #666 transparent;
+    }
+    .many .sc {
+        overflow-y: auto;
+        overscroll-behavior: contain;
     }
     .tk {
         position: relative;
-        height: 190px;
+        width: calc(var(--names) + var(--length));
+        height: var(--full);
+    }
+    .tk > .day,
+    .tk > .over {
+        margin-left: var(--names);
+    }
+    .over {
+        position: sticky;
+        top: 0;
+        z-index: 12;
+        height: var(--view);
+        margin-bottom: calc(-1 * var(--view));
+        pointer-events: none;
+    }
+    .many .over::before {
+        content: '';
+        position: absolute;
+        inset: auto 0 0;
+        height: var(--foot);
+        background: var(--bg);
     }
     .tick {
         position: absolute;
@@ -867,8 +905,8 @@
         position: absolute;
         left: 0;
         right: 0;
-        top: 40px;
-        height: 126px;
+        bottom: var(--foot);
+        height: var(--air);
     }
     .clip {
         position: absolute;
@@ -1244,6 +1282,354 @@
     @container (max-width:720px) {
         .foot .sys {
             margin-left: 0;
+        }
+    }
+
+    /* карточка слоя: поверх правой колонки, плеер остаётся виден */
+    .app > .side,
+    .app > .lcard {
+        grid-row: 2;
+        grid-column: -2;
+    }
+    .lcard {
+        z-index: 20;
+        align-self: start;
+        display: grid;
+        gap: 8px;
+        margin: 4px;
+        padding: 8px;
+        border: 1px solid #6a6a6a;
+        border-radius: 10px;
+        background: #3a3a3a;
+        box-shadow: 0 12px 34px #000c;
+        outline: none;
+        .pbtn {
+            min-height: 44px;
+            padding: 0 12px;
+        }
+        .pbtn:not(.blue) {
+            background: #555;
+        }
+        .pbtn:not(.blue):hover:not(:disabled) {
+            background: #666;
+        }
+        .kinds {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 3px;
+            padding: 3px;
+            border-radius: 8px;
+            background: #222;
+        }
+        .kinds button {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 7px;
+            min-height: 36px;
+            padding: 0 4px;
+            border-radius: 6px;
+            font-size: 14px;
+        }
+        .kinds button:hover,
+        .shapes button:hover {
+            background: #4a4a4a;
+        }
+        .kinds button[aria-pressed='true'] {
+            background: #5a5a5a;
+        }
+        .kinds svg,
+        .shapes svg {
+            flex: none;
+            width: 19px;
+            height: 19px;
+            fill: currentColor;
+        }
+        .frame {
+            position: relative;
+            overflow: hidden;
+            border-radius: 4px;
+            background: #5a5a5a;
+            touch-action: none;
+        }
+        .frame > .still {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+        }
+        .frame > .strip {
+            object-fit: contain;
+        }
+        /* Время ролика здесь лишнее: на кадре подписано время эфира. */
+        .skim .num {
+            display: none;
+        }
+        .frame > .img {
+            position: absolute;
+            pointer-events: none;
+        }
+        .held {
+            position: absolute;
+            outline: 2px solid var(--sel);
+            outline-offset: 1px;
+            cursor: grab;
+        }
+        /* Тонкую полоску иначе не поймать. */
+        .held::after {
+            content: '';
+            position: absolute;
+            inset: -8px;
+        }
+        .held:active {
+            cursor: grabbing;
+        }
+        .corner {
+            position: absolute;
+            width: 22px;
+            height: 22px;
+            margin: -11px;
+            border: 3px solid #1d1700;
+            border-radius: 50%;
+            background: var(--sel);
+            cursor: nwse-resize;
+        }
+        .corner::after,
+        .tip::after {
+            content: '';
+            position: absolute;
+            inset: -14px;
+            border-radius: 50%;
+        }
+        .grip-line {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+        }
+        .grip-line line {
+            stroke: transparent;
+            pointer-events: stroke;
+            cursor: grab;
+        }
+        .tip {
+            position: absolute;
+            width: 16px;
+            height: 16px;
+            margin: -8px;
+            border-radius: 50%;
+            background: #fff;
+            box-shadow: 0 0 0 2px #1d1700;
+            cursor: move;
+        }
+        .tip[aria-pressed='true'] {
+            background: var(--sel);
+            box-shadow:
+                0 0 0 2px #1d1700,
+                0 0 0 5px var(--sel);
+        }
+        .when {
+            position: absolute;
+            left: 10px;
+            top: 10px;
+            padding: 2px 10px;
+            border-radius: 5px;
+            background: var(--sel);
+            color: #1d1700;
+            font-size: 14px;
+            pointer-events: none;
+        }
+        .miss {
+            position: absolute;
+            inset: auto 0 0;
+            margin: 0;
+            padding: 6px 10px;
+            background: #000b;
+            color: #ff9d9d;
+            font-size: 14px;
+            pointer-events: none;
+        }
+        .words {
+            width: 100%;
+            min-height: 44px;
+            padding: 0 10px;
+            border: 1px solid #888;
+            border-radius: 6px;
+            background: #1a1a1a;
+            font-size: 16px;
+            user-select: text;
+        }
+        .row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        .row.last {
+            flex-wrap: wrap;
+            gap: 6px 2px;
+        }
+        .file {
+            flex: 1;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .shapes {
+            gap: 0;
+        }
+        .shapes button {
+            display: grid;
+            place-items: center;
+            width: 44px;
+            height: 44px;
+            border-radius: 7px;
+        }
+        .shapes button[aria-pressed='true'] {
+            outline: 2px solid var(--sel);
+            outline-offset: -2px;
+        }
+        .end {
+            flex: none;
+            min-width: 54px;
+            font-size: 14px;
+        }
+        .tips {
+            display: flex;
+            flex: none;
+            padding: 2px;
+            border-radius: 7px;
+            background: #222;
+        }
+        .tips button {
+            display: grid;
+            place-items: center;
+            width: 36px;
+            height: 36px;
+            border-radius: 5px;
+        }
+        .tips button[aria-pressed='true'] {
+            background: #5a5a5a;
+        }
+        .tips svg {
+            width: 22px;
+            height: 22px;
+            fill: currentColor;
+        }
+        .tips .stem {
+            stroke: currentColor;
+            stroke-width: 2.4;
+        }
+        .tips .flip {
+            transform: scaleX(-1);
+        }
+        input[type='range'] {
+            flex: 1;
+            width: 0;
+            min-width: 60px;
+            min-height: 36px;
+            margin: 0;
+            accent-color: var(--sel);
+        }
+        .colors {
+            display: flex;
+        }
+        .colors button {
+            display: grid;
+            place-items: center;
+            width: 32px;
+            height: 44px;
+        }
+        .colors i {
+            width: 26px;
+            height: 26px;
+            border: 2px solid #0008;
+            border-radius: 50%;
+        }
+        .colors button[aria-pressed='true'] i {
+            box-shadow: 0 0 0 3px var(--sel);
+        }
+        .bin {
+            display: grid;
+            place-items: center;
+            width: 40px;
+            height: 44px;
+            border-radius: 7px;
+        }
+        .bin:hover {
+            background: #b3202c;
+        }
+        .bin svg {
+            width: 17px;
+            height: 17px;
+            fill: #fff;
+        }
+        .done {
+            display: flex;
+            flex: 1 0 auto;
+            justify-content: flex-end;
+            gap: 6px;
+        }
+        .head {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .head .pbtn {
+            padding: 0 9px;
+        }
+        .head h2 {
+            flex: 1;
+            margin: 0;
+            font-size: 17px;
+        }
+        .pick .mlist {
+            height: 196px;
+        }
+        .bad,
+        .up {
+            margin: 0;
+            overflow-wrap: anywhere;
+        }
+        .bad {
+            color: #ff9d9d;
+        }
+        .up {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .up span {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .up progress {
+            flex: 1 1 60px;
+            min-width: 60px;
+            accent-color: var(--sel);
+        }
+        .up .again {
+            min-height: 32px;
+            text-decoration: underline;
+            text-underline-offset: 2px;
+        }
+    }
+    /* На телефоне карточка встаёт под плеером. */
+    @container (max-width:960px) {
+        .app > .side,
+        .app > .lcard {
+            grid-area: auto;
+        }
+        .lcard .colors button {
+            width: 44px;
+        }
+        .lcard .done {
+            flex-basis: 100%;
+        }
+        .lcard .done .pbtn {
+            flex: 1;
         }
     }
 

@@ -290,9 +290,9 @@ export function keepEmptied(kept: Track[], tracks: readonly Track[], layers: rea
 
 /** Почему сервер отказал. Его собственный текст английский. */
 export function refusalText(status: number, message: string) {
-    if (/limit/i.test(message)) return 'на сервере больше нет места для слоёв'
+    if (/limit/i.test(message)) return 'на сервере больше нет места для элементов'
     if (/stream copy/i.test(message)) return 'эфир идёт без перекодирования, слои показать нельзя'
-    return status === 404 ? 'картинки слоя нет на сервере' : 'сервер не принял слой'
+    return status === 404 ? 'картинки элемента нет на сервере' : 'сервер не принял элемент'
 }
 
 // Отмена

@@ -34,16 +34,18 @@ export function useMarker(view: ReturnType<typeof useRibbon>, scroller: Ref<HTML
     }
 
     /** Полоса прокрутки тоже принадлежит таймлайну, но нажимают на неё не ради маркера. */
-    function onScrollbar({ clientY }: MouseEvent) {
-        const element = scroller.value!
+    function onScrollbar({ clientX, clientY }: MouseEvent) {
+        const { clientWidth, clientHeight } = scroller.value!
+        const { left, top } = scroller.value!.getBoundingClientRect()
 
-        return clientY >= element.getBoundingClientRect().top + element.clientHeight
+        return clientY >= top + clientHeight || clientX >= left + clientWidth
     }
 
     function follow(event: PointerEvent) {
         const free = event.pointerType !== 'touch' && !event.buttons && !onScrollbar(event)
 
-        pointer.value = free && !(event.target as HTMLElement).closest('.mk, button') ? event.clientX : null
+        pointer.value =
+            free && !(event.target as HTMLElement).closest('.mk, button, .rows, .corner') ? event.clientX : null
     }
 
     function finish() {
@@ -62,8 +64,7 @@ export function useMarker(view: ReturnType<typeof useRibbon>, scroller: Ref<HTML
 
         if (!onHandle) set(clientX)
         // Взяли не за середину — маркер не прыгает под указатель.
-        const box = scroller.value!.getBoundingClientRect()
-        const offset = onHandle && before ? clientX - (box.left + view.xOf(before) - view.scrollLeft.value) : 0
+        const offset = onHandle && before ? clientX - (view.viewLeft() + view.xOf(before) - view.scrollLeft.value) : 0
         const update = () => set(lastX - offset)
 
         held.value = true

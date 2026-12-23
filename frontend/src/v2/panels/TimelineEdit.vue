@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { useConfig } from '@/stores/config'
 import { parseTimer, timer } from '../format'
-import PultIcon from '../PultIcon.vue'
+import RemoveButton from '../RemoveButton.vue'
 import { type ClipEdge, DAY_SECONDS, isReservation } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
 import { useSchedule } from '../stores/schedule'
@@ -163,16 +163,13 @@ onBeforeUnmount(apply)
             мин
         </label>
         <span class="del">
-            <button
-                type="button"
+            <RemoveButton
                 class="ic"
-                aria-label="Убрать ролик"
-                :title="removeHint ?? 'Убрать ролик'"
+                :name="clip.name"
+                :hint="removeHint"
                 :disabled="removeHint !== undefined"
                 @click="schedule.remove(id)"
-            >
-                <PultIcon name="trash" />
-            </button>
+            />
             <span v-if="lockReason">{{ lockReason }}</span>
         </span>
     </div>

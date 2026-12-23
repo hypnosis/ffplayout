@@ -88,8 +88,8 @@ export interface Block {
 export interface BlockOptions {
     /** Номер отрезка, где сейчас эфир. Всё до него прошло. */
     nowIndex: number
-    /** Этот клип рисуем отдельно при любой ширине. */
-    selected?: string | null
+    /** Эти клипы рисуем отдельно при любой ширине. */
+    selected?: readonly string[]
 }
 
 export function clipId(segment: Segment | Clip) {
@@ -97,7 +97,7 @@ export function clipId(segment: Segment | Clip) {
 }
 
 export function toBlocks(list: readonly (Segment | Clip)[], scale: number, options: BlockOptions): Block[] {
-    const { nowIndex, selected } = options
+    const { nowIndex, selected = [] } = options
     const narrow = (MIN_CLIP_WIDTH / scale) * HOUR
     const blocks: Block[] = []
     let run: Block[] = []
@@ -125,7 +125,7 @@ export function toBlocks(list: readonly (Segment | Clip)[], scale: number, optio
         const state = index < nowIndex ? 'past' : index === nowIndex ? 'now' : 'future'
         const block: Block = { key: id || `filler-${start}`, segment, start, duration, state, count: 1 }
 
-        if (duration < narrow && (!id || id !== selected)) {
+        if (duration < narrow && !selected.includes(id)) {
             if (run.length && run[0]!.state !== state) flush()
             run.push(block)
         } else {
@@ -164,6 +164,15 @@ export function sliderToScale(value: number) {
 
 export function scaleToSlider(scale: number) {
     return (Math.log(scale / MIN_SCALE) / Math.log(MAX_SCALE / MIN_SCALE)) * 100
+}
+
+/** Как глубоко указатель зашёл в край отрезка шириной `edge`: от -1 у начала до 1 у конца, внутри 0. */
+export function edgeDepth(position: number, from: number, to: number, edge: number) {
+    const before = from + edge - position
+    const after = position - (to - edge)
+    const depth = Math.min(1, Math.max(before, after) / edge)
+
+    return depth > 0 ? Math.sign(after - before) * depth : 0
 }
 
 export function clampScale(scale: number) {

@@ -8,6 +8,7 @@ import { useAuth } from '@/stores/auth'
 import { useConfig } from '@/stores/config'
 import { shiftDay } from './format'
 import { chooseInterface } from './interfaceChoice'
+import LayerCard from './panels/LayerCard.vue'
 import MediaPanel from './panels/MediaPanel.vue'
 import NextPanel from './panels/NextPanel.vue'
 import OutputsPanel from './panels/OutputsPanel.vue'
@@ -117,7 +118,7 @@ useEventListener(window, ['dragover', 'drop'], (event: Event) => event.preventDe
 const atRisk = computed(() => schedule.atRisk || layers.atRisk)
 const lossText = computed(() => {
     if (!layers.atRisk) return 'Расписание не сохранено.'
-    return schedule.atRisk ? 'Расписание и слои не сохранены.' : 'Слои не сохранены.'
+    return schedule.atRisk ? 'Расписание и элементы не сохранены.' : 'Элементы не сохранены.'
 })
 
 useEventListener(window, 'beforeunload', (event: BeforeUnloadEvent) => {
@@ -188,6 +189,7 @@ onBeforeUnmount(() => {
                 </div>
                 <MediaPanel v-show="ui.mediaOpen" />
                 <ScreenPanel />
+                <LayerCard v-if="layers.card || layers.picker" />
                 <div class="side">
                     <TransportPanel />
                     <NextPanel />

@@ -90,7 +90,7 @@ export const useHistory = defineStore('pult-history', {
                 if (day && !schedule.canRevert(day, onAir)) return AIRED
                 const reason = above && layers.revertProblem(above)
 
-                return reason === 'aired' ? AIRED : reason === 'busy' ? 'место на дорожке занято' : ''
+                return reason === 'aired' ? AIRED : reason === 'busy' ? 'место на слое занято' : ''
             }
             if (!canEdit()) return
             let onAir = airOf()
