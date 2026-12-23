@@ -1,5 +1,6 @@
+import { renamePicture } from './layerSync.ts'
 import type { Layer } from './layers.ts'
-import { byStart, MIN_CLIP_SECONDS, nextId, resizeLive } from './schedule.ts'
+import { byStart, isInside, MIN_CLIP_SECONDS, nextId, resizeLive } from './schedule.ts'
 import type { Clip } from './types.ts'
 
 const EPSILON = 0.001
@@ -69,6 +70,14 @@ export function createCuts(open: () => Storage = () => localStorage) {
         }
     }
 
+    const write = (channel: number, cuts: [string, Whole][]) => {
+        try {
+            open().setItem(keyOf(channel), JSON.stringify(Object.fromEntries(cuts)))
+        } catch {
+            // Хранилище закрыто: ролик повторится до места, где его оборвали.
+        }
+    }
+
     return {
         find(channel: number, date: string, clip: Clip): Whole | undefined {
             return read(channel)[cutKey(date, clip)]
@@ -77,13 +86,20 @@ export function createCuts(open: () => Storage = () => localStorage) {
             const key = cutKey(date, clip)
             const others = Object.entries(read(channel)).filter(([item]) => item !== key)
 
-            try {
-                const kept = [...others.slice(1 - KEEP_CUTS), [key, whole]]
+            write(channel, [...others.slice(1 - KEEP_CUTS), [key, whole]])
+        },
+        /** Меняет путь файла или папки у роликов и картинок. */
+        rename(channel: number, from: string, to: string) {
+            const cuts = Object.entries(read(channel)).map(([key, whole]): [string, Whole] => {
+                const [date, ...rest] = key.split('|')
+                const source = rest.slice(0, -3).join('|')
+                const path = isInside(source, from) ? to + source.slice(from.length) : source
+                const layers = whole.layers.map((layer) => renamePicture(layer, from, to))
 
-                open().setItem(keyOf(channel), JSON.stringify(Object.fromEntries(kept)))
-            } catch {
-                // Хранилище закрыто: ролик повторится до места, где его оборвали.
-            }
+                return [[date, path, ...rest.slice(-3)].join('|'), { ...whole, layers }]
+            })
+
+            if (cuts.length) write(channel, cuts)
         },
     }
 }

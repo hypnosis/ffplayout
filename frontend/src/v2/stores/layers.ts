@@ -844,6 +844,10 @@ export const useLayers = defineStore('pult-layers', {
             this.commit(this.carried(next))
             this.selected = this.selected.filter((id) => this.shown.some((layer) => layer.id === id))
         },
+        /** Элемент открытой карточки сейчас уберут: сохраняет её правки отдельным шагом, чтобы отмена вернула и их. */
+        keepDropped(next: readonly Layer[]) {
+            if (this.card && !next.some(({ id }) => id === this.card!.layer.id)) this.keepCard()
+        },
         /** День записан: элементы, которые его ждали, можно отправлять. */
         release() {
             this.keepDraft()

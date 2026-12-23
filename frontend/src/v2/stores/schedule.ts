@@ -18,7 +18,7 @@ import {
     type Whole,
 } from '../jump'
 import { type Layer, layerPoint, layerTime, layerTitle, type TimeLimits } from '../layers'
-import { joinChanges, type LayersStep, newLayerIds } from '../layerSync'
+import { joinChanges, type LayersStep, newLayerIds, renamePicture } from '../layerSync'
 import { airRange, changedIds, placeOnAir, type Range, seekStart, startOnAir } from '../onAir'
 import {
     afterRemoval,
@@ -692,7 +692,6 @@ export const useSchedule = defineStore('pult-schedule', {
             this.changeAir(
                 this.clipsOf(date).map((item) => (item.id === id ? next : item)),
                 date,
-                'trim',
             )
         },
 
@@ -790,9 +789,10 @@ export const useSchedule = defineStore('pult-schedule', {
             usePultUi().say(this.airHint ?? (shifted ? SHIFTED : CHANGED))
         },
 
-        /** Правка того, что в эфире: сервер берёт её сразу, с перерывом в доли секунды. */
-        changeAir(clips: Clip[], date: string, action: 'trim' | 'remove') {
-            const next = [{ date, clips, air: { action, ids: changedIds(this.clipsOf(date), clips) } }]
+        /** Обрезает ролик в эфире: сервер берёт правку сразу, с перерывом в доли секунды. */
+        changeAir(clips: Clip[], date: string) {
+            const air = { action: 'trim' as const, ids: changedIds(this.clipsOf(date), clips) }
+            const next = [{ date, clips, air }]
 
             if (this.changeDays(next, this.followed(next))) void this.followSchedule(date)
         },
@@ -816,6 +816,7 @@ export const useSchedule = defineStore('pult-schedule', {
 
             const { clips, fillers, saved } = day
 
+            if (layers) useLayers().keepDropped(layers)
             day.trial = { clips, fillers, saved, history: useHistory().mark() }
             if (!this.changeDays([next], layers)) {
                 day.trial = null
@@ -952,11 +953,11 @@ export const useSchedule = defineStore('pult-schedule', {
             const names = new Map(above.tracks.map(({ id, name }) => [id, name]))
             const copies = above.blockHint
                 ? []
-                : copiesOver(
-                      (whole?.layers ?? []).filter(({ track }) => names.has(track)),
-                      slot,
-                      newLayerIds(),
-                  ).map((layer) => ({ ...layer, name: names.get(layer.track)! }))
+                : copiesOver(whole?.layers ?? [], slot, newLayerIds()).map((layer) => ({
+                      ...layer,
+                      // Слой с тех пор могли удалить: с копией он появится снова.
+                      name: names.get(layer.track) ?? layer.name,
+                  }))
             const broken = clips.find((clip) => clip.start < start && clip.start + clip.duration > start)
             const rest = broken && next.find(({ id }) => id === broken.id)
             const brokenWhole = broken && this.wholeOf(broken, date)
@@ -1003,14 +1004,14 @@ export const useSchedule = defineStore('pult-schedule', {
             }
             const dates = [...new Set(left.map(({ date }) => date))]
 
-            useHistory().group(() => {
-                for (const date of dates) {
-                    const rest = this.clipsOf(date).filter(({ id }) => !ids.includes(id))
+            const next = dates.map((date): DayChange => {
+                const clips = this.clipsOf(date).filter(({ id }) => !ids.includes(id))
+                const air = { action: 'remove' as const, ids: changedIds(this.clipsOf(date), clips) }
 
-                    if (aired?.date === date) this.changeAir(rest, date, 'remove')
-                    else this.change(rest, date)
-                }
+                return { date, clips, ...(aired?.date === date && { air }) }
             })
+            if (!this.changeDays(next, this.followed(next))) return false
+            if (aired) void this.followSchedule(aired.date)
             this.selectClip(null)
             useHistory().offer(many ? `Удалено: ${clipCount(targets.length)}` : 'Ролик удалён')
             return true
@@ -1313,6 +1314,7 @@ export const useSchedule = defineStore('pult-schedule', {
             if (!above.hasRoom(layers.filter((layer) => !above.shown.includes(layer)))) return false
             const moved = next.flatMap(({ date, clips }) => this.movedTimes(date, clips))
 
+            above.keepDropped(layers)
             useHistory().group(() => {
                 for (const { date, air } of next) {
                     const { clips, fillers } = this.days[date]!
@@ -1646,7 +1648,13 @@ export const useSchedule = defineStore('pult-schedule', {
                 // Не переключится — день вернётся к прежнему списку, и путь надо менять уже в нём.
                 await Promise.all(Object.values(this.days).map((day) => day.trial && this.save(day.date)))
                 useHistory().renameSource(from, to)
+                cuts.rename(this.channel!, from, to)
                 for (const day of Object.values(this.days)) {
+                    day.follows = day.follows.map(({ id, before, after }) => ({
+                        id,
+                        before: renamePicture(before, from, to),
+                        after: renamePicture(after, from, to),
+                    }))
                     if (![...day.clips, ...day.fillers].some((item) => isInside(item.source, from))) continue
                     day.clips = renameSources(day.clips, from, to)
                     day.fillers = renameFillers(day.fillers, from, to)

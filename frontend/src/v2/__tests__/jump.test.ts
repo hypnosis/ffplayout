@@ -12,6 +12,7 @@ import {
     switchFuture,
     type Whole,
 } from '../jump.ts'
+import type { Layer } from '../layers.ts'
 import { placeOnAir } from '../onAir.ts'
 import type { Clip } from '../types.ts'
 
@@ -117,6 +118,17 @@ test('браузер помнит, каким был ролик, и для др�
     createCuts(() => storage).remember(1, '2026-12-23', a, whole)
     assert.deepEqual(createCuts(() => storage).find(1, '2026-12-23', { ...a, id: 'other' }), whole)
     assert.equal(createCuts(() => storage).find(2, '2026-12-23', a), undefined)
+    const pictured = {
+        ...whole,
+        layers: [{ id: 1, look: { picture: { path: 'dir/x.png', name: 'x.png' } } }] as Layer[],
+    }
+    const inside = { ...a, source: 'dir/a.mp4' }
+
+    createCuts(() => storage).remember(1, '2026-12-23', inside, pictured)
+    createCuts(() => storage).rename(1, 'dir', 'new')
+    const renamed = createCuts(() => storage).find(1, '2026-12-23', { ...a, source: 'new/a.mp4' })
+    assert.equal(renamed?.layers[0]?.look.picture?.path, 'new/x.png')
+    assert.deepEqual(createCuts(() => storage).find(1, '2026-12-23', a), whole)
     const closed = createCuts(() => {
         throw new Error('закрыто')
     })
