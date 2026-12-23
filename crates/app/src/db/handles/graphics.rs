@@ -7,6 +7,9 @@ use crate::{
     utils::errors::ProcessError,
 };
 
+/// Layers one channel can store, shown or not.
+pub const MAX_STORED_GRAPHIC_LAYERS: usize = 256;
+
 pub type GraphicSchedules = BTreeMap<i64, Vec<GraphicAppointment>>;
 
 pub async fn select_graphic_layers(
@@ -138,7 +141,7 @@ pub async fn store_graphic_layers(
     expected: i64,
     layers: &[GraphicLayer],
 ) -> Result<i64, ProcessError> {
-    if layers.len() > 8 {
+    if layers.len() > MAX_STORED_GRAPHIC_LAYERS {
         return Err(ProcessError::Custom(
             "Graphics state exceeds its limits".into(),
         ));
@@ -211,6 +214,26 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(select_graphic_layers(&pool, 2).await.unwrap().0, 0);
         assert!(select_graphic_layers(&pool, 2).await.unwrap().1.is_empty());
+        let layers = |count: usize| -> Vec<GraphicLayer> {
+            (0..count as i64)
+                .map(|layer_id| GraphicLayer {
+                    layer_id,
+                    ..row.clone()
+                })
+                .collect()
+        };
+        store_graphic_layers(&pool, 2, 0, &layers(MAX_STORED_GRAPHIC_LAYERS))
+            .await
+            .unwrap();
+        assert!(
+            store_graphic_layers(&pool, 2, 1, &layers(MAX_STORED_GRAPHIC_LAYERS + 1))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            select_graphic_layers(&pool, 2).await.unwrap().1.len(),
+            MAX_STORED_GRAPHIC_LAYERS
+        );
         let mut invalid = row;
         invalid.layer_id = -1;
         assert!(store_graphic_layers(&pool, 1, 1, &[invalid]).await.is_err());

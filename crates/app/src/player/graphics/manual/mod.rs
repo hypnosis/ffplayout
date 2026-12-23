@@ -171,10 +171,11 @@ pub(crate) async fn command(
     let mut row = match index {
         Some(index) => rows[index].clone(),
         None if action == "take" || action == "save" => {
-            if rows.len() >= 8 {
-                return Err(ServiceError::Conflict(
-                    "Manual layer limit exceeded (8)".into(),
-                ));
+            if rows.len() >= handles::MAX_STORED_GRAPHIC_LAYERS {
+                return Err(ServiceError::Conflict(format!(
+                    "Manual layer limit exceeded ({})",
+                    handles::MAX_STORED_GRAPHIC_LAYERS
+                )));
             }
 
             GraphicLayer {

@@ -13,7 +13,8 @@ use ffmpeg_next::frame;
 
 use super::clip::{ClipGraphics, ClipSceneFrame};
 
-const MAX_LAYERS: usize = 8;
+/// Layers one channel can show at the same time.
+const MAX_LAYERS: usize = 32;
 
 #[derive(Clone)]
 struct Layer {
@@ -127,7 +128,7 @@ impl ManualGraphics {
         );
         ensure!(
             state.layers.len() < MAX_LAYERS || state.layers.iter().any(|slot| slot.id == id),
-            "manual layer limit exceeded (8)"
+            "manual layer limit exceeded ({MAX_LAYERS})"
         );
         state.layers.retain(|slot| slot.id != id);
         state.layers.push(Layer {

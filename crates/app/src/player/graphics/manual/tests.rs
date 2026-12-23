@@ -185,17 +185,22 @@ async fn bad_settings_stale_revisions_and_layer_limit_never_overwrite_saved_defi
     }
 
     assert_eq!(handles::select_graphic_layers(&pool, 1).await.unwrap().0, 1);
-    let mut revision = revision;
-
-    for id in 2..=8 {
-        revision = saved(&manager, revision, id, "logo.png").await;
-    }
+    let (stored, rows) = handles::select_graphic_layers(&pool, 1).await.unwrap();
+    let full: Vec<_> = (1..=handles::MAX_STORED_GRAPHIC_LAYERS as i64)
+        .map(|layer_id| GraphicLayer {
+            layer_id,
+            ..rows[0].clone()
+        })
+        .collect();
+    let revision = handles::store_graphic_layers(&pool, 1, stored, &full)
+        .await
+        .unwrap() as u64;
 
     assert!(
         command(
             manager.clone(),
             revision,
-            json!({"action":"save","layer":9,"settings":{"source":"logo.png"}})
+            json!({"action":"save","layer":9999,"settings":{"source":"logo.png"}})
         )
         .await
         .is_err()
@@ -205,7 +210,7 @@ async fn bad_settings_stale_revisions_and_layer_limit_never_overwrite_saved_defi
             .as_array()
             .unwrap()
             .len(),
-        8
+        handles::MAX_STORED_GRAPHIC_LAYERS
     );
     command(manager.clone(), revision, json!({"action":"clear_all"}))
         .await
