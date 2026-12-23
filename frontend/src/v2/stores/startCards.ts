@@ -1,8 +1,8 @@
 import { defineStore } from 'pinia'
 
 import * as api from '../api'
-import { CARD_FOLDER, cardName, cardPath, cardTime, isImage } from '../gapFiller'
-import { baseName } from '../media'
+import { cardFolder, cardName, cardPath, cardTime, isImage } from '../gapFiller'
+import { baseName, parentPath } from '../media'
 import { toJpeg, withPicture } from '../picture'
 import { relativeSource } from '../schedule'
 import type { ClipSource } from '../types'
@@ -56,7 +56,8 @@ export const useStartCards = defineStore('pult-start-cards', {
     actions: {
         /** Готовая картинка для этого времени. */
         async prepare(time: string): Promise<ClipSource> {
-            const source = cardPath(time, useBroadcast().fillerSource)
+            const { channel, fillerSource } = useBroadcast()
+            const source = cardPath(channel!, time, fillerSource)
 
             await this.ensure(source)
             return { source, name: cardName(time), duration: 0, kind: 'clip' }
@@ -65,16 +66,17 @@ export const useStartCards = defineStore('pult-start-cards', {
         /** Рисует и загружает картинку, если её ещё нет на сервере. */
         async ensure(source: string) {
             const channel = useBroadcast().channel!
+            const folder = parentPath(source)
             const time = cardTime(source)
             const fileName = baseName(source)
 
             this.drawing = time
             try {
-                await api.createFolder(channel, CARD_FOLDER)
-                if ((await api.listFileNames(channel, CARD_FOLDER)).includes(fileName)) return
+                await api.createFolder(channel, folder)
+                if ((await api.listFileNames(channel, folder)).includes(fileName)) return
                 const image = await this.draw(time)
 
-                await api.uploadFile(channel, CARD_FOLDER, new File([image], fileName, { type: image.type })).done
+                await api.uploadFile(channel, folder, new File([image], fileName, { type: image.type })).done
             } finally {
                 this.drawing = ''
             }
@@ -98,7 +100,7 @@ export const useStartCards = defineStore('pult-start-cards', {
         },
 
         /**
-         * Удаляет картинки, которых давно нет ни в одном дне расписания, ни в отмене, ни в эфире. Возвращает `true`, если
+         * Удаляет картинки канала, которых давно нет ни в одном дне расписания, ни в отмене, ни в эфире. Возвращает `true`, если
          * ещё есть что убрать позже.
          */
         async tidy(): Promise<boolean> {
@@ -109,8 +111,9 @@ export const useStartCards = defineStore('pult-start-cards', {
 
             this.tidying = true
             try {
-                const names = await api.listFileNames(channel, CARD_FOLDER)
-                const cards = names.map((name) => `${CARD_FOLDER}/${name}`).filter(cardTime)
+                const folder = cardFolder(channel)
+                const names = await api.listFileNames(channel, folder)
+                const cards = names.map((name) => `${folder}/${name}`).filter(cardTime)
                 if (!cards.length) return false
                 const used = await useSchedule().sourcesInUse()
                 if (broadcast.channel !== channel || !broadcast.online || this.drawing) return true

@@ -133,6 +133,8 @@ export interface PlacedPicture {
     source: string
     position: [number, number]
     size: [number, number]
+    /** Кадр эфира, для которого посчитаны место и размер. */
+    canvas?: [number, number]
 }
 
 // Время
@@ -201,7 +203,7 @@ export function toAppointment(
 
 export function toSettings(
     { track, look, missing }: Pick<Layer, 'track' | 'look' | 'missing'>,
-    { source, position, size }: PlacedPicture,
+    { source, position, size, canvas }: PlacedPicture,
 ) {
     return {
         source,
@@ -212,6 +214,7 @@ export function toSettings(
         fade_in: FADE_SECONDS,
         fade_out: FADE_SECONDS,
         pult: look,
+        ...(canvas && { canvas }),
     }
 }
 
@@ -252,6 +255,20 @@ export function newTrack(tracks: readonly Track[]): Track {
 
     while (tracks.some(({ name }) => name === `Слой ${number}`)) number++
     return { id: Math.max(0, ...tracks.map(({ id }) => id)) + 1, name: `Слой ${number}` }
+}
+
+/** Правка списка дорожек поверх `now`: его могло изменить другое окно. Удалённую там дорожку не возвращает. */
+export function changeTracks(now: readonly Track[], before: readonly Track[], after: readonly Track[]): Track[] {
+    const find = (tracks: readonly Track[], id: number) => tracks.find((track) => track.id === id)
+    const removed = before.filter(({ id }) => !find(after, id))
+    const changed = after.filter(({ id, name }) => {
+        const old = find(before, id)
+
+        return old ? old.name !== name && find(now, id) : true
+    })
+    const touched = [...removed, ...changed]
+
+    return [...now.filter(({ id }) => !find(touched, id)), ...changed]
 }
 
 export const mainTrackName = (name: string | null) => name || MAIN_NAME
@@ -440,7 +457,8 @@ export function resizeLayer(
     if (edge === 'start') {
         if (layer.start < limits.from) return layer
         const from = Math.max(limits.from, span.from, ...row.filter((item) => end(item) <= layer.start).map(end))
-        const start = Math.ceil(place(from, finish - MIN_LAYER_SECONDS))
+        // Элемент короче пяти секунд укоротить уже нельзя, продлить можно.
+        const start = Math.ceil(place(from, Math.max(layer.start, finish - MIN_LAYER_SECONDS)))
 
         return { ...layer, start, duration: finish - start }
     }
@@ -457,6 +475,25 @@ export interface LayerMove {
     shift: number
     /** На сколько дорожек вверх, вниз с минусом. */
     rows: number
+}
+
+/**
+ * Слои после правки: от `changed` берутся место, длина и дорожка, остальное могли изменить в другом окне. Тех, что там
+ * удалили, правка не возвращает: новые только `added`.
+ */
+export function withChanges(
+    layers: readonly Layer[],
+    changed: readonly Layer[],
+    added: readonly Layer[] = [],
+): Layer[] {
+    const next = new Map(changed.map((layer) => [layer.id, layer]))
+    const moved = (layer: Layer): Layer => {
+        const { start, duration, track, name } = next.get(layer.id) ?? layer
+
+        return { ...layer, start, duration, track, name: track === layer.track ? layer.name : name }
+    }
+
+    return [...layers.map((layer) => (next.has(layer.id) ? moved(layer) : layer)), ...added]
 }
 
 /** Слои группы на новых местах. `null` — место занято, за пределами или через границу ролика. */
@@ -513,7 +550,8 @@ export function copySpot(
         const duration = Math.min(layer.duration, span.to - span.from)
         const room = roomAt(layers, layer.track, start, limits, spans)
 
-        if (room && duration >= MIN_LAYER_SECONDS && room.to - start >= duration) return { start, duration }
+        if (room && duration >= Math.min(layer.duration, MIN_LAYER_SECONDS) && room.to - start >= duration)
+            return { start, duration }
     }
     return null
 }

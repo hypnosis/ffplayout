@@ -1,6 +1,7 @@
-import { onBeforeUnmount, ref, type Ref, watch } from 'vue'
+import { onBeforeUnmount, type Ref, shallowRef, watch } from 'vue'
 
 import type { ClipEdge } from './schedule'
+import type { Carried, Landing } from './stores/schedule'
 import type { Clip } from './types'
 
 /** Сдвиг в пикселях, после которого нажатие становится перетаскиванием. */
@@ -122,6 +123,9 @@ export interface ClipDraft {
     /** Край, который тянут, и место в файле под ним. */
     edge?: ClipEdge
     at?: number
+    /** Что несут и куда оно ляжет. Время тогда — от начала сегодняшнего дня. Строка — почему не ляжет. */
+    carried?: Carried
+    landing?: Landing | string
     /** Клип тащат по эфиру: отпустят — эфир изменится. */
     air?: AirMove
     /** На сколько пикселей клип подняли над дорожкой. Нет — поднимать нельзя: тянут край, элемент рядом или ведут пальцем. */
@@ -147,7 +151,7 @@ export interface ClipDragOptions {
 
 /** Перетаскивание клипа по таймлайну, обрезка его краёв и растягивание прямого эфира. До отпускания расписание не меняется. */
 export function useClipDrag(view: SpanDragView, options: ClipDragOptions) {
-    const draft = ref<ClipDraft | null>(null)
+    const draft = shallowRef<ClipDraft | null>(null)
     const pointer = useSpanDrag(view)
 
     /** `lifted: false` — клип едет вместе с элементом, за который взялись, и над полосой не поднимается. */

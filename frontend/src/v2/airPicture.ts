@@ -19,12 +19,14 @@ interface Actions {
 /** Следит, идёт ли картинка эфира, и пока она стоит, открывает поток заново. */
 export function airPicture({ reopen, late, arriving }: Actions) {
     let stopped = true
+    let disposed = false
     let openedAt = Date.now()
     let attempt: ReturnType<typeof setTimeout> | undefined
     let hold: ReturnType<typeof setTimeout> | undefined
 
     function schedule(delay: number, action = open) {
         clearTimeout(attempt)
+        if (disposed) return
         attempt = setTimeout(action, delay)
     }
 
@@ -46,7 +48,7 @@ export function airPicture({ reopen, late, arriving }: Actions) {
 
     /** Картинка встала. Повторные вызовы отсчёт не продлевают. */
     function stop() {
-        if (stopped) return
+        if (stopped || disposed) return
         stopped = true
         hold = setTimeout(late, FRAME_HOLD_MS)
         schedule(RETRY_MS)
@@ -74,7 +76,12 @@ export function airPicture({ reopen, late, arriving }: Actions) {
             stopped = false
             cancel()
         },
-        /** Останавливает попытки: экран закрыли или вкладку скрыли. */
+        /** Останавливает попытки, пока вкладка скрыта. */
         cancel,
+        /** Экран закрыли: события, которые придут позже, попыток уже не начнут. */
+        dispose() {
+            disposed = true
+            cancel()
+        },
     }
 }

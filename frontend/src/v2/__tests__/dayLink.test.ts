@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { type DayLink, editOf, joinEdits, undoEdit, waitsFor } from '../dayLink.ts'
+import { type DayLink, editOf, joinEdits, keptClips, undoEdit, undoLinked, waitsFor } from '../dayLink.ts'
 import { type PultStep, lastSteps } from '../layerSync.ts'
 import { createClip } from '../schedule.ts'
 import type { Clip } from '../types.ts'
@@ -89,4 +89,22 @@ test('предел отмены не режет правку двух дней',
     assert.deepEqual(lastSteps(steps, 5), steps)
     assert.deepEqual(lastSteps(steps, 4), steps.slice(2))
     assert.deepEqual(lastSteps(steps, 3), steps.slice(2))
+})
+
+test('день, который сервер не принял, возвращается целиком, хотя его время уже идёт', () => {
+    const tail = clip('y', 0, 3600)
+    const shared = { ...link([D1, D2]), edits: { [D2]: editOf(day(), day(tail)) } }
+    const always = () => true
+
+    assert.deepEqual(undoLinked([tail], shared, D2, always), { clips: [], whole: true })
+    assert.equal(undoLinked([tail], { ...shared, left: [] }, D2, always).whole, false)
+})
+
+test('перенос в другой день не приняли — ролик остался на прежнем месте', () => {
+    const y = clip('y', 100)
+    const shared = { ...link([D1, D2]), edits: { [D1]: editOf(day(y), day()), [D2]: editOf(day(), day(clip('y', 5))) } }
+
+    assert.deepEqual(places(keptClips(shared, D1)), [['y', 100]])
+    assert.deepEqual(keptClips({ ...shared, left: [D2] }, D1), [])
+    assert.deepEqual(keptClips(null, D1), [])
 })

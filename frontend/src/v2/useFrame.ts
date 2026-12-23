@@ -3,7 +3,7 @@ import { computed, reactive, type Ref, watch } from 'vue'
 import { getPreviewUrl, isStatus } from './api'
 import { isImage } from './gapFiller'
 import { PictureTimeout, toJpeg, withPicture } from './picture'
-import { isLive } from './schedule'
+import { isInside, isLive } from './schedule'
 import { useBroadcast } from './stores/broadcast'
 import { useMedia } from './stores/media'
 
@@ -106,6 +106,18 @@ function request(wanted: FrameRequest) {
 
     const own = job
     return () => void own.users--
+}
+
+/** Файл или папку удалили, перенесли или заменили. */
+export function forgetFrames(channel: number, path: string) {
+    for (const [key, job] of jobs) {
+        if (job.channel !== channel || !isInside(job.path, path)) continue
+        const image = images.get(key)
+
+        jobs.delete(key)
+        images.delete(key)
+        if (image) URL.revokeObjectURL(image)
+    }
 }
 
 /** Кадр ролика по пути от корня хранилища. Пустая строка — кадра ещё нет, взять не вышло или это не файл. */

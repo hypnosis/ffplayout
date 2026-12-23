@@ -49,13 +49,14 @@ async function set(media: ClipSource | null) {
 
 async function setCard() {
     const time = nextTime.value
+    const { channel } = broadcast
 
     preparing.value = true
     try {
         const card = await cards.prepare(time)
 
         // Если ролик успели сдвинуть, время на картинке поправит сверка.
-        if (schedule.canEdit) await set(card)
+        if (broadcast.channel === channel && schedule.canEdit) await set(card)
     } catch (error) {
         ui.fail(`Картинка «${cardName(time)}» не загружена, заставка прежняя`, error)
     } finally {

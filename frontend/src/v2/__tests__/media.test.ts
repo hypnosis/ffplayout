@@ -15,6 +15,7 @@ import {
     nameProblem,
     pictureFormat,
     picturesOf,
+    serverFile,
     totalBytes,
     treeRows,
     freeImageName,
@@ -105,6 +106,17 @@ test('names that look the same on screen are taken, the item itself is not', () 
 test('names that would leave the folder or hide the file are refused', () => {
     assert.equal(nameProblem('День 2, концовка.mp4'), '')
     for (const name of ['a/b', '../x', '.hidden', 'я'.repeat(128)]) assert.notEqual(nameProblem(name), '')
+})
+
+test('a file is uploaded under the name the server gives it', async () => {
+    const source = new File(['film'], 'Кто: "там"?*<1>|\u0007.mp4', { type: 'video/mp4', lastModified: 5 })
+    const file = serverFile(source)
+    const plain = new File([], 'День 2, концовка; #1.mp4')
+
+    assert.equal(file.name, 'Кто там1.mp4')
+    assert.deepEqual([file.type, file.lastModified, await file.text()], ['video/mp4', 5, 'film'])
+    assert.equal(serverFile(plain), plain)
+    assert.notEqual(nameProblem(serverFile(new File([], '???.mp4')).name), '')
 })
 
 test('videos the server will show and pictures can be uploaded', () => {

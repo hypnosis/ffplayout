@@ -26,6 +26,15 @@ export function fingerprint(program: readonly ProgramItem[]) {
     )
 }
 
+/** Читает день. `null` — пока шёл ответ, `state` изменилось, и он мог устареть. */
+export async function readUnchanged(read: PlaylistServer['read'], state: () => readonly unknown[]) {
+    const before = state()
+    const playlist = await read()
+    const after = state()
+
+    return before.every((item, index) => item === after[index]) ? playlist : null
+}
+
 /**
  * Записывает список дня, если на сервере всё ещё та версия, которую мы видели. `build` собирает список по свежей версии,
  * `null` — вместе они не помещаются. Возвращает версию сервера, если выбирать между ней и нашей должен человек, иначе

@@ -97,6 +97,18 @@ export function pictureBox(look: LayerLook, canvas: Size, { width, height }: Pic
     return boxAt(look, canvas, wide, (wide * height) / width)
 }
 
+/** Поле сверху и снизу у картинки, которую подогнали под высоту кадра, проценты. */
+const FIT_MARGIN = 8
+
+/** Картинка, которая не помещается в кадр по высоте, становится меньше. `box` — где она сейчас. */
+export function fitHeight(look: LayerLook, { position, size }: LayerBox, canvas: Size): LayerLook {
+    const height = 100 - 2 * FIT_MARGIN
+    const tall = (size[1] / canvas[1]) * 100
+    if (tall <= height || position[1] + size[1] <= canvas[1]) return look
+
+    return { ...look, y: FIT_MARGIN, w: ((size[0] / canvas[0]) * 100 * height) / tall }
+}
+
 /** Прямоугольник или круг. Круг остаётся круглым на кадре любой формы. */
 export function shapeBox(look: LayerLook, canvas: Size) {
     const wide = (look.w / 100) * canvas[0]

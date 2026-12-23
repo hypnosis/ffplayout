@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+    changeTracks,
     copySpot,
     cropToSpan,
     firstSpot,
@@ -27,6 +28,7 @@ import {
     toLayer,
     toSettings,
     tracksOf,
+    withChanges,
     withKind,
 } from '../layers.ts'
 
@@ -231,4 +233,31 @@ test('одновременно в эфире не больше 32 элемент
 test('у каждого канала своя папка картинок', () => {
     assert.notEqual(overlayFolder(1), overlayFolder(2))
     assert.ok(overlayFolder(1).startsWith(`${OVERLAY_FOLDER}/`))
+})
+
+test('элемент короче пяти секунд не налезает на соседа и дублируется', () => {
+    const [near, short] = [layer(1, 100, 50), layer(2, 150, 3)]
+    const layers = [near, short]
+
+    assert.deepEqual(resizeLayer(short, 'start', 151, layers, limits), short)
+    assert.deepEqual(resizeLayer(short, 'start', 140, [short], limits), layer(2, 140, 13))
+    assert.deepEqual(copySpot(short, layers, limits), { start: 153, duration: 3 })
+})
+
+test('перетаскивание меняет место, а текст и название слоя из другого окна оставляет', () => {
+    const now = { ...layer(1, 100, 30), name: 'Скидки', look: { ...textLook(), text: 'Новый' } }
+
+    assert.deepEqual(withChanges([now], [layer(1, 200, 40)]), [{ ...now, start: 200, duration: 40 }])
+    assert.deepEqual(withChanges([now], [layer(1, 200, 40, 2)]), [
+        { ...now, start: 200, duration: 40, track: 2, name: 'Верх' },
+    ])
+})
+
+test('правка пустых слоёв не трогает чужие и не возвращает удалённые', () => {
+    const track = (id: number, name = `Слой ${id}`) => ({ id, name })
+    const now = [track(2), track(3)]
+
+    assert.deepEqual(changeTracks(now, [track(2)], [track(2), track(4)]), [...now, track(4)])
+    assert.deepEqual(changeTracks(now, [track(1), track(2)], [track(1)]), [track(3)])
+    assert.deepEqual(changeTracks(now, [track(1), track(2)], [track(1, 'а'), track(2, 'б')]), [track(3), track(2, 'б')])
 })

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { useElementSize } from '@vueuse/core'
+import { computed, useTemplateRef } from 'vue'
 
 import { dayName } from '../format'
 import { segmentIndexAt } from '../schedule'
@@ -13,9 +14,10 @@ import TimelineClip from './TimelineClip.vue'
 /** Где подпись линии «сейчас» закрыла бы час на шкале. */
 const HEAD_LEFT = 88
 const HEAD_RIGHT = 38
-/** То же для названия дня. */
-const NAME_WIDTH = 170
+/** На столько название дня отходит от линии «сейчас». */
 const NAME_SHIFT = 42
+/** Отступ подписи часа от своей черты. */
+const HOUR_LEFT = 7
 const NOTE_MIN_WIDTH = 260
 
 /** Один день на ленте. Рисует только то, что попало в `range`. */
@@ -115,9 +117,11 @@ const nameLeft = computed(() =>
     props.headX !== null && Math.abs(props.headX) < NAME_SHIFT ? props.headX + NAME_SHIFT : 0,
 )
 
+const { width: nameWidth } = useElementSize(useTemplateRef('nameTag'), undefined, { box: 'border-box' })
+
 function isCovered(mark: number) {
     const x = mark * props.pixels
-    if (x < NAME_WIDTH) return true
+    if (x + HOUR_LEFT < nameLeft.value + nameWidth.value) return true
 
     return props.headX !== null && x > props.headX - HEAD_LEFT && x < props.headX + HEAD_RIGHT
 }
@@ -139,6 +143,8 @@ const isRemovable = ({ segment, count, state }: Block) =>
 const isDragged = ({ segment }: Block) => props.dragged.has(clipId(segment))
 const isLocked = (block: Block) =>
     !schedule.canEdit || (block.segment.kind !== 'filler' && schedule.isLocked(block.segment, props.date))
+const isReusable = ({ segment }: Block) =>
+    segment.kind !== 'filler' && schedule.canEdit && schedule.lockReason(segment as Clip, props.date) === TEXTS.past
 </script>
 <template>
     <div class="day" :data-day="date" role="group" :aria-label="name" :style="{ width: `${width}px` }">
@@ -153,7 +159,7 @@ const isLocked = (block: Block) =>
             >
                 {{ schedule.timeText(mark) }}
             </div>
-            <b class="dname" :style="{ left: `${nameLeft}px` }">{{ name }}</b>
+            <b ref="nameTag" class="dname" :style="{ left: `${nameLeft}px` }">{{ name }}</b>
         </div>
         <i v-for="mark in marks" :key="mark" class="tick" :style="{ left: `${mark * pixels}px` }" />
         <div class="lane" :class="{ wait: !day }">
@@ -167,6 +173,7 @@ const isLocked = (block: Block) =>
                 :selected="isSelected(block)"
                 :locked="isLocked(block)"
                 :removable="isRemovable(block)"
+                :reusable="isReusable(block)"
                 :dragged="isDragged(block)"
                 :class="{ lifted: lifted && isDragged(block) }"
                 :played="played(block)"

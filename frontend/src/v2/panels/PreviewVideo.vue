@@ -165,7 +165,7 @@ useEventListener(window, 'online', () => picture.retryNow())
 // В фоновой вкладке браузер ставит видео на паузу.
 useEventListener(document, 'visibilitychange', visibilityChanged)
 onBeforeUnmount(() => {
-    picture.cancel()
+    picture.dispose()
     video.value?.pause()
 })
 </script>

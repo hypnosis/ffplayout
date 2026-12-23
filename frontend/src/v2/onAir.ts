@@ -1,4 +1,4 @@
-import { byStart, clipKey, MIN_CLIP_SECONDS, snapStart, snapStep } from './schedule.ts'
+import { byStart, clipKey, cutByNext, MIN_CLIP_SECONDS, snapStart, snapStep } from './schedule.ts'
 import type { Clip } from './types.ts'
 
 const EPSILON = 0.001
@@ -12,17 +12,21 @@ export interface Range {
 
 /**
  * Где может стоять начало ролика, чтобы он шёл в эфире прямо сейчас. Накрывать можно только прошедшее. С минусом —
- * начался бы вчера. `null` — сейчас идёт другой ролик или до следующего нет места.
+ * начался бы вчера. `null` — сейчас идёт другой ролик или до следующего нет места. `over` — ролик сменит тот, что идёт,
+ * а следующий его оборвёт.
  */
 export function airRange(
     clip: Clip,
     clips: readonly Clip[],
-    { position, length }: { position: number; length: number },
+    { position, length, over = false }: { position: number; length: number; over?: boolean },
 ): Range | null {
-    const others = clips.filter((item) => item.id !== clip.id && end(item) > position + EPSILON)
+    const others = clips.filter(
+        (item) => item.id !== clip.id && end(item) > position + EPSILON && !(over && item.start <= position),
+    )
     if (others.some((item) => item.start <= position)) return null
     const next = Math.min(length, ...others.map(({ start }) => start))
     const from = position - clip.duration + MIN_CLIP_SECONDS
+    if (over) return next - position < Math.min(MIN_CLIP_SECONDS, clip.duration) ? null : { from, to: position }
     const to = Math.min(position, next - clip.duration)
 
     return from <= to ? { from, to } : null
@@ -39,6 +43,13 @@ export function placeOnAir(clips: readonly Clip[], clip: Clip, start: number): C
     })
 
     return byStart([...uncovered, { ...clip, start }])
+}
+
+/** То же для ролика, который сменит идущий: первый после `position` выйдет вовремя и оборвёт его. */
+export function replaceOnAir(clips: readonly Clip[], clip: Clip, start: number, position: number): Clip[] {
+    const later = clips.filter((item) => item.start > position)
+
+    return placeOnAir(clips, cutByNext({ ...clip, start }, later), start)
 }
 
 /** Начало ролика в эфире, пока его тащат на `wanted`: место в файле ровное, рядом с прежним местом ролик не двигается. */

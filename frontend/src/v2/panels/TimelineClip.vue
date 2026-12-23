@@ -23,6 +23,8 @@ const props = defineProps<{
     filler: string
     selected?: boolean
     locked?: boolean
+    /** Уже прошёл: на месте не меняется, но вперёд можно утащить его копию. */
+    reusable?: boolean
     dragged?: boolean
     /** Ролик в эфире: можно вынести вверх, перемотать и сократить. */
     removable?: boolean
@@ -93,6 +95,7 @@ const button = computed(() => {
             old: block.state === 'past',
             on: played !== undefined,
             lock: locked,
+            again: reusable && !isPack,
             held: removable,
             sel: selected || passive,
             drag: dragged || passive,
@@ -123,6 +126,9 @@ const button = computed(() => {
     }
     .clip.lock.held {
         cursor: grab;
+    }
+    .clip.lock.again {
+        cursor: copy;
     }
     .clip.gap[data-gap] {
         cursor: pointer;

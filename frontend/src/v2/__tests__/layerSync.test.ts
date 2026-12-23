@@ -14,6 +14,7 @@ import {
     forgetInSteps,
     idlePictures,
     isEdited,
+    isOutdated,
     joinSteps,
     keepEmptied,
     type LayerCommand,
@@ -25,9 +26,12 @@ import {
     refusalText,
     renameCommand,
     renameInSteps,
+    renamePicture,
+    retryStale,
     returnLayers,
     reverseLayers,
     revertLayers,
+    samePicture,
     scheduleCommand,
     settleForeign,
     stampChanges,
@@ -344,7 +348,7 @@ test('отмена возвращает только слои шага, возв
     const after = [layer(1, 300), layer(3, 400)]
     const step = { layers: diffLayers(before, after) }
     const now = [...after, layer(4, 500)]
-    const reverse = reverseLayers(step, { layers: now, kept: [], mainName: null })
+    const reverse = reverseLayers(step, { layers: now, mainName: null })
     const undone = revertLayers(now, step.layers, 0) as Layer[]
     const sorted = (layers: Layer[]) => [...layers].sort((a, b) => a.id - b.id)
 
@@ -492,4 +496,79 @@ test('заглушка живёт те же 7 дней, что и остальн
 
     assert.deepEqual(expiredLayers(server.records(), { ...options, now: 6 * 86400 }), [])
     assert.deepEqual(expiredLayers(server.records(), { ...options, now: 8 * 86400 }), [1])
+})
+
+test('своя версия элемента не возвращает название слоя, которое сменили в другом окне', () => {
+    const server = createServer()
+    const state = empty([layer(1), layer(2, 200)])
+    sync(state, server)
+    for (const id of [1, 2]) server.run(renameCommand(layer(id, 0, { name: 'Скидки' }), state.base[id]!).command)
+    state.layers = [layer(1, 500), layer(2, 600, { name: 'Моё' })]
+    const merged = mergeServer(state, server.read())
+    const mine = settleForeign(merged, merged.foreign, 'mine')
+
+    assert.deepEqual(mine.layers, [layer(1, 500, { name: 'Скидки' }), layer(2, 600, { name: 'Моё' })])
+})
+
+test('отмена не убирает элемент, который уже вышел', () => {
+    const added = diffLayers([], [layer(1)])
+
+    assert.equal(revertLayers([layer(1)], added, 130), 'aired')
+    assert.deepEqual(revertLayers([layer(1)], added, 129), [])
+    assert.deepEqual(revertLayers([layer(1)], added, 130, { onAir: true }), [layer(1)])
+})
+
+test('сменился размер кадра: устарели только записи, в которых прежний размер есть', () => {
+    const server = createServer()
+    const state = empty([layer(1)])
+    server.run(drawCommand(layer(1), undefined, { ...placed, canvas: [1920, 1080] }).command)
+    const seen = server.read()[1]!
+    sync(state, server)
+
+    assert.deepEqual([isOutdated(seen, [1920, 1080]), isOutdated(seen, [1280, 720])], [false, true])
+    assert.equal(isOutdated(state.base[1]!, [1280, 720]), false)
+})
+
+test('картинку переименовали: у вышедшего элемента меняется только путь', () => {
+    const own = layer(1, 100, { look: pictureLook({ path: 'a.png', name: 'a.png' }) })
+    const next = renamePicture(own, 'a.png', 'b.png')
+    const seenWith = (source: string) => drawCommand(own, undefined, { ...placed, source }).after
+    const root = '/data/media'
+
+    assert.deepEqual(samePicture(next, seenWith('/data/media/a.png'), root), { ...placed, source: 'b.png' })
+    assert.deepEqual(samePicture(next, seenWith(placed.source), root), placed)
+    const moved = { ...next, look: { ...next.look, x: 1 } }
+    assert.equal(samePicture(moved, seenWith('a.png'), root), null)
+})
+
+test('отмена не меняет вид вышедшего элемента, а название слоя возвращает', () => {
+    const now = layer(1, 100, { look: { ...textLook(), text: 'Вышел такой' } })
+    const edited = diffLayers([layer(1)], [now])
+
+    assert.equal(revertLayers([now], edited, 130), 'aired')
+    assert.deepEqual(revertLayers([now], edited, 129), [layer(1)])
+    assert.deepEqual(revertLayers([now], edited, 130, { onAir: true }), [layer(1)])
+    const named = layer(1, 100, { name: 'Имя' })
+    assert.deepEqual(revertLayers([named], diffLayers([layer(1)], [named]), 130), [layer(1)])
+})
+
+test('версия сменилась: команда повторяется один раз со свежей, другие ошибки не повторяются', async () => {
+    const isStale = (error: unknown) => (error as Error).message === '409'
+    /** Сервер, у которого версия уходит вперёд перед первыми `races` командами. */
+    const send = async (races: number, failure = '409') => {
+        let [server, known, sent] = [1, 1, 0]
+        const run = async () => {
+            if (sent++ < races) server++
+            if (known !== server) throw new Error(failure)
+            return 'убран'
+        }
+        const result = await retryStale(run, async () => void (known = server), isStale).catch(String)
+
+        return [result, sent]
+    }
+
+    assert.deepEqual(await send(0), ['убран', 1])
+    assert.deepEqual(await send(1), ['убран', 2])
+    assert.deepEqual(await send(9), ['Error: 409', 2])
+    assert.deepEqual(await send(1, '500'), ['Error: 500', 1])
 })

@@ -197,6 +197,16 @@ export function nameProblem(fileName: string) {
     return ''
 }
 
+/** Знаки, которые сервер молча вырезает из имени при загрузке, без косой черты: с ней имя не принимаем. */
+const DROPPED = /[?<>:*|"\x00-\x1f\x80-\x9f]/g
+
+/** Тот же файл под именем, которое он получит на сервере. */
+export function serverFile(file: File): File {
+    const name = file.name.replace(DROPPED, '')
+
+    return name === file.name ? file : new File([file], name, { type: file.type, lastModified: file.lastModified })
+}
+
 /** Есть ли в папке другой файл или папка, которые на экране выглядят так же. `except` — путь того, что переименовывают. */
 export function isTaken(
     { folders, files, images = [] }: FolderListing,

@@ -73,6 +73,7 @@ const cornerStyle = computed(() => {
 function place(id: number, next: LayerBox | null) {
     if (next) boxes.set(id, toFrameBox(next, layers.canvas))
     else boxes.delete(id)
+    if (next && id === props.layer.id) layers.fitPicked(next)
 }
 
 function handleStyle(name: LineEnd) {

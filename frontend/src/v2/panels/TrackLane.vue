@@ -82,6 +82,10 @@ const visible = computed(() => {
 })
 const stage = (layer: Layer) => stageOf(layer, layers.limits?.from ?? Infinity)
 const hint = computed(() => layers.editHint)
+/** Прошедшее удалить нельзя. */
+const canRemove = computed(
+    () => !layers.shown.some((layer) => layers.selected.includes(layer.id) && layers.isPast(layer)),
+)
 const toolsPlace = computed(() => {
     const item = props.tools === null ? undefined : placed.value.find(({ layer }) => layer.id === props.tools)
 
@@ -150,7 +154,13 @@ const ghostPlace = computed(() => {
                 >
                     <PultIcon name="copy" />
                 </button>
-                <RemoveButton class="bin" :hint="hint" :disabled="hint !== undefined" @click="emit('remove')" />
+                <RemoveButton
+                    v-if="canRemove"
+                    class="bin"
+                    :hint="hint"
+                    :disabled="hint !== undefined"
+                    @click="emit('remove')"
+                />
             </div>
             <div v-if="ghostPlace && ghost" class="place num" :class="{ open: ghost.open }" :style="ghostPlace.style">
                 <PultIcon name="plus" />

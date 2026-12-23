@@ -15,6 +15,7 @@ import {
     nameProblem,
     parentPath,
     picturesOf,
+    serverFile,
     sizeOf,
     type Sizes,
     subtree,
@@ -26,6 +27,7 @@ import {
 import { displayName, isInside, relativeSource } from '../schedule'
 import { TEXTS } from '../texts'
 import type { ClipSource, MediaFile, Permissions } from '../types'
+import { forgetFrames } from '../useFrame'
 import { forgetStrips } from '../useStrip'
 import { useBroadcast } from './broadcast'
 import { type LayerUse, useLayers } from './layers'
@@ -219,16 +221,27 @@ export const useMedia = defineStore('pult-media', {
             if (own === session) walking = false
         },
 
-        /** Выполняет одну правку хранилища за раз. `false` — не вышло. */
-        async change<T>(path: string, failure: string, task: () => Promise<T | false>): Promise<T | false> {
+        /**
+         * Выполняет одну правку хранилища за раз. `false` — не вышло. `stay` прерывает её, если с канала уже ушли: звать
+         * после каждого ожидания, перед запросом и перед правкой соседних хранилищ.
+         */
+        async change<T>(
+            path: string,
+            failure: string,
+            task: (channel: number, stay: () => void) => Promise<T | false>,
+        ): Promise<T | false> {
             if (this.busy !== null) return false
             const own = session
+            const stay = () => {
+                if (own !== session) throw new Error('канал переключили')
+            }
 
             this.busy = path
             try {
-                return await task()
+                return await task(this.channel!, stay)
             } catch (error) {
-                usePultUi().fail(failure, error)
+                // На другом канале сообщение о брошенной правке только сбило бы с толку.
+                if (own === session) usePultUi().fail(failure, error)
                 return false
             } finally {
                 if (own === session) this.busy = null
@@ -249,10 +262,12 @@ export const useMedia = defineStore('pult-media', {
 
         /** Создаёт «Новую папку» и возвращает её путь. Имя пользователь меняет следующим шагом. */
         createFolder(parent: string) {
-            return this.change(parent, 'Папка не создана', async () => {
+            return this.change(parent, 'Папка не создана', async (channel, stay) => {
                 const path = api.joinPath(parent, freeFolderName(await this.fresh(parent)))
 
-                await api.createFolder(this.channel!, path)
+                stay()
+                await api.createFolder(channel, path)
+                stay()
                 await this.load(parent)
                 return path
             })
@@ -280,7 +295,7 @@ export const useMedia = defineStore('pult-media', {
 
                 return Promise.resolve(this.refuse(reason))
             }
-            return this.change(from, failure, async () => {
+            return this.change(from, failure, async (channel, stay) => {
                 const schedule = useSchedule()
 
                 if (isInside(parent, from)) return this.refuse('Папку нельзя перенести в неё саму')
@@ -289,18 +304,33 @@ export const useMedia = defineStore('pult-media', {
                     return this.refuse(`Там уже есть «${labelOf({ type, path: to })}»`)
                 }
                 await this.refreshSchedule()
-                if ((await schedule.usesOf(from)).length && !schedule.canWrite) {
+                stay()
+                const scheduled = (await schedule.usesOf(from)).length > 0
+                stay()
+                if (scheduled && !schedule.canWrite) {
                     return this.refuse(`«${labelOf(item)}» стоит в расписании, а менять его нельзя: нет прав`)
                 }
                 // Файл в эфире, заставку и логотип сервер ищет по старому пути.
                 await this.refreshUsage()
-                const block = this.blockNow(item) || this.layerBlock(item, await useLayers().usesOf(from))
+                stay()
+                const uses = await useLayers().usesOf(from)
+                stay()
+                const block = this.blockNow(item) || this.layerBlock(item, uses)
                 if (block) return this.refuse(block)
 
-                await api.renamePath(this.channel!, from, to)
-                await this.updateLayers(from, to)
-                this.follow(from, to)
-                await this.updateSchedule(from, to)
+                await api.renamePath(channel, from, to)
+                await this.updateLayers(channel, from, to, stay)
+                if (this.channel === channel) {
+                    this.follow(from, to)
+                    await this.updateSchedule(channel, from, to)
+                }
+                if (this.channel !== channel && scheduled) {
+                    usePultUi().say(
+                        `«${labelOf(item)}» перенесён, но расписание прежнего канала могло не обновиться`,
+                        true,
+                    )
+                }
+                stay()
                 await this.load(parentPath(from))
                 if (parent !== parentPath(from)) await this.load(parent)
                 if (type === 'folder') await this.walk(to)
@@ -308,34 +338,37 @@ export const useMedia = defineStore('pult-media', {
             })
         },
 
-        /** Меняет путь в элементах на слоях. Не вышло — возвращает файлу прежнее место и бросает ошибку. */
-        async updateLayers(from: string, to: string) {
+        /** Меняет путь в элементах на слоях. Не вышло или ушли с канала — возвращает файл на место и бросает ошибку. */
+        async updateLayers(channel: number, from: string, to: string, stay: () => void) {
             const layers = useLayers()
 
             try {
+                stay()
                 await layers.renamePicture(from, to)
             } catch (error) {
                 try {
-                    await api.renamePath(this.channel!, to, from)
+                    await api.renamePath(channel, to, from)
                 } catch {
                     // Назад тоже не вышло: файл остаётся на новом месте, а правки элементов уйдут, когда сервер ответит.
                     return
                 }
+                stay()
                 await layers.renamePicture(to, from).catch(() => undefined)
                 throw error
             }
         },
 
         /** Меняет путь в расписании после переноса на сервере. */
-        async updateSchedule(from: string, to: string) {
+        async updateSchedule(channel: number, from: string, to: string) {
             const schedule = useSchedule()
+            const here = () => this.channel === channel
 
             try {
                 await schedule.renameSource(from, to)
                 // День изменили в другом окне: вместо правки загрузилась новая версия со старым путём.
-                if ((await schedule.usesOf(from)).length) await schedule.renameSource(from, to)
+                if (here() && (await schedule.usesOf(from)).length && here()) await schedule.renameSource(from, to)
             } catch (error) {
-                usePultUi().fail('Файл перенесён, но расписание не обновлено', error)
+                if (here()) usePultUi().fail('Файл перенесён, но расписание не обновлено', error)
             }
         },
 
@@ -424,19 +457,26 @@ export const useMedia = defineStore('pult-media', {
         remove(item: MediaSelection) {
             const { type, path } = item
 
-            return this.change(path, 'Не удалось удалить', async () => {
+            return this.change(path, 'Не удалось удалить', async (channel, stay) => {
                 await this.refreshUsage()
+                stay()
                 const layers = useLayers()
-                const block = (await this.removalBlock(item)) || this.layerBlock(item, await layers.usesOf(path))
+                const removal = await this.removalBlock(item)
+                stay()
+                const block = removal || this.layerBlock(item, await layers.usesOf(path))
+                stay()
                 if (block) return this.refuse(block)
+                // Картинка уже погашена: дальше либо удаляем файл на своём канале, либо возвращаем показ.
                 const restore = await layers.hidePicture(path)
 
                 try {
-                    await api.removePath(this.channel!, path, type === 'folder')
+                    await api.removePath(channel, path, type === 'folder')
                 } catch (error) {
+                    // Нужно и после ухода с канала: там остались бы заглушки.
                     restore()
                     throw error
                 }
+                stay()
                 useSchedule().forgetSource(path)
                 this.forget(path)
                 await this.load(parentPath(path))
@@ -470,6 +510,11 @@ export const useMedia = defineStore('pult-media', {
             }
             for (const key of Object.keys(this.sizes)) if (isInside(key, path)) delete this.sizes[key]
             this.saveSizes()
+            this.dropPictures(path)
+        },
+        /** Миниатюры и ленты кадров прежнего файла. */
+        dropPictures(path: string) {
+            forgetFrames(this.channel!, path)
             forgetStrips(this.channel!, path)
         },
 
@@ -477,7 +522,7 @@ export const useMedia = defineStore('pult-media', {
         async upload(files: Iterable<File>, folder: string) {
             const ui = usePultUi()
             const own = session
-            const suitable = [...files].filter((file) => {
+            const suitable = [...files].map(serverFile).filter((file) => {
                 const problem = uploadProblem(file, this.extensions) || nameProblem(file.name)
                 if (problem) ui.say(`«${file.name}»: ${problem}`, true)
                 return !problem
@@ -536,7 +581,7 @@ export const useMedia = defineStore('pult-media', {
                 await upload.done
                 if (own !== session) return
                 delete this.sizes[api.joinPath(folder, file.name)]
-                forgetStrips(this.channel!, api.joinPath(folder, file.name))
+                this.dropPictures(api.joinPath(folder, file.name))
                 await this.load(folder)
                 const { files = [], images = [] } = this.folders[folder] ?? {}
                 const seen = [...files, ...images].some((entry) => entry.fileName === file.name)

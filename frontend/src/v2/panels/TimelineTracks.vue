@@ -48,7 +48,10 @@ let lastTap = { id: 0, at: 0 }
 const byTrack = computed(() => {
     const result = new Map<number, Layer[]>()
 
-    for (const layer of [...layers.shown, ...props.drag.copies.value].sort((a, b) => a.start - b.start)) {
+    const { copies, dropped } = props.drag
+    const left = layers.shown.filter(({ id }) => !dropped.value.has(id))
+
+    for (const layer of [...left, ...copies.value].sort((a, b) => a.start - b.start)) {
         const row = result.get(layer.track)
 
         if (row) row.push(layer)
@@ -593,8 +596,12 @@ watch(
         cursor: default;
         touch-action: auto;
     }
+    .item.old:not(.lock) {
+        cursor: copy;
+    }
     .item.old {
-        filter: grayscale(1) brightness(0.62);
+        filter: brightness(0.62);
+        touch-action: auto;
     }
     .item.sel {
         z-index: 3;

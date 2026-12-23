@@ -5,6 +5,7 @@ import { type Layer, layerTime, textLook } from '../layers.ts'
 import { edgeDepth } from '../timeline.ts'
 import {
     gripsOf,
+    isLate,
     nearestRow,
     placeAfterLive,
     shiftAlong,
@@ -130,8 +131,8 @@ test('место начинается за LIVE, если LIVE успел уйт
     assert.deepEqual(placeAfterLive({ track: 1, start: 45 }, { from: 51.2, to: 600 }), { track: 1, start: 55 })
     assert.deepEqual(placeAfterLive({ track: 1, start: 45, end: 55 }, { from: 51.2, to: 600 }), {
         track: 1,
-        start: 45,
-        end: 55,
+        start: 55,
+        end: 65,
     })
 })
 
@@ -159,4 +160,15 @@ test('у края прокрутка тем быстрее, чем ближе у
     assert.equal(edgeDepth(10, 0, 100, 20), -0.5)
     assert.equal(edgeDepth(100, 0, 100, 20), 1)
     assert.equal(edgeDepth(-300, 0, 100, 20), -1)
+})
+
+test('элемент вышел, пока его тащили: перенос опоздал, а конец идущего менять можно', () => {
+    const [past, now, future] = [layer(1, 10, 40), layer(2, 40, 30), layer(3, 60, 30)] as const
+    const moved = (item: Layer) => ({ ...item, start: item.start + 200 })
+
+    assert.deepEqual(
+        [past, now, future].map((item) => isLate(item, moved(item), 50)),
+        [true, true, false],
+    )
+    assert.deepEqual([isLate(now, now, 50), isLate(now, { ...now, track: 2 }, 50)], [false, true])
 })

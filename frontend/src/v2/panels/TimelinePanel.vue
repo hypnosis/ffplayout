@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { refAutoReset, useEventListener } from '@vueuse/core'
-import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
 
-import { clockText, dayName, lengthText, timer } from '../format'
+import { clockText, dayName, daysBetween, lengthText, timer } from '../format'
+import { startDay } from '../midnight'
 import PultIcon from '../PultIcon.vue'
 import { placeOnAir } from '../onAir'
-import { type ClipEdge, createClip, cutByNext, edgeTime, resizeLive } from '../schedule'
+import { type ClipEdge, createClip, edgeTime, resizeLive } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
 import { useHistory } from '../stores/history'
 import { useLayers } from '../stores/layers'
-import { type DayChange, useSchedule } from '../stores/schedule'
+import { type Carried, type DayChange, type Landing, useSchedule } from '../stores/schedule'
 import { usePultUi } from '../stores/ui'
 import { TEXTS } from '../texts'
 import {
@@ -45,8 +46,11 @@ const PACK_CLIP_WIDTH = 60
 const LOCK_HINT_MS = 2000
 /** Столько же длится анимация облачка. */
 const PUFF_MS = 500
-/** Место под подпись «Удалить» у правого края. */
+/** Место под короткую подпись у края экрана и под каждую букву длинной. */
 const LABEL_ROOM = 80
+const LETTER_ROOM = 8
+/** Длиннее имя ролика в подписи обрывается. */
+const NAME_LETTERS = 24
 /** В самой последней секунде файла кадра уже может не быть. */
 const LAST_FRAME = 0.1
 const NO_CHANGE: readonly DayChange[] = []
@@ -102,12 +106,9 @@ function replaced(next: Clip): DayChange[] {
     )
 }
 
-/** Показывает, куда поедут элементы, если ролик станет таким. `false` — им нет места. */
-function showFollowed(next: Clip): boolean {
-    const followed = schedule.followed(replaced(next))
-
-    layerDrag.show(followed?.filter((layer) => !layers.shown.includes(layer)) ?? [])
-    return followed !== null
+/** Показывает, куда поедут элементы, если ролик станет таким. */
+function showFollowed(next: Clip) {
+    layerDrag.preview(schedule.followed(replaced(next)))
 }
 
 function trim(clip: Clip, edge: ClipEdge, shift: number): ClipDraft {
@@ -118,15 +119,30 @@ function trim(clip: Clip, edge: ClipEdge, shift: number): ClipDraft {
     return { id: clip.id, start: next.start, duration: next.duration, edge, at }
 }
 
+/** Ролик, который несут: он сам или копия прошедшего. */
+let carried: Carried | null = null
+
+/** Можно ли взять ролик. Нет — сообщает почему. */
+function take(clip: Clip): boolean {
+    const date = schedule.dateOf(clip.id)
+    const allowed = together.isPast(clip.id)
+        ? schedule.checkEdit(undefined, broadcast.today!)
+        : schedule.checkRemove(clip, date)
+
+    carried = allowed ? schedule.take(clip, date) : null
+    return allowed
+}
+
 const {
     draft,
     start: startClipDrag,
     cancel: cancelClipDrag,
 } = useClipDrag(view, {
-    allowed: (clip, action) =>
-        action === 'move' && together.isGroup.value
-            ? together.check()
-            : schedule.checkRemove(clip, schedule.dateOf(clip.id)),
+    allowed: (clip, action) => {
+        carried = null
+        if (action !== 'move') return schedule.checkRemove(clip, schedule.dateOf(clip.id))
+        return together.isGroup.value ? together.check() : take(clip)
+    },
     move: (clip, shift) => {
         const { id, duration } = clip
 
@@ -134,26 +150,24 @@ const {
             const plan = together.planFor(clip, clip.start + shift, tolerance.value)
 
             together.plan.value = plan
-            layerDrag.show(plan?.layers ?? [])
+            layerDrag.preview(plan?.all ?? null)
             return { id, start: clip.start + (plan?.shift ?? 0), duration }
         }
         const date = schedule.dateOf(id)
         const wanted = clip.start + shift
-        const onAir = schedule.isLocked(clip, date)
+        const onAir = !carried?.fresh && schedule.isLocked(clip, date)
         // Прямой эфир можно только вынести вверх.
-        if (onAir && clip.kind !== 'clip') return { id, start: clip.start, duration }
-        const air = schedule.snappedAirStart(clip, wanted, tolerance.value, date)
-
-        if (air !== null) {
-            layerDrag.show([])
-            const kind = onAir ? 'seek' : air === broadcast.position ? 'start' : 'middle'
-
-            return { id, start: air, duration, air: kind }
+        if (!carried || (onAir && clip.kind !== 'clip')) return { id, start: clip.start, duration }
+        if (onAir) {
+            layerDrag.preview(null)
+            return { id, start: schedule.snappedAirStart(clip, wanted, tolerance.value, date), duration, air: 'seek' }
         }
-        const start = schedule.snappedSlotFor(wanted, duration, tolerance.value, date, id) ?? clip.start
-        const next = cutByNext({ ...clip, start }, schedule.lineOf(date))
+        const from = carried.clip.start
+        const landing = schedule.landing(carried, from + shift, tolerance.value)
 
-        return showFollowed(next) ? { id, start, duration: next.duration } : { id, start: clip.start, duration }
+        layerDrag.preview(typeof landing === 'string' || landing.air ? null : landing.layers)
+        // Копия, которой некуда лечь, остаётся под указателем, а сам ролик — на своём месте.
+        return draftOf(carried, landing, carried.fresh ? from + shift : from)
     },
     resize: (clip, shift) => {
         const wanted = Math.round((clip.duration + shift) / RESIZE_STEP) * RESIZE_STEP
@@ -169,19 +183,28 @@ const {
 
         if (out) void dragOut(id, out)
         else if (action === 'move' && together.isGroup.value) dropGroup(id, start)
-        else if (air) void dropOnAir(change, air)
-        else if (action === 'move') schedule.move(id, start)
+        else if (air === 'seek') void seek(change)
+        else if (action === 'move') void lay(change)
         else if (edge) schedule.trim(id, edge, edge === 'start' ? start : start + duration)
         else schedule.resize(id, duration)
     },
-    // Выбранные элементы выносом не удаляются, а с ними и ролики.
-    isOut: (clientY) => !together.isMixed.value && clientY < (section.value?.getBoundingClientRect().top ?? 0),
+    // Выбранные элементы выносом не удаляются, а с ними и ролики. Прошедшее не удаляется вовсе.
+    isOut: (clientY) =>
+        !together.isMixed.value && !together.hasPast() && clientY < (section.value?.getBoundingClientRect().top ?? 0),
 })
+
+function draftOf(item: Carried, landing: Landing | string, otherwise: number): ClipDraft {
+    const { id, duration } = item.clip
+    if (typeof landing === 'string') return { id, start: otherwise, duration, carried: item, landing }
+    const { clip, air } = landing
+
+    return { id, start: clip.start, duration: clip.duration, air, carried: item, landing }
+}
 
 function dropGroup(id: string, start: number) {
     const clip = findClip(id)
 
-    if (clip) together.moveTo(clip, start)
+    if (clip) void together.moveTo(clip, start)
 }
 
 watch(
@@ -189,24 +212,33 @@ watch(
     (change) => {
         if (change) return
         together.plan.value = null
-        layerDrag.show([])
+        layerDrag.preview(null)
     },
     { flush: 'sync' },
 )
 
 /** Ролик, который отпустили в эфире: пока вопрос на экране, он стоит на новом месте. */
-const asked = ref<ClipDraft | null>(null)
+const asked = shallowRef<ClipDraft | null>(null)
 const shownDraft = computed(() => draft.value ?? asked.value)
 
-async function dropOnAir({ id, start, duration }: ClipDraft, air: AirMove) {
+async function seek({ id, start, duration }: ClipDraft) {
     const date = schedule.dateOf(id)
     const clip = findClip(id)
     if (!clip || (start === clip.start && schedule.airRange(clip, date))) return
 
-    asked.value = { id, start, duration, air }
-    if (air === 'seek') await schedule.seek(id, () => schedule.airPlace(clip, start), date)
-    else await schedule.startNow(id, air === 'start' ? null : start, date)
+    asked.value = { id, start, duration, air: 'seek' }
+    await schedule.seek(id, () => schedule.airPlace(clip, start), date)
     asked.value = null
+}
+
+/** Кладёт то, что несли. Пока сервер или человек отвечает, оно видно на новом месте. */
+async function lay(change: ClipDraft) {
+    const { carried: item, landing } = change
+    if (!item || landing === undefined) return
+
+    asked.value = change
+    await schedule.put(item, landing)
+    if (asked.value?.id === change.id) asked.value = null
 }
 
 function airText(clip: Clip, start: number, air: AirMove) {
@@ -214,13 +246,34 @@ function airText(clip: Clip, start: number, air: AirMove) {
     return `${air === 'seek' ? 'Эфир' : 'Начнётся'} с ${timer(schedule.airPlace(clip, start))}`
 }
 
-/** День клипа, который тащат. */
-const draftDate = computed(() => (shownDraft.value ? schedule.dateOf(shownDraft.value.id) : ''))
+const shorten = (name: string) => (name.length > NAME_LETTERS ? `${name.slice(0, NAME_LETTERS).trimEnd()}…` : name)
+
+/** Подпись места: когда начнётся, что заменит и где его оборвут. */
+function placeText(item: Carried, landing: Landing | string) {
+    if (typeof landing === 'string') return landing
+    const { clip, clips, air } = landing
+    const time = air ? airText(item.clip, clip.start, air) : schedule.timeText(clip.start)
+    const instead = landing.replaced ? `, вместо «${shorten(landing.replaced.name)}»` : ''
+    const cut = schedule.cutText(item.clip, clip, clips)
+
+    return `${time}${instead}${cut && `. ${cut}`}`
+}
+
+/** Клип, который тащат. */
+const draftClip = computed(() => shownDraft.value?.carried?.clip ?? findClip(shownDraft.value?.id))
+/** День, от которого считается его время. */
+const draftDate = computed(() => {
+    const { value: change } = shownDraft
+    if (!change) return ''
+    return change.carried ? (broadcast.today ?? '') : schedule.dateOf(change.id)
+})
 /** Какими станут дни, если отпустить то, что тащат. */
 const preview = computed(() => {
     if (together.plan.value) return together.plan.value.days
     const change = shownDraft.value
-    const clip = findClip(change?.id)
+    const clip = draftClip.value
+    const landing = dropPlace.value?.landing ?? change?.landing
+    if (landing) return typeof landing === 'string' ? NO_CHANGE : landing.days
     if (!change || !clip) return NO_CHANGE
     const { start, duration, air } = change
     if (air) return schedule.cut(placeOnAir(schedule.clipsOf(draftDate.value), clip, start), draftDate.value)
@@ -231,7 +284,9 @@ const preview = computed(() => {
 const draggedIds = computed(() => {
     const { value: change } = shownDraft
     if (!change) return NO_CLIPS
-    const ids = together.plan.value ? schedule.selectedClips : [change.id]
+    // Группа упёрлась — прошедший ролик не поднят, он на своём месте.
+    const own = together.isPast(change.id) ? [] : [change.id]
+    const ids = together.plan.value?.clips ?? own
 
     return new Set(ids.flatMap((id) => [id, ...(schedule.wholes.get(id)?.parts ?? []).map((part) => part.id)]))
 })
@@ -372,22 +427,38 @@ function openPack(pack: HTMLElement, clientX: number) {
 
 // Ролик из «Медиа»
 
-const dropPlace = ref<{ date: string; media: ClipSource; start: number; duration: number } | null>(null)
+interface DropPlace {
+    date: string
+    media: ClipSource
+    start: number
+    duration: number
+    carried: Carried
+    landing: Landing
+}
 
-function placeFor(item: DragItem, { clientX }: DropPoint) {
+const dropPlace = shallowRef<DropPlace | null>(null)
+/** Ролик, который несут из «Медиа»: пока его держат, он один и тот же. */
+let brought: { media: ClipSource; carried: Carried } | null = null
+
+function placeFor(item: DragItem, { clientX }: DropPoint): DropPlace | null {
     if (item.type === 'folder' || !schedule.canEdit || item.clip.duration <= 0) return null
     // Над столбцом названий ролик встаёт к левому краю ленты.
     const { date, seconds } = view.pointAt(Math.max(clientX, view.viewLeft()))
-    if (!schedule.days[date]) return null
-    const start = schedule.snappedSlotFor(seconds, item.clip.duration, tolerance.value, date)
+    const { today, dayLength } = broadcast
+    if (!schedule.days[date] || !today) return null
+    if (brought?.media !== item.clip)
+        brought = { media: item.clip, carried: { clip: createClip(item.clip, 0), fresh: true, layers: [] } }
+    const { carried: own } = brought
+    const wanted = seconds + daysBetween(today, date) * dayLength
+    const landing = schedule.landing(own, wanted, tolerance.value)
+    if (typeof landing === 'string') return null
+    const { clip, date: home } = startDay(landing.clip, today, dayLength)
 
-    if (start === null) return null
-    const { duration } = cutByNext(createClip(item.clip, start), schedule.lineOf(date))
-
-    return { date, media: item.clip, start, duration }
+    return { date: home, media: item.clip, start: clip.start, duration: clip.duration, carried: own, landing }
 }
 
 function leaveDrop() {
+    if (dropPlace.value) layerDrag.preview(null)
     dropPlace.value = null
     view.stopEdgeScroll()
 }
@@ -397,6 +468,7 @@ useDropTarget('timeline', {
         if (item.type !== 'folder' && ui.timelineLocked)
             return schedule.checkEdit(undefined, view.pointAt(point.clientX).date)
         dropPlace.value = placeFor(item, point)
+        layerDrag.preview(!dropPlace.value || dropPlace.value.landing.air ? null : dropPlace.value.landing.layers)
         if (item.type !== 'folder') view.edgeScroll(point.clientX, refreshDrag)
         return dropPlace.value !== null
     },
@@ -404,7 +476,8 @@ useDropTarget('timeline', {
     drop: (item, point) => {
         const place = placeFor(item, point)
 
-        if (place) schedule.add(place.media, place.start, place.date)
+        brought = null
+        if (place) void lay(draftOf(place.carried, place.landing, 0))
     },
 })
 
@@ -416,29 +489,39 @@ const shownGap = computed(() => {
     return schedule.isOnAir(gap, selectedDate) || !schedule.isLocked(gap, selectedDate) ? gap : null
 })
 
+const labelRoom = (text: string) => Math.max(LABEL_ROOM, text.length * LETTER_ROOM)
+
+function labelOf(
+    { start, carried: item, landing }: Pick<ClipDraft, 'start' | 'carried' | 'landing'>,
+    clip: Clip | undefined,
+    air: AirMove | undefined,
+) {
+    if (item && landing !== undefined) return placeText(item, landing)
+    return air && clip ? airText(clip, start, air) : schedule.timeText(start)
+}
+
 /** Начало клипа, который тащат: на узком клипе подписи не видно. */
 const dragged = computed(() => {
     const change = shownDraft.value
-    const own = change && !change.edge && change.lift === undefined ? change.start : null
-    const start = dropPlace.value?.start ?? own
-    if (start === null) return null
-    const clip = findClip(change?.id)
+    const place = dropPlace.value ?? (change && !change.edge && change.lift === undefined ? change : null)
+    if (!place) return null
+    const clip = draftClip.value
+    const air = dropPlace.value ? dropPlace.value.landing.air : change?.air
+    const text = labelOf(place, clip, air)
+    if (air) return { x: headX.value ?? 0, text, air: true }
+    const x = view.xOf({ date: dropPlace.value?.date ?? draftDate.value, seconds: place.start })
 
-    if (change?.air && clip) return { x: headX.value ?? 0, text: airText(clip, start, change.air), air: true }
-
-    return {
-        x: view.xOf({ date: dropPlace.value?.date ?? draftDate.value, seconds: start }),
-        text: schedule.timeText(start),
-        air: false,
-    }
+    return { x: Math.min(x, view.scrollLeft.value + view.width.value - labelRoom(text)), text, air: false }
 })
 /** Клип, который тащат мышью: его копия идёт за указателем поверх дорожки и панелей. */
 const lifted = computed(() => {
     const change = draft.value
-    const clip = findClip(change?.id)
+    const clip = draftClip.value
     if (change?.lift === undefined || !clip) return null
     const { start, duration, lift, out, air } = change
     const day = view.xOf({ date: draftDate.value, seconds: 0 }) - view.scrollLeft.value
+    const text = out ? TEXTS.remove : labelOf(change, clip, air)
+    const room = labelRoom(text)
     const block: Block = { key: 'lifted', segment: clip, start, duration, state: 'future', count: 1 }
 
     return {
@@ -449,14 +532,16 @@ const lifted = computed(() => {
         top: `calc(var(--row) * ${layers.tracks.length} - ${view.scrollTop.value + lift}px)`,
         label:
             air && !out
-                ? `clamp(90px, ${(headX.value ?? 0) - view.scrollLeft.value}px, 100% - 90px)`
-                : `${Math.min(Math.max(day + start * pixels.value, 0), view.width.value - LABEL_ROOM)}px`,
-        text: out ? TEXTS.remove : air ? airText(clip, start, air) : schedule.timeText(start),
+                ? `clamp(${room / 2}px, ${(headX.value ?? 0) - view.scrollLeft.value}px, 100% - ${room / 2}px)`
+                : `${Math.max(0, Math.min(day + start * pixels.value, view.width.value - room))}px`,
+        text,
     }
 })
 /** Какой вид у указателя, пока тянут. */
 const dragKind = computed(() => {
-    const { action } = layerDrag
+    const { action, copies } = layerDrag
+    if (together.plan.value?.copied || draft.value?.carried?.fresh || (action.value && copies.value.length))
+        return 'copy'
     if (marker.dragging.value || lifted.value || together.plan.value || action.value === 'move') return 'move'
     return draft.value || action.value ? 'edge' : undefined
 })
@@ -580,7 +665,7 @@ function click(event: MouseEvent) {
 
 async function moveByKey(clip: Clip, shift: number) {
     const moved = together.isGroup.value
-        ? together.moveTo(clip, clip.start + shift)
+        ? await together.moveTo(clip, clip.start + shift)
         : schedule.move(clip.id, clip.start + shift) !== null
     if (!moved) return
     await nextTick()
@@ -1013,6 +1098,9 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
 /* Указатель уходит с ролика и с его края, а вид должен остаться до отпускания. */
 .pult:has(.tl[data-drag='move']) * {
     cursor: grabbing !important;
+}
+.pult:has(.tl[data-drag='copy']) * {
+    cursor: copy !important;
 }
 .pult:has(.tl[data-drag='edge']) * {
     cursor: ew-resize !important;

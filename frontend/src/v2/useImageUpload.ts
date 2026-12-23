@@ -1,7 +1,7 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 
 import * as api from './api'
-import { freeImageName, imageProblem, withoutExtension } from './media'
+import { freeImageName, imageProblem, serverFile, withoutExtension } from './media'
 import { toJpeg, toPng, withPicture } from './picture'
 import { useBroadcast } from './stores/broadcast'
 import { useMedia } from './stores/media'
@@ -57,8 +57,10 @@ export function useImageUpload({ format = 'jpg', folder = '', wrongType }: Image
     let active: api.Upload | undefined
     let cancelled = false
 
-    async function upload(file: File): Promise<ClipSource | null> {
+    async function upload(source: File): Promise<ClipSource | null> {
         if (uploading.value) return null
+        const file = serverFile(source)
+
         problem.value = imageProblem(file, wrongType)
         if (problem.value) return null
         const { channel } = useBroadcast()
@@ -77,8 +79,12 @@ export function useImageUpload({ format = 'jpg', folder = '', wrongType }: Image
             await active.done
             await useMedia().load(folder)
             if (cancelled) return null
-            const source = api.joinPath(folder, fileName)
-            return { source, name: withoutExtension(fileName), duration: 0, kind: 'clip' }
+            return {
+                source: api.joinPath(folder, fileName),
+                name: withoutExtension(fileName),
+                duration: 0,
+                kind: 'clip',
+            }
         } catch (error) {
             if (!cancelled) problem.value = `«${file.name}» не загружена: ${api.errorText(error)}`
             return null

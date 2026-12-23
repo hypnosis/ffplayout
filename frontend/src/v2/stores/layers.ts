@@ -4,9 +4,10 @@ import { watch } from 'vue'
 import { useConfig } from '@/stores/config'
 import * as api from '../api'
 import { createLayerDrafts, type SaveProblem } from '../drafts'
-import { drawLayer, PictureGone } from '../layerPicture'
+import { drawLayer, fitHeight, type LayerBox, PictureGone } from '../layerPicture'
 import {
     blankPicture,
+    changeTracks,
     copySpot,
     cropToSpan,
     isCrowded,
@@ -29,11 +30,13 @@ import {
     placeSpan,
     type PlacedPicture,
     present,
+    shiftLayers,
     showsPicture,
     type TimeLimits,
     type Track,
     tracksOf,
     withKind,
+    withChanges,
 } from '../layers'
 import {
     airProblem,
@@ -46,6 +49,7 @@ import {
     expiredLayers,
     idlePictures,
     isEdited,
+    isOutdated,
     keepEmptied,
     type LayerChange,
     type LayersStep,
@@ -59,10 +63,12 @@ import {
     refusalText,
     renameCommand,
     renamePicture,
+    retryStale,
     returnLayers,
     reverseLayers,
     revertLayers,
     type RevertMode,
+    samePicture,
     scheduleCommand,
     type SeenLayer,
     settleForeign,
@@ -75,6 +81,7 @@ import { baseName } from '../media'
 import { serverPath, toServerPath } from '../paths'
 import { isInside, relativeSource } from '../schedule'
 import { TEXTS } from '../texts'
+import { isLate, placeAfterLive, stageOf } from '../tracks'
 import type { RibbonPoint } from '../timeline'
 import { openWindows, windowId } from '../windows'
 import { useBroadcast } from './broadcast'
@@ -89,6 +96,7 @@ const RETRY_MS = 5000
 /** Столько картинка должна быть лишней до удаления: её могли загрузить в другом окне и ещё не записать в слой. */
 const UNUSED_MS = 5 * 60_000
 const CHANGED = 'Элементы изменились, повторите'
+const TOO_LATE = 'Это время уже прошло'
 /** На эти ответы сервер пишет свой английский текст. */
 const REFUSALS = [400, 404, 409, 500]
 
@@ -101,6 +109,8 @@ export interface LayerCard {
     fresh: boolean
     /** Картинка, которой больше нет в «Медиа». */
     gone?: string
+    /** Картинку только что выбрали, под высоту кадра её ещё не подгоняли. */
+    picked?: boolean
 }
 
 export interface LayerUse {
@@ -127,8 +137,15 @@ let tidiedAt = 0
 let unusedSince: Record<string, number> = {}
 /** Неотправленные правки и когда их сделали. */
 let stamped: LayerChange[] = []
+/** Дорожки удалось записать в браузер. Нет — они есть только в памяти, и перечитывать нечего. */
+let tracksStored = true
+/** Слои, которые не удалось перерисовать под этот размер кадра. */
+const unfit = new Set<string>()
 /** Какой картинкой нарисован слой с таким видом. */
 const drawn = new Map<string, string>()
+
+/** Путь картинки для сервера: он отрезает имя корневой папки и файл из одноимённой папки не нашёл бы. */
+const sourceOf = (path: string, root: string) => (serverPath(path, root) === path ? path : toServerPath(path, root))
 
 const tracksKey = (channel: number) => `pult-tracks-${channel}`
 
@@ -148,9 +165,43 @@ function readTracks(channel: number): { kept: Track[]; mainName: string | null }
 function writeTracks(channel: number, tracks: { kept: Track[]; mainName: string | null }) {
     try {
         localStorage.setItem(tracksKey(channel), JSON.stringify(tracks))
+        return true
     } catch {
         // Хранилище закрыто: дорожки проживут до закрытия вкладки.
+        return false
     }
+}
+
+/** Снова включает показ заглушек `ids` на канале, с которого ушли: и в его черновике, и на сервере. */
+async function showAgain(channel: number, ids: readonly number[], dayStart: number) {
+    const draft = drafts.list(channel).find(({ owner }) => owner === windowId)?.draft
+
+    if (draft) {
+        const changes = draft.changes.map((change) =>
+            change.want && ids.includes(change.id) ? { ...change, want: present(change.want) } : change,
+        )
+        drafts.write(channel, { ...draft, changes })
+    }
+    const run = async () => {
+        const status = await api.getLayers(channel)
+        const hidden = Object.values(readLayers(status.layers, dayStart)).filter(
+            ({ layer }) => layer.missing && ids.includes(layer.id),
+        )
+        let { revision } = status
+
+        for (const seen of hidden) {
+            const { command } = scheduleCommand(present(seen.layer), seen, dayStart)
+
+            revision = (await api.layerCommand(channel, revision, command)).revision
+            await pause()
+        }
+    }
+
+    await retryStale(
+        run,
+        async () => undefined,
+        (error) => api.isStatus(error, 409),
+    )
 }
 
 /** Слои над эфиром: дорожки, выбор, карточка и обмен с сервером. */
@@ -266,6 +317,8 @@ export const useLayers = defineStore('pult-layers', {
                 stamped = []
                 ownTaken = false
                 drawn.clear()
+                unfit.clear()
+                tracksStored = true
                 this.$reset()
                 this.channel = channel
                 Object.assign(this, readTracks(channel))
@@ -293,7 +346,7 @@ export const useLayers = defineStore('pult-layers', {
 
                 this.accept(status)
                 this.loadError = ''
-                if (taken || this.drafted) void this.save()
+                if (taken || this.drafted || this.outdated().length) void this.save()
                 else this.sweep(status)
             } catch (error) {
                 // О потере связи уже сообщает строка состояния.
@@ -396,6 +449,7 @@ export const useLayers = defineStore('pult-layers', {
             const broadcast = useBroadcast()
             const refused = new Map<number, unknown>()
             const repeated = new Set<number>()
+            const isPast = (layer: Layer) => isOver(layer, this.now ?? -Infinity)
             let wrote = false
 
             this.saving = true
@@ -420,7 +474,11 @@ export const useLayers = defineStore('pult-layers', {
                         repeated.clear()
                     }
                     const { held } = useSchedule()
-                    const next = this.pending.find(({ id }) => !refused.has(id) && !held.has(id))
+                    const ready = this.pending.filter(({ id }) => !refused.has(id) && !held.has(id))
+                    // Вышедшие элементы подождут: остальным надо успеть в эфир.
+                    const urgent = ready.find(({ id }) => !this.layers.some((item) => item.id === id && isPast(item)))
+                    const [redraw] = this.outdated().filter((id) => !refused.has(id))
+                    const next = urgent ?? (redraw === undefined ? ready[0] : { id: redraw, task: 'draw' as const })
                     if (!next) break
                     const { id } = next
 
@@ -443,9 +501,15 @@ export const useLayers = defineStore('pult-layers', {
                                 repeated.add(id)
                                 continue
                             }
+                            if (/limit/i.test((error as Error).message) && (await this.makeRoom())) {
+                                await pause()
+                                continue
+                            }
+                            if (own !== session) return false
                         }
                         delete this.sent[id]
                         refused.set(id, error)
+                        if (id === redraw) unfit.add(`${id} ${this.canvas}`)
                     }
                     await pause()
                 }
@@ -496,6 +560,11 @@ export const useLayers = defineStore('pult-layers', {
                 if (task === 'clear') return clearCommand(id)
                 try {
                     if (task === 'draw') {
+                        const { storageRoot } = useBroadcast()
+                        const past = seen && isOver(want, this.now ?? -Infinity)
+                        const same = past && samePicture(want, seen, storageRoot)
+                        if (same)
+                            return drawCommand(want, seen, { ...same, source: sourceOf(same.source, storageRoot) })
                         return drawCommand(
                             want,
                             seen,
@@ -540,7 +609,8 @@ export const useLayers = defineStore('pult-layers', {
             const channel = this.channel!
             const folder = overlayFolder(channel)
             const { storageRoot } = useBroadcast()
-            const { file, position, size } = await drawLayer(look, this.canvas, (path) =>
+            const { canvas } = this
+            const { file, position, size } = await drawLayer(look, canvas, (path) =>
                 api.getPreviewUrl(channel, path).catch((error) => {
                     throw api.isStatus(error, 404) ? new PictureGone(baseName(path)) : error
                 }),
@@ -554,10 +624,23 @@ export const useLayers = defineStore('pult-layers', {
                 }
             }
             this.remember(look, path)
-            // Сервер отрезает от пути имя корневой папки, и файл из одноимённой папки он бы не нашёл.
-            const source = serverPath(path, storageRoot) === path ? path : toServerPath(path, storageRoot)
+            return { source: sourceOf(path, storageRoot), position, size, canvas }
+        },
 
-            return { source, position, size }
+        /** Идущие и будущие слои, нарисованные под прежний размер кадра: их пора записать заново. */
+        outdated(): number[] {
+            const { now, canvas } = this
+            const allowed = useBroadcast().online && useSchedule().canWrite && !this.blockHint
+            if (now === null || !allowed) return []
+
+            return this.layers
+                .filter((layer) => !layer.missing && !isOver(layer, now) && !unfit.has(`${layer.id} ${canvas}`))
+                .filter((layer) => {
+                    const seen = this.base[layer.id]
+
+                    return seen && isOutdated(seen, canvas) && !taskFor(layer, seen)
+                })
+                .map(({ id }) => id)
         },
 
         /** Чью версию изменившихся слоёв оставить. `null` — закрыли без выбора. */
@@ -593,21 +676,16 @@ export const useLayers = defineStore('pult-layers', {
             const { online, dayStart } = useBroadcast()
             const { channel, now } = this
             const allowed = online && useSchedule().canWrite && !this.blockHint
-            if (channel === null || now === null || sweeping || this.unsaved || !allowed) return
+            if (channel === null || now === null || sweeping || this.saving || !allowed) return
             const own = session
             const stopped = () => own !== session || this.saving
-            const skip = new Set(drafts.list(channel).flatMap(({ draft }) => draft.changes.map(({ id }) => id)))
+            const skip = this.waiting()
             const expired = expiredLayers(records, { now, clock: Date.now(), dayStart, skip })
             const run = async () => {
                 for (const id of expired) {
                     if (stopped() || this.revision === null) return
-                    commands++
-                    const { revision } = await api.layerCommand(channel, this.revision, clearCommand(id).command)
+                    await this.drop(id)
                     if (own !== session) return
-                    this.revision = revision
-                    this.layers = this.layers.filter((layer) => layer.id !== id)
-                    delete this.base[id]
-                    this.forget([id])
                     await pause()
                 }
                 await this.tidyPictures(stopped)
@@ -620,6 +698,58 @@ export const useLayers = defineStore('pult-layers', {
                 })
 
             sweeping = current
+        },
+
+        /** Слои с неотправленными правками, своими и других окон. */
+        waiting(): Set<number> {
+            const changes = drafts.list(this.channel!).flatMap(({ draft }) => draft.changes)
+
+            return new Set([...this.pending, ...changes].map(({ id }) => id))
+        },
+        /** Убирает слой с сервера без шага отмены. */
+        async drop(id: number) {
+            const own = session
+
+            commands++
+            const { revision } = await api.layerCommand(this.channel!, this.revision!, clearCommand(id).command)
+            if (own !== session) return
+            this.revision = revision
+            this.layers = this.layers.filter((layer) => layer.id !== id)
+            delete this.base[id]
+            this.forget([id])
+        },
+        /** На сервере нет места: убирает самый старый из вышедших слоёв. `false` — убирать нечего или не вышло. */
+        async makeRoom(): Promise<boolean> {
+            const own = session
+            const isStale = (error: unknown) => own === session && api.isStatus(error, 409)
+            const reread = async () => {
+                const status = await api.getLayers(this.channel!)
+                if (own === session) this.accept(status)
+            }
+
+            try {
+                return await retryStale(async () => own === session && (await this.dropOldest()), reread, isStale)
+            } catch (error) {
+                if (!isStale(error)) throw error
+                this.revision = null
+                return false
+            }
+        },
+        async dropOldest(): Promise<boolean> {
+            const now = this.now ?? -Infinity
+            const waiting = this.waiting()
+            const [oldest] = this.layers
+                .filter((layer) => {
+                    const seen = this.base[layer.id]?.layer
+
+                    return seen && isOver(seen, now) && isOver(layer, now) && !waiting.has(layer.id)
+                })
+                .filter(({ id }) => id !== this.card?.layer.id)
+                .sort((a, b) => a.start - b.start)
+            if (!oldest) return false
+
+            await this.drop(oldest.id)
+            return true
         },
 
         /** Удаляет картинки пульта, которых давно нет ни в слоях, ни в черновиках, ни в отмене. */
@@ -719,11 +849,16 @@ export const useLayers = defineStore('pult-layers', {
             useHistory().push({ layers: step })
             this.put(layers, kept, mainName)
         },
+        /** Берёт из браузера дорожки, какими их оставило последнее окно. Вызывают перед каждой правкой дорожек. */
+        syncTracks() {
+            if (tracksStored) Object.assign(this, readTracks(this.channel!))
+        },
         put(layers: Layer[], kept?: Track[], mainName?: string | null) {
+            this.syncTracks()
             this.kept = kept ?? keepEmptied(this.kept, this.tracks, layers)
             this.layers = layers
             if (mainName !== undefined) this.mainName = mainName
-            writeTracks(this.channel!, { kept: this.kept, mainName: this.mainName })
+            tracksStored = writeTracks(this.channel!, { kept: this.kept, mainName: this.mainName })
             this.keepDraft()
             if (!this.pending.length) return
             if (useBroadcast().online) void this.save()
@@ -757,7 +892,8 @@ export const useLayers = defineStore('pult-layers', {
             const last = ids.at(-1)
 
             if (date) useSchedule().hold([date], diffLayers(this.shown, next))
-            this.put(next, tracks?.before, mainName?.before)
+            this.syncTracks()
+            this.put(next, tracks && changeTracks(this.kept, tracks.after, tracks.before), mainName?.before)
             if (mode !== 'layers') {
                 this.selected = this.selected.filter((id) => next.some((layer) => layer.id === id))
                 return
@@ -768,6 +904,7 @@ export const useLayers = defineStore('pult-layers', {
 
         addTrack() {
             if (!this.checkEdit()) return
+            this.syncTracks()
             this.commit(this.layers, { kept: [...this.kept, newTrack(this.tracks)] })
             this.selected = this.card ? this.selected : []
         },
@@ -778,6 +915,7 @@ export const useLayers = defineStore('pult-layers', {
             if (!title || !track || title === track.name || !this.checkEdit()) return
             const rename = <T extends Layer | Track>(item: T, own: number) =>
                 own === id ? { ...item, name: title } : item
+            this.syncTracks()
             const isKept = this.kept.some((item) => item.id === id)
 
             this.commit(
@@ -814,6 +952,7 @@ export const useLayers = defineStore('pult-layers', {
                 if (!find()) return usePultUi().say(CHANGED)
             }
             if (this.card?.layer.track === id) this.card = this.picker = null
+            this.syncTracks()
             this.commit(
                 this.layers.filter((layer) => layer.track !== id),
                 { kept: this.kept.filter((item) => item.id !== id) },
@@ -833,20 +972,33 @@ export const useLayers = defineStore('pult-layers', {
             if (!this.hasRoom([layer])) return
 
             usePultUi().withdraw()
-            this.card = { layer, origin: null, fresh: true }
+            this.card = { layer, origin: null, fresh: true, picked: look.kind === 'graphic' }
             this.selected = [layer.id]
         },
-        /** Меняет место и длину слоёв одним шагом. Слой из открытой карточки меняется в ней. */
-        change(layers: Layer[]) {
-            if (!this.checkEdit() || !this.hasRoom(layers)) return
-            const next = new Map(layers.map((layer) => [layer.id, layer]))
-            const edited = this.card && next.get(this.card.layer.id)
+        /** Меняет место и длину слоёв одним шагом и добавляет копии `added`. Слой из открытой карточки меняется в ней. */
+        change(layers: readonly Layer[], added: readonly Layer[] = []) {
+            if (!this.checkEdit() || !this.hasRoom([...layers, ...added])) return
+            const { card, limits } = this
+            // Пока элемент тащили, он мог выйти.
+            const late = layers.some((layer) => {
+                const now = this.shown.find(({ id }) => id === layer.id)
 
-            if (edited) {
-                this.card!.layer = edited
-                next.delete(edited.id)
-            }
-            this.commit(this.layers.map((layer) => next.get(layer.id) ?? layer))
+                return now && limits && isLate(now, layer, limits.from)
+            })
+            if (late) return usePultUi().say(TOO_LATE)
+            const edited = card && layers.find(({ id }) => id === card.layer.id)
+
+            if (edited) card.layer = withChanges([card.layer], [edited])[0]!
+            this.commit(
+                withChanges(
+                    this.layers,
+                    layers.filter((layer) => layer !== edited),
+                    added,
+                ),
+            )
+            if (!added.length) return
+            const known = new Set(this.shown.map(({ id }) => id))
+            this.selected = [...layers, ...added].map(({ id }) => id).filter((id) => known.has(id))
         },
         /** Ставит элементы на места, куда их увезли ролики этих дней. На сервер они уйдут после дней. */
         follow(next: Layer[], dates: readonly string[]) {
@@ -918,12 +1070,25 @@ export const useLayers = defineStore('pult-layers', {
             this.selected = copies.map(({ id }) => id)
             return true
         },
+        /** Элемент уже вышел: удалить и обрезать его нельзя, а поставить снова можно. */
+        isPast(layer: Layer) {
+            return this.limits !== null && stageOf(layer, this.limits.from) === 'past'
+        },
         /** Спрашивает и удаляет слои одним шагом, потом предлагает «Вернуть». `true` — удалены. */
         async remove(ids: number[]): Promise<boolean> {
+            // Новый элемент ещё нигде не записан, удалять нечего.
+            if (this.card?.fresh && ids.every((id) => id === this.card!.layer.id)) {
+                this.cancelCard()
+                return true
+            }
             const ui = usePultUi()
             const find = () => this.shown.filter(({ id }) => ids.includes(id))
             const targets = find()
             if (!targets.length || !this.checkEdit()) return false
+            if (targets.some((layer) => this.isPast(layer))) {
+                ui.say(TEXTS.past)
+                return false
+            }
             const name = targets.length > 1 ? layerCount(targets.length) : `«${layerTitle(targets[0]!.look)}»`
 
             if (!(await ui.ask({ title: `Удалить ${name}?`, yes: TEXTS.remove, danger: true }))) return false
@@ -969,8 +1134,18 @@ export const useLayers = defineStore('pult-layers', {
             if (!card) return
             const { layer } = card
             const missing = layer.missing && look.kind === 'graphic' && look.picture?.path === layer.look.picture?.path
+            const picked = card.picked || (look.kind === 'graphic' && layer.look.kind !== 'graphic')
 
-            this.card = { ...card, layer: { ...(missing ? layer : present(layer)), look } }
+            this.card = { ...card, picked, layer: { ...(missing ? layer : present(layer)), look } }
+        },
+        /** Выбранная картинка открылась и встала в `box`: слишком высокую уменьшает под кадр. */
+        fitPicked(box: LayerBox) {
+            const { card } = this
+            if (!card?.picked || card.layer.look.kind !== 'graphic') return
+
+            this.card = { ...card, picked: false }
+            const look = fitHeight(card.layer.look, box, this.canvas)
+            if (look !== card.layer.look) this.editCard(look)
         },
         /** «Готово». Без своих правок только закрывает: элемент мог измениться в другом окне. */
         saveCard() {
@@ -983,9 +1158,15 @@ export const useLayers = defineStore('pult-layers', {
             const rest = this.layers.filter(({ id }) => id !== layer.id)
             const row = rest.filter(({ track }) => track === layer.track)
 
-            if (isOver(layer, this.now!)) return ui.say('Это время уже прошло')
-            // Пока карточка была открыта, место могли занять в другом окне.
-            if (row.some((item) => item.start < layer.start + layer.duration && !isOver(item, layer.start))) {
+            if (isOver(layer, this.now!)) {
+                if (!card.fresh) return ui.say(TOO_LATE)
+                // Новый элемент писали дольше, чем он стоит: встаёт сразу за LIVE.
+                const shift = placeAfterLive(layer, limits).start - layer.start
+                const next = shiftLayers([layer], { shift, rows: 0 }, rest, this.tracks, limits, spans)
+                if (!next) return ui.say('Здесь нет свободного места')
+                layer = next[0]!
+            } else if (row.some((item) => item.start < layer.start + layer.duration && !isOver(item, layer.start))) {
+                // Пока карточка была открыта, место могли занять в другом окне.
                 const moved = moveLayers([layer], { shift: 0, rows: 0 }, rest, this.tracks, limits, { spans })
                 if (!moved) return ui.say('Здесь нет свободного места')
                 layer = moved[0]!
@@ -1004,7 +1185,9 @@ export const useLayers = defineStore('pult-layers', {
             const stored = this.layers.find(({ id }) => id === card.layer.id)
             // Вместо заглушки встаёт новый элемент: прежний записан на сервере без места в кадре.
             const revived = stored?.missing && !card.layer.missing
-            const layer = revived ? { ...card.layer, id: newLayerId() } : card.layer
+            // Дорожку могли переименовать в другом окне.
+            const name = this.tracks.find(({ id }) => id === card.layer.track)?.name ?? card.layer.name
+            const layer = { ...card.layer, name, ...(revived && { id: newLayerId() }) }
 
             if (revived) {
                 this.selected = this.selected.map((id) => (id === stored.id ? layer.id : id))
@@ -1042,8 +1225,12 @@ export const useLayers = defineStore('pult-layers', {
                 if (!card) return
                 const look = withKind({ ...card.layer.look, picture }, 'graphic')
 
-                this.card = { ...card, layer: { ...present(card.layer), look }, gone: undefined }
-            } else if (picker) this.create(picker, pictureLook(picture))
+                this.card = { ...card, layer: { ...present(card.layer), look }, gone: undefined, picked: true }
+            } else if (picker) {
+                const { limits } = this
+
+                this.create(limits ? placeAfterLive(picker, limits) : picker, pictureLook(picture))
+            }
         },
 
         /** Файл из этой папки или сам файл нужен элементу. `source` — картинка элемента на сервере. */
@@ -1084,6 +1271,9 @@ export const useLayers = defineStore('pult-layers', {
          * действие, которое вернёт всё назад, если файл не удалился.
          */
         async hidePicture(path: string): Promise<() => void> {
+            const own = session
+            const channel = this.channel!
+            const { dayStart } = useBroadcast()
             const now = this.now ?? -Infinity
             const ids = this.layers
                 .filter(
@@ -1106,17 +1296,30 @@ export const useLayers = defineStore('pult-layers', {
                 }
             }
 
+            // На другом канале у элементов бывают те же номера, поэтому там возвращаем показ мимо хранилища.
+            const restore = async () => {
+                if (own === session) return mark(false)
+                await showAgain(channel, ids, dayStart).catch((error) =>
+                    usePultUi().fail('Элементы не сохранены', error),
+                )
+            }
+
             mark(true)
             if (ids.length) await this.flush()
+            if (own !== session) {
+                await restore()
+                throw new Error('канал переключили')
+            }
             if (ids.some((id) => this.base[id] && !this.base[id].layer.missing)) {
                 mark(false)
                 throw new Error('картинка стоит на слое, а убрать её из эфира не вышло')
             }
-            return () => mark(false)
+            return () => void restore()
         },
 
         /** Меняет путь картинки в элементах после переименования файла или папки. Не записалось — бросает ошибку. */
         async renamePicture(from: string, to: string) {
+            const own = session
             const now = this.now ?? -Infinity
             const next = this.layers.map((layer) => (isOver(layer, now) ? layer : renamePicture(layer, from, to)))
             const ids = next.filter((layer, index) => layer !== this.layers[index]).map(({ id }) => id)
@@ -1130,15 +1333,20 @@ export const useLayers = defineStore('pult-layers', {
                     origin: renamePicture(origin, from, to),
                 }
             }
-            if (!ids.length) return
-            this.put(next)
-            await this.flush()
+            if (ids.length) {
+                this.put(next)
+                await this.flush()
+                if (own !== session) return
+            }
             const wrong = ids.some((id) => {
                 const want = this.layers.find((layer) => layer.id === id)
 
                 return want && taskFor(want, this.base[id])
             })
             if (wrong) throw new Error('элементы на слоях не обновились')
+            // Вышедшие ставят снова, путь нужен и им. Их запись никого не держит.
+            const all = this.layers.map((layer) => renamePicture(layer, from, to))
+            if (all.some((layer, index) => layer !== this.layers[index])) this.put(all)
         },
     },
 })

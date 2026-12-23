@@ -134,7 +134,7 @@ function keepLength(layer: Layer, duration: number, { from }: TimeLimits, layers
     return duration - layer.duration === 1 && whole.start >= from && !collides(whole, layers) ? whole : layer
 }
 
-const collides = (layer: Layer, layers: readonly Layer[]) =>
+export const collides = (layer: Layer, layers: readonly Layer[]) =>
     layers.some(
         (item) =>
             item.id !== layer.id && item.track === layer.track && item.start < end(layer) && end(item) > layer.start,
@@ -151,17 +151,37 @@ function slotAfter(slot: Slot, slots: readonly Slot[]) {
     )
 }
 
+/** Ролик, поверх которого положили другой. */
+export interface Replaced {
+    id: string
+    /** Где начинается другой. */
+    from: number
+}
+
+/** Что остаётся от элемента, когда его ролик с `from` заменили. Ролик остался — элемент обрежет граница ролика. */
+function coverFrom(layer: Layer, from: number, stays: boolean): Layer | null {
+    if (layer.start > from - EPSILON) return null
+    return stays ? layer : crop(layer, { from: layer.start, to: Math.floor(from + EPSILON) }, MIN_LAYER_SECONDS)
+}
+
 /**
  * Новые места элементов после того, как ролики переставили из `before` в `after`. Элемент едет со своим роликом. Стоял
  * на всю длину — тянется вместе с ним, короткий остаётся, а что не влезло — обрезается. Ролик убрали — элементы на
  * месте. `played` — ролик, который поставили под LIVE: элементы над тем, что из-за него не вышло, пропадают, а до
- * `now` всё уже показано и не меняется. `null` — два элемента съехались на одном слое.
+ * `now` всё уже показано и не меняется. `replaced` — ролик, поверх которого с `from` положили другой: его элементы
+ * после этого места пропадают. `laid` — ролик, который положили: следующий мог его обрезать, и элементы за новым концом
+ * пропадают, а не достаются соседу. `null` — два элемента съехались на одном слое.
  */
 export function followClips(
     layers: readonly Layer[],
     before: readonly Slot[],
     after: readonly Slot[],
-    { played, now = -Infinity }: { played?: string; now?: number } = {},
+    {
+        played,
+        laid = played,
+        now = -Infinity,
+        replaced,
+    }: { played?: string; laid?: string; now?: number; replaced?: Replaced } = {},
 ): Layer[] | null {
     const target = after.find(({ id }) => id !== null && id === played)
     const isKept = (slot: Slot) => after.some((item) => isSameSlot(item, slot))
@@ -181,12 +201,18 @@ export function followClips(
         const slot = slotOf(layer, before)
         const kept = slot !== null && isKept(slot)
         const stays = slot !== null && slot.id !== null && (kept || slot.id === played)
-        const cut = skipped && !stays ? cutOut(layer, skipped) : layer
+        const covered = replaced && slot?.id === replaced.id
+        const cut = covered
+            ? coverFrom(layer, replaced.from, slotAfter(slot, after) !== undefined)
+            : skipped && !stays
+              ? cutOut(layer, skipped)
+              : layer
         if (!cut) return []
         if (!slot || kept) return [cut]
         const next = slotAfter(slot, after)
         const shift = slot.id !== null && next ? next.anchor - slot.anchor : 0
         const moved = shift ? { ...cut, start: roundUp(cut.start + shift) } : cut
+        if (next && slot.id !== null && slot.id === laid && moved.start > next.end - EPSILON) return []
         // Место, откуда ролик убрали или до которого он больше не достаёт, теперь под другим роликом или заставкой.
         const home = next && overlap(moved, limitsOf(next)) > 0 ? next : slotOf(moved, after)
         const fitted = home ? (cut === layer ? fitInto(moved, home) : moved) : moved
@@ -223,7 +249,7 @@ function skippedBy(
 ): TimeLimits {
     const from = Math.max(start, now)
     const own = clips.find((clip) => clip.id === id)
-    const broken = clips.find((clip) => clip.id !== id && clip.start < start && clip.end > start)
+    const broken = clips.find((clip) => clip.id !== id && clip.start < from && clip.end > from)
     const next = clips.filter((clip) => clip.id !== id && clip.start >= from && isKept(clip)).map((clip) => clip.start)
 
     return { from, to: Math.min(Math.max(until, own?.start ?? 0, broken?.end ?? 0), ...next) }
@@ -251,15 +277,21 @@ function cutOut(layer: Layer, { from, to }: TimeLimits): Layer | null {
 
 /**
  * Копии элементов для повтора ролика. У `layers` время от начала ролика. Что не помещается в повтор, обрезается, а что
- * начинается уже после него, не копируется.
+ * начинается уже после него, не копируется. До `now` всё прошло, и копия начинается с этого места.
  */
-export function copiesOver(layers: readonly Layer[], slot: Slot, newId: () => number): Layer[] {
-    const span = spanOf(slot)
+export function copiesOver(
+    layers: readonly Layer[],
+    slot: Slot,
+    newId: (layer: Layer) => number,
+    now = -Infinity,
+): Layer[] {
+    const { from, to } = spanOf(slot)
+    const span = { from: Math.max(from, roundUp(now)), to }
     const copies = layers.flatMap((layer) => {
         const moved = { ...layer, start: roundUp(slot.start + layer.start) }
         const cropped = crop(moved, span, Math.min(MIN_LAYER_SECONDS, layer.duration))
 
-        return cropped ? [{ copy: { ...cropped, id: newId() }, duration: layer.duration }] : []
+        return cropped ? [{ copy: { ...cropped, id: newId(layer) }, duration: layer.duration }] : []
     })
     const placed = copies.map(({ copy }) => copy)
 

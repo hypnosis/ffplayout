@@ -46,8 +46,10 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
     const pointer = useSpanDrag(view)
     /** Где сейчас элементы, которые тащат. */
     const moved = shallowRef(NOTHING)
-    /** Копии, которые тащат с Alt: сами элементы остаются на месте. */
+    /** Копии, которые тащат: сами элементы остаются на месте. */
     const copies = shallowRef<readonly Layer[]>([])
+    /** Элементы, которые пропадут, если отпустить. */
+    const dropped = shallowRef<ReadonlySet<number>>(new Set())
     const action = ref<LayerAction | 'stretch' | null>(null)
     const label = shallowRef<DragLabel | null>(null)
     /** Место, которое протягивают. */
@@ -67,9 +69,18 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
         moved.value = list.length ? new Map(list.map((layer) => [layer.id, layer])) : NOTHING
     }
 
+    /** Показывает, какими станут элементы, если ролик отпустить. `null` — как сейчас. */
+    function preview(all: readonly Layer[] | null) {
+        const { shown } = layers
+        const [known, next] = [shown, all ?? shown].map((list) => new Set(list.map(({ id }) => id)))
+
+        show((all ?? []).filter((layer) => !shown.includes(layer)))
+        copies.value = (all ?? []).filter(({ id }) => !known!.has(id)).map((layer) => ({ ...layer }))
+        dropped.value = new Set([...known!].filter((id) => !next!.has(id)))
+    }
+
     function finish() {
-        show([])
-        copies.value = []
+        preview(null)
         action.value = label.value = place.value = line.value = null
     }
 
@@ -79,12 +90,12 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
     /** Почему элементы не тащат: замок, нет прав или уже поздно. */
     function check(group: readonly Layer[], kind: LayerAction | 'copy', silent: boolean): boolean {
         const { limits } = layers
-        if (!limits) return false
+        if (!limits || (silent && kind === 'move' && group.some(layers.isPast))) return false
         const allowed = {
             copy: ['past', 'now', 'future'],
             end: ['now', 'future'],
             start: ['future'],
-            move: ['future'],
+            move: ['past', 'future'],
         }[kind]
         const stuck = group.map((layer) => stageOf(layer, limits.from)).find((stage) => !allowed.includes(stage))
 
@@ -100,10 +111,15 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
         const isCopy = event.altKey && kind === 'move'
         const newId = newLayerIds()
         const chosen = kind === 'move' ? layers.shown.filter(({ id }) => layers.selected.includes(id)) : [layer]
-        const group = isCopy ? chosen.map((item) => ({ ...item, id: newId() })) : chosen
+        // Прошедшие остаются на месте, вперёд едут их копии.
+        const passed = kind === 'move' ? chosen.filter(layers.isPast) : []
+        const group = chosen.map((item) => (isCopy || passed.includes(item) ? { ...item, id: newId() } : item))
+        const copyIds = new Set(group.filter((item) => !chosen.includes(item)).map(({ id }) => id))
         const ownId = group[chosen.findIndex(({ id }) => id === layer.id)]?.id ?? layer.id
         const from = layers.tracks.findIndex(({ id }) => id === layer.track)
         let last: Layer[] | null = null
+        /** Копию прошедшего держат там, где уже прошло. */
+        let late = false
 
         const next = ({ shift, clientY }: DragPoint) => {
             const { shown, tracks, limits } = layers
@@ -118,6 +134,11 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
             const mark = (wanted: number[], placed: number[]) =>
                 (line.value = snappedTo(wanted, placed, targets, borders.tolerance))
 
+            late = passed.some(({ start }) => start + shift < limits.from - borders.tolerance)
+            if (late) {
+                line.value = null
+                return null
+            }
             if (kind === 'move') {
                 const row = nearestRow(
                     clientY,
@@ -143,9 +164,9 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
 
         pointer.start(event, {
             begin: () => {
-                if (!check(group, isCopy ? 'copy' : kind, event.pointerType === 'touch')) return false
+                if (!check(chosen, isCopy ? 'copy' : kind, event.pointerType === 'touch')) return false
                 action.value = kind
-                if (isCopy) copies.value = group
+                copies.value = group.filter(({ id }) => copyIds.has(id))
                 return true
             },
             move: (point) => {
@@ -154,15 +175,22 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
                 const own = moved.value.get(ownId)!
 
                 label.value = {
-                    text: kind === 'move' ? timeText(own.start) : timer(own.duration),
+                    text: late ? TEXTS.past : kind === 'move' ? timeText(own.start) : timer(own.duration),
                     time: kind === 'end' ? own.start + own.duration : own.start,
                     track: own.track,
                 }
             },
             drop: () => {
                 finish()
-                if (last && isCopy) layers.addCopies(last)
-                else if (last) layers.change(last)
+                if (late) ui.say(TEXTS.past)
+                else if (last) {
+                    const isNew = ({ id }: Layer) => copyIds.has(id)
+
+                    layers.change(
+                        last.filter((item) => !isNew(item)),
+                        last.filter(isNew),
+                    )
+                }
             },
             cancel: finish,
             tap,
@@ -222,7 +250,8 @@ export function useLayerDrag(view: ReturnType<typeof useRibbon>, rows: () => HTM
         place,
         line,
         targets,
-        show,
+        dropped,
+        preview,
         timeAt,
         timeText,
         grab,

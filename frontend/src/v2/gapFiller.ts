@@ -7,8 +7,11 @@ import type { ClipSource, GapFiller, ProgramItem } from './types.ts'
  * заставку, поэтому правки идущего промежутка доходят до эфира.
  */
 export const FILLER_NAME = 'Заставка'
-/** Папка для картинок «Начало в…». Имя с точкой сервер прячет из списков. */
-export const CARD_FOLDER = '.pult'
+/**
+ * Папка для картинок «Начало в…». У каждого канала своя: хранилище бывает общим, а лишние картинки пульт удаляет. Имя с
+ * точкой сервер прячет из списков.
+ */
+export const cardFolder = (channel: number) => `.pult/${channel}`
 /** Более короткий ролик дал бы тысячи элементов на день. */
 export const MIN_FILLER_SECONDS = 5
 
@@ -25,7 +28,8 @@ const MIN_PIECE_SECONDS = 3
 const EPSILON = 0.001
 /** Форматы, которые понимают и сервер, и браузер. */
 const IMAGE = /\.(jpe?g|png|webp|gif|bmp|avif)$/i
-const CARD = /^\.pult\/start-(\d\d)(\d\d)-[^/]+\.jpg$/
+/** Раньше картинки всех каналов лежали прямо в `.pult`: в расписании такие ещё стоят. */
+const CARD = /^\.pult\/(?:\d+\/)?start-(\d\d)(\d\d)-[^/]+\.jpg$/
 
 const roundMs = (seconds: number) => Math.round(seconds * 1000) / 1000
 
@@ -46,11 +50,11 @@ export function cardTime(source: string) {
 export const cardName = (time: string) => `Начало в ${time}`
 
 /** `look` отличает картинки, нарисованные поверх разных общих заставок. */
-export function cardPath(time: string, look: string) {
+export function cardPath(channel: number, time: string, look: string) {
     let hash = 5381
 
     for (const char of look) hash = (hash * 33 + char.codePointAt(0)!) >>> 0
-    return `${CARD_FOLDER}/start-${time.replace(':', '')}-${hash.toString(36)}.jpg`
+    return `${cardFolder(channel)}/start-${time.replace(':', '')}-${hash.toString(36)}.jpg`
 }
 
 export function isFillerItem(item: ProgramItem) {

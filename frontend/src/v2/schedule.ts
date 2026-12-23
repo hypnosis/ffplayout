@@ -108,8 +108,8 @@ export function gapsOf(clips: readonly Clip[], length = DAY_SECONDS): Gap[] {
     let cursor = 0
 
     for (const clip of byStart(clips)) {
-        if (clip.start - cursor > EPSILON) gaps.push({ start: cursor, end: clip.start })
-        cursor = Math.max(cursor, end(clip))
+        if (clip.start - cursor > EPSILON) gaps.push({ start: cursor, end: roundMs(clip.start) })
+        cursor = Math.max(cursor, roundMs(end(clip)))
     }
     if (length - cursor > EPSILON) gaps.push({ start: cursor, end: length })
     return gaps
@@ -202,13 +202,48 @@ export function resizeLive(clip: Clip, duration: number): Clip {
     return { ...clip, duration, out, raw: { ...clip.raw, duration: out } }
 }
 
+/** Начало ролика такой длины. */
+const headOf = (clip: Clip, duration: number): Clip =>
+    clip.kind === 'live' ? resizeLive(clip, duration) : { ...clip, duration, out: roundMs(clip.in + duration) }
+
 /** Ролик, который кончается у следующего, если целиком до него не помещается. */
 export function cutByNext(clip: Clip, clips: readonly Clip[]): Clip {
     const starts = clips.filter(({ id, start }) => id !== clip.id && start >= clip.start - EPSILON)
     const duration = roundMs(Math.min(...starts.map(({ start }) => start)) - clip.start)
 
-    if (duration >= clip.duration - EPSILON) return clip
-    return clip.kind === 'live' ? resizeLive(clip, duration) : { ...clip, duration, out: roundMs(clip.in + duration) }
+    return duration >= clip.duration - EPSILON ? clip : headOf(clip, duration)
+}
+
+/** Список, где один ролик положили поверх других. */
+export interface PlacedOver {
+    clips: Clip[]
+    placed: Clip
+    /** Ролик, который он заменил, каким тот был. */
+    replaced: Clip | null
+}
+
+/**
+ * Кладёт ролик на `wanted`. Тот, на который он попал, здесь кончается и назад не возвращается, а следующий выходит
+ * вовремя. До следующего слишком близко — ролик встаёт на его начало.
+ */
+export function placeOver(clips: readonly Clip[], clip: Clip, wanted: number): PlacedOver {
+    const others = byStart(clips).filter(({ id }) => id !== clip.id)
+    const shortest = Math.min(MIN_CLIP_SECONDS, clip.duration)
+    let start = wanted
+
+    for (const item of others) {
+        if (item.start > start + EPSILON && item.start - start < shortest - EPSILON) start = item.start
+    }
+    const replaced = others.find((item) => item.start <= start + EPSILON && end(item) > start + EPSILON) ?? null
+    const kept = others.flatMap((item) => {
+        if (item !== replaced) return [item]
+        const duration = roundMs(start - item.start)
+
+        return duration < Math.min(MIN_CLIP_SECONDS, item.duration) ? [] : [headOf(item, duration)]
+    })
+    const placed = cutByNext({ ...clip, start }, kept)
+
+    return { clips: byStart([...kept, placed]), placed, replaced }
 }
 
 export type ClipEdge = 'start' | 'end'
@@ -236,6 +271,7 @@ export function trimClip(
         // Ролик может уже стоять раньше `from`: тогда назад его не растянуть, но и с места он не сдвинется.
         const first = Math.min(clip.start, Math.max(clip.start - clip.in, from, ...busy))
         const start = wanted - first < MIN_REST_SECONDS ? first : roundMs(Math.min(wanted, until - shortest))
+        if (Math.abs(start - clip.start) <= EPSILON) return clip
 
         return { ...clip, start, in: roundMs(clip.in + start - clip.start), duration: roundMs(until - start) }
     }
@@ -246,6 +282,7 @@ export function trimClip(
         last - wanted < MIN_REST_SECONDS
             ? last
             : roundMs(Math.max(wanted, clip.start + shortest, Math.min(until, endAfter)))
+    if (Math.abs(stop - until) <= EPSILON) return clip
     const duration = roundMs(stop - clip.start)
 
     return { ...clip, duration, out: roundMs(clip.in + duration) }
@@ -366,6 +403,8 @@ export function slotAfter(wanted: number, duration: number, clips: readonly Clip
     return length - start >= duration - EPSILON ? start : null
 }
 
+export const TOO_SOON = 'Слишком скоро'
+
 /** Почему ролик не встанет на `wanted`. Спрашивают, когда уже известно, что не встанет. */
 export function whyMoved(
     wanted: number,
@@ -374,7 +413,7 @@ export function whyMoved(
     { position, ...limits }: { position: number; length?: number; dayLength?: number },
 ) {
     if (wanted < position) return 'Это время прошло'
-    return slotAfter(wanted, duration, clips, { from: 0, ...limits }) === wanted ? 'Слишком скоро' : 'Занято'
+    return slotAfter(wanted, duration, clips, { from: 0, ...limits }) === wanted ? TOO_SOON : 'Занято'
 }
 
 /** Шаг ровного времени для масштаба, где `tolerance` секунд почти не видны. */
@@ -382,21 +421,25 @@ export function snapStep(tolerance: number) {
     return SNAP_STEPS.find((seconds) => seconds <= tolerance * 10) ?? SNAP_STEPS.at(-1)!
 }
 
-/** Притягивает к краям соседей, а если они дальше `tolerance` секунд — к ровному времени с шагом `step`. */
+/**
+ * Притягивает к краям соседей, а если они дальше `tolerance` секунд — к ровному времени. `over` — ролик можно положить
+ * поверх соседа, поэтому он прилипает и к его началу.
+ */
 export function snapStart(
     wanted: number,
     duration: number,
     clips: readonly Clip[],
     tolerance: number,
     ignoreId?: string,
-    step = snapStep(tolerance),
+    over = false,
 ) {
+    const step = snapStep(tolerance)
     let best = Math.round(wanted / step) * step
     let distance = tolerance
 
     for (const clip of clips) {
         if (clip.id === ignoreId) continue
-        for (const edge of [end(clip), clip.start - duration]) {
+        for (const edge of [end(clip), clip.start - duration, ...(over ? [clip.start] : [])]) {
             if (Math.abs(edge - wanted) < distance) {
                 distance = Math.abs(edge - wanted)
                 best = edge
@@ -458,11 +501,10 @@ export function reverseStep(
 export function airOfStep({ clips, air }: HistoryStep, now: readonly Clip[], position: number): string[] {
     if (!air) return []
     const { action, ids, redo = false } = air
-    const covers = (list: readonly Clip[]) => {
-        const clip = list.find((item) => item.start <= position && end(item) > position)
-
-        return clip !== undefined && ids.includes(clip.id)
-    }
+    const idAt = (list: readonly Clip[]) => list.find((item) => item.start <= position && end(item) > position)?.id
+    const covers = (list: readonly Clip[]) => ids.includes(idAt(list) ?? '')
+    // Ролик, который его обрывает, встаёт позже: пока он не начался, в эфире и до правки, и после неё один и тот же.
+    if (action === 'trim') return covers(clips) && covers(now) && idAt(clips) === idAt(now) ? ids : []
     // Ролик, которого сейчас в эфире нет, возвращается с того места, где был бы сейчас.
     const returns = redo ? action === 'play' : action === 'remove'
     const onAir = returns ? covers(clips) : covers(now) && (!redo || action === 'remove' || covers(clips))
@@ -479,8 +521,8 @@ export function asksOnAir({ air }: HistoryStep, shifted: boolean) {
 export interface RevertOptions {
     /** Место эфира в этом дне. */
     position: number
-    /** Раньше этого времени ставить нельзя. */
-    from: number
+    /** Эфир идёт. Пока он стоит, вышедшим считается только то, чьё время кончилось. */
+    running: boolean
     /** Ролики, которые шаг менял в эфире: им можно вернуться, хотя их время уже идёт. */
     onAir?: readonly string[]
 }
@@ -488,17 +530,16 @@ export interface RevertOptions {
 /** Одинаков у роликов, которые выйдут одинаково. */
 export const clipKey = (clip: Clip) => JSON.stringify([clip.kind, clip.source, clip.start, clip.in, clip.out])
 
-/** Можно ли вернуть прежний список: уже вышедшее остаётся на месте, и ничего не появляется там, где поздно ставить. */
+/** Можно ли вернуть прежний список: уже вышедшее остаётся на месте, и ничего не появляется там, где эфир уже прошёл. */
 export function canRevert(now: readonly Clip[], before: readonly Clip[], options: RevertOptions) {
-    const { position, from, onAir = [] } = options
-    const keys = (clips: readonly Clip[], until: number) =>
-        clips.filter((clip) => clip.start < until - EPSILON && !onAir.includes(clip.id)).map(clipKey)
+    const { position, running, onAir = [] } = options
+    const isAired = (clip: Clip) => (running ? clip.start < position - EPSILON : end(clip) <= position + EPSILON)
+    const keys = (clips: readonly Clip[]) =>
+        clips.filter((clip) => isAired(clip) && !onAir.includes(clip.id)).map(clipKey)
     const current = new Set(now.map(clipKey))
     const restored = new Set(before.map(clipKey))
 
-    return (
-        keys(now, position).every((item) => restored.has(item)) && keys(before, from).every((item) => current.has(item))
-    )
+    return keys(now).every((item) => restored.has(item)) && keys(before).every((item) => current.has(item))
 }
 
 /** Начало первого места, которое в двух списках дня разное. */

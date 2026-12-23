@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createDrafts, type Draft, mergeDraft, missedClips, reviveDraft, saveView } from '../drafts.ts'
+import { createDrafts, type Draft, lateClips, mergeDraft, missedClips, reviveDraft, saveView } from '../drafts.ts'
 import { createClip } from '../schedule.ts'
 import type { Clip } from '../types.ts'
 
@@ -111,7 +111,7 @@ test('a draft that lands on the clip on air asks, and «mine» ends that clip ea
 
 test('clips whose time passed while offline are named, aired and future ones are not', () => {
     const aired = clip('прошёл', 0)
-    const missed = missedClips(
+    const missed = lateClips(
         day(aired),
         day(aired, clip('опоздал', HOUR, 60), clip('вечер', 20 * HOUR)),
         options(1.5 * HOUR),
@@ -148,4 +148,23 @@ test('the status line tells unsaved edits from a lost connection', () => {
     // Поток состояния ещё жив, а запись уже не доходит.
     assert.equal(saveView({ ...calm, unsaved: true, problem: 'link' }), 'waiting')
     assert.equal(saveView({ ...calm, unsaved: true, problem: 'refused' }), 'refused')
+})
+
+test('в прошедшем дне не поставлено всё, чего нет на сервере', () => {
+    const [aired, late] = [clip('a', HOUR), clip('b', 23.9 * HOUR, 60)]
+
+    assert.deepEqual(places(lateClips(day(aired), day(aired, late), options(24 * HOUR))), [['b', 23.9 * HOUR, 60]])
+    assert.deepEqual(lateClips(day(aired, late), day(aired, late), options(24 * HOUR)), [])
+})
+
+test('обрезанный без связи ролик, который вышел целиком, пропущенным не считается', () => {
+    const whole = clip('a', HOUR)
+    const missed = (...late: Clip[]) => places(missedClips(day(whole), late))
+
+    assert.deepEqual(missed(clip('a', HOUR, 600)), [])
+    assert.deepEqual(missed(clip('a', 1.5 * HOUR, HOUR / 2)), [])
+    assert.deepEqual(missed(clip('b', HOUR), clip('a', 5 * HOUR)), [
+        ['b', HOUR, HOUR],
+        ['a', 5 * HOUR, HOUR],
+    ])
 })

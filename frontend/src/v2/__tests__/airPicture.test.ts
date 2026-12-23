@@ -112,3 +112,16 @@ test('a closed screen leaves nothing running, a reopened tab counts from the sta
     wait(1)
     assert.equal(seen.late, 1)
 })
+
+test('a closed screen never opens the stream again, whatever is reported later', (context) => {
+    const { seen, picture, wait } = watched(context)
+
+    picture.play()
+    picture.dispose()
+    picture.stop()
+    picture.fail()
+    picture.retryNow()
+    picture.resume()
+    wait(10 * 60_000)
+    assert.deepEqual([seen.reopened, seen.late], [0, 0])
+})

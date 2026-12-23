@@ -76,6 +76,24 @@ export function undoEdit(now: readonly Clip[], { removed, added }: DayEdit, isOv
     }
 }
 
+/**
+ * То же для дня `date` из общей правки. День, который сервер ещё не принял, возвращается целиком: в эфире этой правки не
+ * было.
+ */
+export function undoLinked(
+    now: readonly Clip[],
+    { edits, left }: DayLink,
+    date: string,
+    isOver: (clip: Clip) => boolean,
+) {
+    return undoEdit(now, edits[date] ?? NO_EDIT, left.includes(date) ? () => false : isOver)
+}
+
+/** Ролики прошедшего дня `date`, которые правка убирала, а сервер её не принял: они остались на прежнем месте. */
+export function keptClips(link: DayLink | null | undefined, date: string): Clip[] {
+    return link?.left.includes(date) ? (link.edits[date]?.removed ?? []) : []
+}
+
 const overlap = (one: Clip, other: Clip) =>
     one.start < other.start + other.duration - EPSILON && other.start < one.start + one.duration - EPSILON
 

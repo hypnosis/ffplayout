@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { snapshot, syncProgram } from '../playlistSync.ts'
+import { readUnchanged, snapshot, syncProgram } from '../playlistSync.ts'
 import type { ProgramItem } from '../types.ts'
 
 const item = (source: string, out = 60): ProgramItem => ({ source, in: 0, out, duration: out })
@@ -118,4 +118,17 @@ test('a list that does not fit the fresh version is not written', async () => {
 
     assert.deepEqual((await syncProgram(() => null, state, server))?.program, [item('a')])
     assert.equal(server.writes, 0)
+})
+
+test('ответ, начатый до правки, не заменяет уже записанный день', async () => {
+    const old = playlist([])
+    const day = { saved: 'до правки' }
+    const read = async () => old
+
+    assert.equal(await readUnchanged(read, () => [day.saved]), old)
+    const slow = async () => {
+        day.saved = 'после правки'
+        return old
+    }
+    assert.equal(await readUnchanged(slow, () => [day.saved]), null)
 })

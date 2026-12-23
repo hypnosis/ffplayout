@@ -51,9 +51,12 @@ const isFree = ({ kind, shape }: LayerLook) => kind === 'shape' && shape !== 'ci
 const withWidth = (look: LayerLook, w: number, canvas: Size): LayerLook =>
     look.kind === 'shape' && look.shape === 'circle' ? { ...look, w, h: (w * canvas[0]) / canvas[1] } : { ...look, w }
 
+/** Высокая картинка, подогнанная под кадр, бывает уже обычного предела: сразу до него она не вырастает. */
+const minWidth = ({ w }: LayerLook) => Math.min(MIN_WIDTH, w)
+
 /** Тянет правый нижний угол. Картинка, текст и круг сохраняют форму. */
 export function resizeLook(look: LayerLook, by: FramePoint, canvas: Size): LayerLook {
-    const w = clamp(look.w + by.x * (look.kind === 'text' ? TEXT_RATE : 1), MIN_WIDTH, MAX_WIDTH)
+    const w = clamp(look.w + by.x * (look.kind === 'text' ? TEXT_RATE : 1), minWidth(look), MAX_WIDTH)
 
     return isFree(look) ? { ...look, w, h: clamp(look.h + by.y, MIN_HEIGHT, MAX_HEIGHT) } : withWidth(look, w, canvas)
 }
@@ -205,12 +208,12 @@ export function snapResize(
     const sides = sidesOf(free)
     const fits = (size: number, min: number, max: number) => size >= min && size <= max
     const x = snapsOf([box.left + sides.x], targets.x, near.x).find(({ target }) =>
-        fits((target - box.left) / (isRect ? 1 : share.x), MIN_WIDTH, MAX_WIDTH),
+        fits((target - box.left) / (isRect ? 1 : share.x), minWidth(look), MAX_WIDTH),
     )
     const y = snapsOf([box.top + sides.y], targets.y, near.y).find(({ target }) =>
         isRect
             ? fits(target - box.top, MIN_HEIGHT, MAX_HEIGHT)
-            : fits((target - box.top) / share.y, MIN_WIDTH, MAX_WIDTH),
+            : fits((target - box.top) / share.y, minWidth(look), MAX_WIDTH),
     )
     let next = free
 

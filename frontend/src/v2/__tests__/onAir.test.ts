@@ -88,7 +88,7 @@ test('undo brings back everything the clip on air has covered', () => {
     const [cut, own] = [clip('cut', HOUR), clip('a', 6 * HOUR)]
     const before = [cut, own]
     const now = placeOnAir(before, own, 1.5 * HOUR)
-    const edge = { position: 2.2 * HOUR, from: 2.5 * HOUR }
+    const edge = { position: 2.2 * HOUR, running: true }
 
     assert.equal(canRevert(now, before, edge), false)
     assert.equal(canRevert(now, before, { ...edge, onAir: changedIds(before, now) }), true)

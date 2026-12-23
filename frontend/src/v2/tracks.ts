@@ -37,6 +37,13 @@ export function stageOf({ start, duration }: Pick<Layer, 'start' | 'duration'>, 
     return start < from ? 'now' : 'future'
 }
 
+/** Правка опоздала: элемент `now` уже вышел, а у того, что в эфире, она меняет начало или слой. */
+export function isLate(now: Layer, { start, track }: Pick<Layer, 'start' | 'track'>, from: number) {
+    const stage = stageOf(now, from)
+
+    return stage === 'past' || (stage === 'now' && (start !== now.start || track !== now.track))
+}
+
 /** Номер полосы под указателем, а если он мимо всех — ближайшей. `-1` — полос нет. */
 export function nearestRow(y: number, rows: readonly { top: number; bottom: number }[]) {
     let best = -1
@@ -115,12 +122,13 @@ export function toolsLeft(place: ItemPlace, others: readonly ItemPlace[], view: 
     return nearest ?? (own.to + TOOLS_WIDTH <= view.right ? own.to : own.from - TOOLS_WIDTH)
 }
 
-/** Пока выбирали в меню, LIVE мог уйти дальше начала места: тогда оно начинается сразу за LIVE. */
+/** Пока выбирали, LIVE мог уйти дальше начала места: тогда оно начинается сразу за LIVE. Прошло целиком — длина прежняя. */
 export function placeAfterLive(place: LayerPlace, { from }: TimeLimits): LayerPlace {
     if (place.start >= from) return place
     const start = Math.ceil(from / PLACE_STEP) * PLACE_STEP
 
-    return place.end !== undefined && place.end - start < MIN_LAYER_SECONDS ? place : { ...place, start }
+    if (place.end === undefined || place.end - start >= MIN_LAYER_SECONDS) return { ...place, start }
+    return { ...place, start, end: start + place.end - place.start }
 }
 
 /** Ролики одного дня, сдвинутые вместе. `null` — кто-то упёрся в другой ролик, в прошлое или в конец дня. */

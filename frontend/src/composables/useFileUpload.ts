@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { authFetchRaw } from '@/composables/authFetch'
 import { useHelper } from '@/composables/helper'
 import { randomId } from '@/composables/randomId'
+import { findBatch, forgetBatch, rememberBatch } from '@/composables/uploadBatches'
 import { isFinishedEarlier, sendWithRetry, UploadError } from '@/composables/uploadRetry'
 import { useAuth } from '@/stores/auth'
 
@@ -27,11 +28,6 @@ interface UploadFilesOptions<T = unknown> {
 const DEFAULT_CHUNK_SIZE = 1024 * 1024 * 4
 const DEFAULT_PARALLEL_UPLOADS = 4
 const MAX_HISTORY = 5
-/**
- * Batch ids of unfinished uploads. Shared by all callers: the server refuses the same file under another id
- * for half an hour, and with the same id it resumes.
- */
-const uploadBatches = new Map<string, string>()
 
 export const useFileUpload = () => {
     const { errMsg } = useHelper()
@@ -119,8 +115,8 @@ export const useFileUpload = () => {
         const batchCount = request.batchCount || 1
         const fileSize = Number(file.size)
         const uploadKey = `${request.url}\0${file.name}\0${fileSize}\0${file.lastModified}`
-        const batchId = request.batchId || uploadBatches.get(uploadKey) || randomId()
-        uploadBatches.set(uploadKey, batchId)
+        const batchId = request.batchId || findBatch(uploadKey) || randomId()
+        rememberBatch(uploadKey, batchId)
         const status = await getUploadStatus(file, request, batchId)
 
         let offset = 0
@@ -199,7 +195,7 @@ export const useFileUpload = () => {
             )
 
         await Promise.all(workers)
-        uploadBatches.delete(uploadKey)
+        forgetBatch(uploadKey)
 
         return lastResponse
     }

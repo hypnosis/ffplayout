@@ -139,12 +139,13 @@ test('the past and the clip on air cannot be edited', () => {
 test('undo never changes what was on air and never puts a clip where it is too late', () => {
     const played = clip('a', 0)
     const later = clip('b', 3 * HOUR)
-    const edge = { position: 2 * HOUR, from: 2 * HOUR + 60 }
+    const edge = { position: 2 * HOUR, running: true }
 
     assert.equal(canRevert([played, later], [played], edge), true)
     assert.equal(canRevert([played, later], [later], edge), false)
     assert.equal(canRevert([played], [played, clip('b', HOUR)], edge), false)
-    assert.equal(canRevert([played], [played, clip('b', 2 * HOUR + 30)], edge), false)
+    // Ролик ещё не вышел: он возвращается на своё место, даже если новый туда уже не поставить.
+    assert.equal(canRevert([played], [played, clip('b', 2 * HOUR + 30)], edge), true)
     // Только что поставленный ролик, до которого осталось меньше минуты, ещё можно убрать.
     assert.equal(canRevert([played, clip('b', 2 * HOUR + 30)], [played], edge), true)
 })
@@ -391,8 +392,8 @@ test('undo tells apart the same slot with another part of the file', () => {
     const second = { ...first, in: 100, out: 600 }
     const step = { date: '2026-12-22', clips: [first], fillers: [] }
 
-    assert.equal(canRevert([second], [first], { position: 0, from: 0 }), true)
-    assert.equal(canRevert([second], [first], { position: HOUR + 10, from: 2 * HOUR }), false)
+    assert.equal(canRevert([second], [first], { position: 0, running: true }), true)
+    assert.equal(canRevert([second], [first], { position: HOUR + 10, running: true }), false)
     assert.equal(forgetInHistory([step], 'x.mp4', () => ({ clips: [second], fillers: [] })).length, 1)
 })
 
@@ -530,7 +531,7 @@ test('a clip removed from air gives way to the filler up to the next clip', () =
 
 test('a clip removed from air can come back while its time is running', () => {
     const [aired, next] = [clip('b', 3 * HOUR), clip('c', 6 * HOUR)]
-    const edge = { position: 3 * HOUR + 600, from: 3 * HOUR + 660 }
+    const edge = { position: 3 * HOUR + 600, running: true }
 
     assert.equal(canRevert([next], [aired, next], edge), false)
     assert.equal(canRevert([next], [aired, next], { ...edge, onAir: [aired.id] }), true)
@@ -573,4 +574,34 @@ test('undo and redo find the clip that a step changes on air', () => {
         [false, true].map((shifted) => asksOnAir(step([aired], 'trim'), shifted)),
         [false, true],
     )
+})
+
+test('пока эфир стоит, ролик текущего часа можно вернуть, а прошедший — нет', () => {
+    const [over, current] = [clip('a', 0), clip('b', HOUR, 3 * HOUR)]
+    const stopped = { position: 2 * HOUR, running: false }
+
+    assert.equal(canRevert([over], [over, current], stopped), true)
+    assert.equal(canRevert([over, { ...current, start: 5 * HOUR }], [over, current], stopped), true)
+    assert.equal(canRevert([over], [over, current], { ...stopped, running: true }), false)
+    assert.equal(canRevert([current], [over, current], stopped), false)
+    // Прошедший день вышел весь, вместе с роликом до полуночи.
+    const last = clip('c', 23 * HOUR)
+    assert.equal(canRevert([], [last], { position: 24 * HOUR, running: false }), false)
+})
+
+test('промежуток после ролика с дробной длиной начинается ровно на миллисекунде', () => {
+    // Продолжение ролика через полночь: длина — разность дробных чисел.
+    const tail = { ...clip('a', 0), duration: 7384.96 - (86400 - 80434.56) }
+    const [gap] = gapsOf([tail])
+
+    assert.equal(gap!.start, 1419.52)
+    assert.equal(segments([tail]).find(({ kind }) => kind === 'filler')!.start, 1419.52)
+})
+
+test('край, который не сдвинулся, оставляет ролик прежним', () => {
+    const whole = { ...clip('a', HOUR), duration: HOUR + 0.0002, out: HOUR + 0.0002 }
+
+    assert.equal(trimClip(whole, 'end', 5 * HOUR, [], { from: 0 }), whole)
+    assert.equal(trimClip(whole, 'start', 0, [], { from: 0 }), whole)
+    assert.notEqual(trimClip(whole, 'end', HOUR + 100, [], { from: 0 }), whole)
 })

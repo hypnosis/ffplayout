@@ -9,6 +9,7 @@ import * as api from '../api'
 import { createServerClock } from '../clock'
 import { fillerOnAir, isFrom } from '../filler'
 import { shiftDay } from '../format'
+import { createQueue } from '../queue'
 import { DAY_SECONDS, displayName, type AirDays, onAirNow, relativeSource } from '../schedule'
 import type { AudioLevel, BroadcastStatus, OnAir, SystemStats } from '../types'
 import { useSchedule } from './schedule'
@@ -34,6 +35,10 @@ let timers: ReturnType<typeof setInterval>[] = []
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 /** Меняется при каждом подключении, чтобы ответы прежнего канала не попали в новый. */
 let session = 0
+/** Команда, пока идёт которая, занято `busy`. */
+let command: Promise<unknown> | undefined
+const newQueue = () => createQueue(() => (useBroadcast().busy ? command : undefined))
+let resets = newQueue()
 let openedAt = 0
 let volumeTimer: ReturnType<typeof setTimeout> | undefined
 let volumeHeldUntil = 0
@@ -204,6 +209,7 @@ export const useBroadcast = defineStore('pult-broadcast', {
             volumeHeldUntil = 0
             checkingFiller = false
             tracedAt = 0
+            resets = newQueue()
             clock.reset()
             this.$reset()
         },
@@ -330,20 +336,27 @@ export const useBroadcast = defineStore('pult-broadcast', {
             }
         },
 
-        async run(command: NonNullable<typeof this.busy>, what: string, task: (channel: number) => Promise<unknown>) {
-            if (this.busy || this.channel === null) return false
+        async run(name: NonNullable<typeof this.busy>, what: string, task: (channel: number) => Promise<unknown>) {
+            const { channel } = this
+            if (this.busy || channel === null) return false
             const own = session
-
-            this.busy = command
-            try {
-                await task(this.channel)
-                return true
-            } catch (error) {
-                usePultUi().fail(what, error)
-                return false
-            } finally {
-                if (own === session) this.busy = null
+            const perform = async () => {
+                try {
+                    await task(channel)
+                    return true
+                } catch (error) {
+                    usePultUi().fail(what, error)
+                    return false
+                } finally {
+                    if (own === session) this.busy = null
+                }
             }
+
+            this.busy = name
+            const running = perform()
+
+            command = running
+            return running
         },
 
         /** Файл заставки на месте. Настройку читаем заново: её могли сменить в другом окне. */
@@ -401,8 +414,20 @@ export const useBroadcast = defineStore('pult-broadcast', {
                 this.setAirFiller('')
             })
         },
-        /** Возвращает эфир к расписанию, сдвиг становится нулевым. */
+        /**
+         * Возвращает эфир к расписанию, сдвиг становится нулевым. Если занято, ждёт: иначе эфир не узнал бы о последней
+         * правке.
+         */
         reset() {
+            const own = session
+
+            return resets(async () => {
+                if (own !== session) return false
+                // Пока ждали, эфир остановили: новый запуск сам возьмёт свежее расписание.
+                return this.running === false || this.sendReset()
+            })
+        },
+        sendReset() {
             return this.run('reset', 'Не удалось переключить', async (channel) => {
                 const { reason } = await api.navigate(channel, 'reset')
 

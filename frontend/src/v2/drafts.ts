@@ -169,8 +169,8 @@ export function mergeDraft(
     return { clips, fillers: followGaps(fillers, gapsOf(clips, length)) }
 }
 
-/** Ролики черновика, которые не успели: их время прошло, пока не было связи, а на сервере их нет. */
-export function missedClips(
+/** Ролики черновика, чьё время прошло, пока не было связи, а на сервере ровно таких нет. */
+export function lateClips(
     server: Pick<DayContent, 'clips'>,
     draft: Pick<DayContent, 'clips'>,
     { position, running }: Pick<MergeOptions, 'position' | 'running'>,
@@ -178,6 +178,17 @@ export function missedClips(
     const known = new Set(server.clips.map(clipKey))
 
     return draft.clips.filter((clip) => isLocked(clip, position, running) && !known.has(clipKey(clip)))
+}
+
+/** Те из них, что в эфир не вышли. Ролик с тем же началом или концом вышел, просто без последней обрезки. */
+export function missedClips(server: Pick<DayContent, 'clips'>, late: readonly Clip[]): Clip[] {
+    const near = (one: number, other: number) => Math.abs(one - other) <= 0.001
+    const isSame = (one: Clip, other: Clip) =>
+        one.source === other.source &&
+        one.kind === other.kind &&
+        (near(one.start, other.start) || near(one.start + one.duration, other.start + other.duration))
+
+    return late.filter((clip) => !server.clips.some((other) => isSame(clip, other)))
 }
 
 const overlap = (one: Clip, other: Clip) =>

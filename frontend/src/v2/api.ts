@@ -24,6 +24,8 @@ import type {
 const JSON_HEADERS = { 'Content-Type': 'application/json' }
 /** Паузы перед повторами, когда сервер просит подождать. Его лимит считается за секунду. */
 const RETRY_DELAYS_MS = [300, 800, 1600]
+/** Дольше ключ потока не ждём: пока запрос висит, переподключаться некому. */
+const STREAM_KEY_MS = 10_000
 
 /** Повторяет запрос на 429: так отвечает только ограничитель, до выполнения команды дело ещё не дошло. */
 async function patiently<T>(task: () => Promise<T>): Promise<T> {
@@ -86,7 +88,10 @@ export interface StatusStream {
 /** Состояние эфира четыре раза в секунду. Возвращает функцию, которая закрывает поток. */
 export async function openStatusStream(channel: number, { onStatus, onError }: StatusStream) {
     // Ключ потока живёт полчаса, поэтому на каждое подключение берём новый.
-    const { uuid } = await request<{ uuid: string }>('/api/generate-uuid', { method: 'POST' })
+    const { uuid } = await request<{ uuid: string }>('/api/generate-uuid', {
+        method: 'POST',
+        signal: AbortSignal.timeout(STREAM_KEY_MS),
+    })
     const query = new URLSearchParams({ endpoint: 'playout', uuid })
     const source = new EventSource(`/data/event/${channel}?${query}`)
 

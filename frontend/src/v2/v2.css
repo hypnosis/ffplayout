@@ -998,7 +998,7 @@
         color: #e8edf3;
     }
     .clip.old {
-        filter: grayscale(1) brightness(0.62);
+        filter: brightness(0.62);
     }
     .clip.lock {
         cursor: default;

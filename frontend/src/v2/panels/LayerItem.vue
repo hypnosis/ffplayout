@@ -30,12 +30,11 @@ const props = defineProps<{
 }>()
 
 const title = computed(() => (props.layer.missing ? TEXTS.noPicture : layerTitle(props.layer.look)))
-const reason = computed(
-    () => props.hint ?? (props.stage === 'past' ? TEXTS.past : props.stage === 'now' ? TEXTS.onAir : ''),
-)
+const reason = computed(() => props.hint ?? (props.stage === 'now' ? TEXTS.onAir : ''))
 /** Подсказка: время и почему элемент не выходит или не двигается. */
 const about = computed(() => [props.time, props.problem, reason.value].filter(Boolean).join('. '))
-const canMove = computed(() => !props.hint && props.stage === 'future')
+/** Прошедший тоже берут: вперёд поедет его копия. */
+const canMove = computed(() => !props.hint && props.stage !== 'now')
 const canStretch = computed(() => !props.hint && props.stage !== 'past')
 const gripStyle = ({ inside, outside }: Grip) => ({ '--in': `${inside}px`, '--out': `${outside}px` })
 </script>
@@ -52,7 +51,7 @@ const gripStyle = ({ inside, outside }: Grip) => ({ '--in': `${inside}px`, '--ou
         :title="about"
         :style="{ left: `${left}px`, width: `${width}px`, '--drop': drop }"
     >
-        <i v-if="canMove" class="edge-grip" data-edge="start" :style="gripStyle(grips.start)" />
+        <i v-if="canMove && canStretch" class="edge-grip" data-edge="start" :style="gripStyle(grips.start)" />
         <span v-if="width >= TITLE_WIDTH"><PultIcon v-if="problem" name="warning" />{{ title }}</span>
         <i v-if="canStretch" class="edge-grip end" data-edge="end" :style="gripStyle(grips.end)" />
     </div>

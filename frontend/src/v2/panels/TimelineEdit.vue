@@ -7,6 +7,7 @@ import RemoveButton from '../RemoveButton.vue'
 import { type ClipEdge, DAY_SECONDS, isReservation } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
 import { useSchedule } from '../stores/schedule'
+import { TEXTS } from '../texts'
 import type { Clip } from '../types'
 
 const props = defineProps<{ clip: Clip; date: string }>()
@@ -166,6 +167,7 @@ onBeforeUnmount(apply)
         </label>
         <span class="del">
             <RemoveButton
+                v-if="lockReason !== TEXTS.past"
                 class="ic"
                 :name="clip.name"
                 :hint="removeHint"

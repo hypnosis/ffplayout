@@ -123,6 +123,22 @@ export function readLayers(records: readonly LayerRecord[], dayStart: number): R
     return seen
 }
 
+/** Слой нарисован под другой размер кадра. В старых записях размера нет, их не трогаем. */
+export const isOutdated = ({ settings }: SeenLayer, canvas: readonly [number, number]) =>
+    settings.canvas !== undefined && !isSame(settings.canvas, canvas)
+
+/**
+ * Прежняя картинка слоя, если с тех пор её только переименовали: рисовать заново незачем. `null` — изменилось и другое.
+ */
+export function samePicture({ look }: Layer, { layer, settings }: SeenLayer, root: string): PlacedPicture | null {
+    const { picture } = look
+    if (!picture || !isSame({ ...layer.look, picture }, look)) return null
+    const { source, position, size, canvas } = settings as unknown as PlacedPicture
+    const isFile = relativeSource(source, root) === layer.look.picture?.path
+
+    return { source: isFile ? picture.path : source, position, size, ...(canvas && { canvas }) }
+}
+
 /** Следующая команда, чтобы слой на сервере стал таким, как нужно. `null` — он уже такой. */
 export function taskFor(want: Layer | undefined, seen: SeenLayer | undefined): LayerTask | null {
     if (!want) return seen ? 'clear' : null
@@ -169,6 +185,21 @@ export function scheduleCommand(want: Layer, { layer, settings }: SeenLayer, day
 }
 
 const byId = (layers: readonly Layer[]) => new Map(layers.map((layer) => [layer.id, layer]))
+
+/** Выполняет команду, а если версия слоёв на сервере сменилась, один раз перечитывает её и повторяет. */
+export async function retryStale<T>(
+    run: () => Promise<T>,
+    reread: () => Promise<void>,
+    isStale: (error: unknown) => boolean,
+): Promise<T> {
+    try {
+        return await run()
+    } catch (error) {
+        if (!isStale(error)) throw error
+        await reread()
+        return run()
+    }
+}
 
 /** Слои с неотправленными правками и что с ними делать. Удаления первые: они освобождают место на сервере. */
 export function pendingTasks({ layers, base }: Pick<LayersState, 'layers' | 'base'>) {
@@ -227,7 +258,10 @@ export function mergeServer({ layers, base, sent }: LayersState, server: Record<
     return { ...result, foreign, changed }
 }
 
-/** Решение человека о слоях, которые изменили на сервере: `mine` оставляет свои правки. */
+/**
+ * Решение человека о слоях, которые изменили на сервере: `mine` оставляет свои правки. Название дорожки, которое здесь не
+ * меняли, и тогда берётся с сервера.
+ */
 export function settleForeign(
     { layers, base, sent }: LayersState,
     foreign: Readonly<Record<number, SeenLayer | null>>,
@@ -237,11 +271,17 @@ export function settleForeign(
     const others = <T>(list: Record<number, T>) =>
         Object.fromEntries(Object.entries(list).filter(([id]) => !(Number(id) in foreign))) as Record<number, T>
     const theirs = ids.flatMap((id) => foreign[id] ?? [])
+    const renamed = (layer: Layer): Layer => {
+        const [seen, now] = [base[layer.id]?.layer, foreign[layer.id]?.layer]
+        const isOwn = seen?.name !== layer.name || seen.track !== layer.track || now?.track !== layer.track
+
+        return isOwn ? layer : { ...layer, name: now.name }
+    }
 
     return {
         layers:
             choice === 'mine'
-                ? layers
+                ? layers.map(renamed)
                 : [
                       ...layers.filter(({ id }) => !(id in foreign)),
                       ...theirs.map(({ layer }) => layer).filter(({ duration }) => duration > 0),
@@ -404,7 +444,7 @@ export function diffLayers(before: readonly Layer[], after: readonly Layer[]): L
 /**
  * Слои после отмены. Остальные слои не меняются. `aired` — слой уже вышел, и переставлять его поздно, `busy` — его
  * место занято, `crowded` — одновременно вышло бы слишком много. `onAir` — элементы ехали за роликом в эфире, и можно ли
- * его вернуть, уже решило расписание.
+ * его вернуть, уже решило расписание: поставленный с ним элемент, если уже вышел, остаётся.
  */
 export function revertLayers(
     layers: readonly Layer[],
@@ -412,18 +452,23 @@ export function revertLayers(
     now: number,
     { onAir = false } = {},
 ): Layer[] | 'aired' | 'busy' | 'crowded' {
-    const ids = new Set(changes.map(({ id }) => id))
-    const rest = layers.filter(({ id }) => !ids.has(id))
     const current = byId(layers)
+    const isShownAlready = ({ id, before }: LayersStep['layers'][number]) =>
+        !before && current.has(id) && isOver(current.get(id)!, now)
+    if (!onAir && changes.some(isShownAlready)) return 'aired'
+    const ids = new Set(changes.filter((change) => !isShownAlready(change)).map(({ id }) => id))
+    const rest = layers.filter(({ id }) => !ids.has(id))
     const returned: Layer[] = []
 
     for (const { id, before } of changes) {
         const layer = current.get(id)
         if (!before) continue
         const moved = layer && (layer.start !== before.start || layer.duration !== before.duration)
+        // Название слоя зрители не видят, его вернуть можно всегда.
+        const changed = layer && !isSame({ ...layer, name: before.name }, before)
         const row = rest.filter(({ track }) => track === before.track)
 
-        if (moved && !onAir && (isOver(layer, now) || isOver(before, now))) return 'aired'
+        if (!onAir && ((changed && isOver(layer, now)) || (moved && isOver(before, now)))) return 'aired'
         if (row.some((item) => item.start < before.start + before.duration && !isOver(item, before.start))) {
             return 'busy'
         }
@@ -482,13 +527,13 @@ export function switchLayers(
 /** Шаг, который вернёт слои из того, к чему ведёт `step`, обратно к тому, что есть сейчас. */
 export function reverseLayers(
     { layers, tracks, mainName }: LayersStep,
-    now: { layers: readonly Layer[]; kept: Track[]; mainName: string | null },
+    now: { layers: readonly Layer[]; mainName: string | null },
 ): LayersStep {
     const current = byId(now.layers)
 
     return {
         layers: layers.map(({ id, before }) => ({ id, before: current.get(id) ?? null, after: before })),
-        ...(tracks && { tracks: { before: now.kept, after: tracks.before } }),
+        ...(tracks && { tracks: { before: tracks.after, after: tracks.before } }),
         ...(mainName && { mainName: { before: now.mainName, after: mainName.before } }),
     }
 }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { fillerOnAir } from '../filler.ts'
 import {
+    cardFolder,
     cardPath,
     cardTime,
     createFiller,
@@ -146,9 +147,16 @@ test('a renamed file is renamed in fillers too', () => {
 })
 
 test('a start card remembers its time and differs for another look', () => {
-    assert.equal(cardTime(cardPath('22:05', 'ny.mp4')), '22:05')
-    assert.notEqual(cardPath('22:05', 'ny.mp4'), cardPath('22:05', 'crane.mp4'))
+    assert.equal(cardTime(cardPath(1, '22:05', 'ny.mp4')), '22:05')
+    assert.notEqual(cardPath(1, '22:05', 'ny.mp4'), cardPath(1, '22:05', 'crane.mp4'))
     assert.equal(cardTime('start-2205-a.jpg'), '')
+})
+
+test('every channel keeps start cards in its own folder, cards from the shared one are still known', () => {
+    assert.ok(cardPath(2, '22:05', 'ny.mp4').startsWith(`${cardFolder(2)}/`))
+    assert.notEqual(cardFolder(1), cardFolder(2))
+    assert.equal(cardTime('.pult/start-2205-a.jpg'), '22:05')
+    assert.equal(cardTime('.pult/films/start-2205-a.jpg'), '')
 })
 
 test('a day never gets more repeats than the server can save', () => {

@@ -206,7 +206,8 @@ export const useOutputs = defineStore('pult-outputs', {
         async change(channel: number, edit: (config: ChannelConfig) => ChannelConfig) {
             const { requires_restart } = await api.changeConfig(channel, edit)
 
-            this.restartNeeded = requires_restart
+            // Пока шёл ответ, могли перейти на другой канал.
+            if (this.channel === channel) this.restartNeeded = requires_restart
         },
         /** Новое подключение — `id` 0. Ошибку бросает: её показывает само окно, сообщения под ним не видны. */
         save(id: number, form: OutputForm, enabled = true) {

@@ -4,6 +4,7 @@ import { onBeforeUnmount, readonly, ref, type ShallowRef } from 'vue'
 import * as api from '../../api'
 import { parentPath } from '../../media'
 import { useMedia } from '../../stores/media'
+import { TEXTS } from '../../texts'
 
 /** Ссылка живёт 15 минут, запас нужен на сам просмотр. */
 const REUSE_LINK_MS = 10 * 60_000
@@ -59,7 +60,7 @@ export function useClipVideo(video: Readonly<ShallowRef<HTMLVideoElement | null>
     function fail(reason: unknown) {
         loading.value = false
         if (api.isStatus(reason, 404)) {
-            error.value = 'Этого файла больше нет на сервере'
+            error.value = TEXTS.noFile
             void media.load(parentPath(path()))
         } else error.value = api.errorText(reason)
     }

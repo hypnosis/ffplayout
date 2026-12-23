@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
 
-import { isServerPng, lineBox, lineParts, pictureBox, replate, shapeBox, textBox } from '../layerPicture.ts'
+import { fitHeight, isServerPng, lineBox, lineParts, pictureBox, replate, shapeBox, textBox } from '../layerPicture.ts'
 import { type LayerLine, type LayerLook, pictureLook, shapeLook, textLook } from '../layers.ts'
 import { endHandle, moveEnd, moveLook, resizeLook } from '../panels/layer/placement.ts'
 import { plainSha256, sha256 } from '../sha256.ts'
@@ -173,4 +173,20 @@ test('отпечаток без crypto.subtle такой же', async () => {
         assert.equal(plainSha256(data), expected)
         assert.equal(await sha256(data), expected)
     }
+})
+
+test('высокая картинка уменьшается под высоту кадра, остальные не меняются', () => {
+    for (const [width, height] of [
+        [200, 3000],
+        [1080, 2340],
+    ] as const) {
+        const file = { width, height }
+        const look = fitHeight(picture, pictureBox(picture, canvas, file), canvas)
+        const { position, size } = pictureBox(look, canvas, file)
+
+        assert.ok(position[1] > 0 && position[1] + size[1] < canvas[1])
+        assert.ok(Math.abs(size[1] / size[0] - height / width) < 0.2)
+        assert.equal(resizeLook(look, { x: 0, y: 0 }, canvas).w, look.w)
+    }
+    assert.equal(fitHeight(picture, pictureBox(picture, canvas, { width: 400, height: 400 }), canvas), picture)
 })
