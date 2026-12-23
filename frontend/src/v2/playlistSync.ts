@@ -27,24 +27,27 @@ export function fingerprint(program: readonly ProgramItem[]) {
 }
 
 /**
- * Записывает список дня, если на сервере всё ещё та версия, которую мы видели. Возвращает чужую версию, если день
- * изменили в другом окне, иначе `null`. После ошибки можно звать снова: свою запись узнаёт по `sent`.
+ * Записывает список дня, если на сервере всё ещё та версия, которую мы видели. `build` собирает список по свежей версии,
+ * `null` — вместе они не помещаются. Возвращает версию сервера, если выбирать между ней и нашей должен человек, иначе
+ * `null`. После ошибки можно звать снова: свою запись узнаёт по `sent`.
  */
 export async function syncProgram(
-    program: ProgramItem[],
+    build: (current: DayPlaylist) => ProgramItem[] | null,
     state: SyncState,
     server: PlaylistServer,
 ): Promise<DayPlaylist | null> {
     const current = await server.read()
-
-    if (snapshot(current) !== state.saved) {
-        if (fingerprint(current.program) !== state.sent) return current
-        state.saved = snapshot(current)
-    }
-    state.sent = null
-
+    const seen = snapshot(current) === state.saved || fingerprint(current.program) === state.sent
+    const program = build(current)
+    if (!program) return current
     const wanted = fingerprint(program)
-    if (fingerprint(current.program) === wanted) return null
+    const same = fingerprint(current.program) === wanted
+    // Такой же список из другого окна — не повод для вопроса.
+    if (!seen && !same) return current
+
+    state.saved = snapshot(current)
+    state.sent = null
+    if (same) return null
 
     state.sent = wanted
     await server.write(program)

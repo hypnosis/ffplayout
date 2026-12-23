@@ -35,7 +35,7 @@ function stateText(item: OutputItem) {
     if (item.state === 'connecting' && !item.enabled) return 'Отключаемся…'
     if (item.state === 'error') return `${item.trying ? 'Подключаемся…' : 'Нет соединения.'} ${outputs.failureOf(item)}`
     const reason = outputs.offReasons[item.id]
-    if (item.state === 'off' && reason) return `Выключено: не удалось подключиться. ${reason}`
+    if (item.state === 'off' && reason) return `Не удалось подключиться. ${reason}`
     return STATE_TEXTS[item.state]
 }
 
@@ -52,7 +52,7 @@ async function toggle(item: OutputItem) {
         !isLast ||
         (await ui.ask({
             title: `Выключить «${item.label}»?`,
-            text: 'Это последнее включённое подключение. Без него эфир никто не увидит.',
+            text: 'Других включённых подключений нет.',
             yes: 'Выключить',
             danger: true,
         }))
@@ -118,7 +118,7 @@ async function toggle(item: OutputItem) {
                 >
             </div>
             <p v-if="outputs.restartNeeded && broadcast.running" class="stub outs-warn" role="status">
-                Изменения заработают после перезапуска эфира
+                Нужен перезапуск эфира
             </p>
             <p v-if="full" class="stub">{{ LIMIT_TEXT }}</p>
         </template>

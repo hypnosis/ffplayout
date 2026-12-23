@@ -26,6 +26,9 @@ const typedEdge = ref<Record<ClipEdge, string | null>>({ start: null, end: null 
 const movedTo = ref<number | null>(null)
 
 const disabled = computed(() => !schedule.canEdit || schedule.isLocked(props.clip, date))
+/** Края ролика в эфире меняются, пока эфиру можно дать команду. */
+const airing = computed(() => schedule.isOnAir(props.clip, date) && removeHint.value === undefined)
+const edgesDisabled = computed(() => disabled.value && !airing.value)
 const removeHint = computed(() => schedule.removeHint(props.clip, date))
 const lockReason = computed(() => schedule.lockReason(props.clip, date))
 const time = computed(() => schedule.timeText(props.clip.start))
@@ -73,6 +76,7 @@ function applyEdge(edge: ClipEdge) {
     const seconds = parseTimer(typed ?? '')
 
     typedEdge.value[edge] = null
+    if (seconds !== null && edge === 'start' && airing.value) return void schedule.seek(id, () => seconds, date)
     if (seconds === null || timer(seconds) === timer(edge === 'start' ? clip.in : clip.out)) return
     schedule.trim(id, edge, clip.start + seconds - clip.in, date)
 }
@@ -90,6 +94,8 @@ function apply() {
 }
 
 function leave(event: KeyboardEvent) {
+    // Иначе тот же Enter нажал бы «Отмена» в вопросе, который откроется.
+    event.preventDefault()
     if (event.key === 'Escape') reset()
     ;(event.target as HTMLElement).blur()
 }
@@ -101,7 +107,10 @@ watch(
     (start) => start !== movedTo.value && (movedTo.value = null),
 )
 // Заблокированное поле не сообщает об уходе из него, и набранное осталось бы висеть.
-watch(disabled, (now) => now && reset())
+watch([disabled, edgesDisabled], ([time, edge]) => {
+    if (time) typedTime.value = typedMinutes.value = null
+    if (edge) typedEdge.value = { start: null, end: null }
+})
 onBeforeUnmount(apply)
 </script>
 <template>
@@ -129,7 +138,7 @@ onBeforeUnmount(apply)
                     :aria-label="hint"
                     :title="schedule.editHint ?? `${hint}: часы, минуты, секунды`"
                     :value="typedEdge[edge] ?? value"
-                    :disabled="disabled"
+                    :disabled="edgesDisabled"
                     @input="typedEdge[edge] = read($event)"
                     @blur="applyEdge(edge)"
                     @keydown.enter="leave"

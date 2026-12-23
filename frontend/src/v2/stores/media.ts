@@ -365,11 +365,11 @@ export const useMedia = defineStore('pult-media', {
             const filler = fillersInUse.find((source) => isInside(source, path) || isInside(path, source))
 
             if (this.isUploadingTo(path)) {
-                return 'В папку ещё загружается ролик. Дождитесь окончания или отмените загрузку.'
+                return 'В папку загружается ролик.'
             }
             if (filler !== undefined) {
                 return filler === fillerSource
-                    ? `«${displayName(filler)}» сейчас стоит заставкой эфира. Сначала выберите другую в настройках.`
+                    ? `«${displayName(filler)}» сейчас заставка. Выберите другую.`
                     : `«${displayName(filler)}» остаётся заставкой до перезапуска эфира.`
             }
             if (this.logo && isInside(this.logo, path)) {

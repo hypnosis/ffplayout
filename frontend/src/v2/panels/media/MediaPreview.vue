@@ -78,7 +78,7 @@ onMounted(() => {
         <section>
             <header>
                 <h2 id="media-preview" :title="file.name">{{ file.name }}</h2>
-                <small>Просмотр, не эфир</small>
+                <small>Просмотр</small>
                 <button type="button" class="ic" aria-label="Закрыть" @click="dialog?.close()">×</button>
             </header>
             <figure>

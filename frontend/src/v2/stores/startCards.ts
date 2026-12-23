@@ -104,7 +104,8 @@ export const useStartCards = defineStore('pult-start-cards', {
         async tidy(): Promise<boolean> {
             const broadcast = useBroadcast()
             const { channel } = broadcast
-            if (this.tidying || channel === null || this.drawing) return true
+            // Неотправленные правки спросили бы, какую версию дня оставить, а человек этого не ждёт.
+            if (this.tidying || channel === null || this.drawing || useSchedule().unsaved) return true
 
             this.tidying = true
             try {

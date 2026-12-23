@@ -22,7 +22,7 @@ const SNAP_STEPS = [300, 60, 10]
 const SAVE_SECONDS = 2
 const MIN_LIVE_SECONDS = 300
 /** Короче ролик не обрезать: на таймлайне его уже не найти. */
-const MIN_CLIP_SECONDS = 5
+export const MIN_CLIP_SECONDS = 5
 /** Более короткий остаток сервер пропускает, поэтому рядом с пределом край встаёт ровно на предел. */
 const MIN_REST_SECONDS = 1
 /** К этим отметкам прилипает край ролика. */
@@ -34,6 +34,11 @@ let lastId = 0
 const nextId = () => `clip-${++lastId}`
 const roundMs = (seconds: number) => Math.round(seconds * 1000) / 1000
 const end = (segment: Segment) => segment.start + segment.duration
+
+/** Те же ролики под новыми номерами. */
+export function withNewIds(clips: readonly Clip[]): Clip[] {
+    return clips.map((clip) => ({ ...clip, id: nextId() }))
+}
 
 export function byStart<T extends Segment>(clips: readonly T[]): T[] {
     return [...clips].sort((a, b) => a.start - b.start)
@@ -203,14 +208,15 @@ export const edgeTime = (clip: Segment, edge: ClipEdge) => (edge === 'start' ? c
 
 /**
  * Передвигает один край ролика на ближайшее к `wanted` допустимое время, второй остаётся на месте. Файл не меняется:
- * левый край задаёт, с какой секунды его играть, правый — до какой. Предел — границы файла, соседи и край дня.
+ * левый край задаёт, с какой секунды его играть, правый — до какой. Предел — границы файла, соседи и край дня. У ролика
+ * в эфире конец не раньше `endAfter`.
  */
 export function trimClip(
     clip: Clip,
     edge: ClipEdge,
     wanted: number,
     clips: readonly Clip[],
-    { from, length = DAY_SECONDS }: Omit<SlotOptions, 'ignoreId'>,
+    { from, length = DAY_SECONDS, endAfter = 0 }: Omit<SlotOptions, 'ignoreId'> & { endAfter?: number },
 ): Clip {
     const others = clips.filter((item) => item.id !== clip.id)
     const until = end(clip)
@@ -227,7 +233,10 @@ export function trimClip(
     const file = Math.max(clip.raw.duration, clip.out)
     const busy = others.filter((item) => item.start > clip.start).map((item) => item.start)
     const last = Math.max(until, Math.min(clip.start + file - clip.in, length, ...busy))
-    const stop = last - wanted < MIN_REST_SECONDS ? last : roundMs(Math.max(wanted, clip.start + shortest))
+    const stop =
+        last - wanted < MIN_REST_SECONDS
+            ? last
+            : roundMs(Math.max(wanted, clip.start + shortest, Math.min(until, endAfter)))
     const duration = roundMs(stop - clip.start)
 
     return { ...clip, duration, out: roundMs(clip.in + duration) }
@@ -354,6 +363,11 @@ export function whyMoved(
     return slotAfter(wanted, duration, clips, { from: 0, length }) === wanted ? 'Слишком скоро' : 'Занято'
 }
 
+/** Шаг ровного времени для масштаба, где `tolerance` секунд почти не видны. */
+export function snapStep(tolerance: number) {
+    return SNAP_STEPS.find((seconds) => seconds <= tolerance * 10) ?? SNAP_STEPS.at(-1)!
+}
+
 /** Притягивает к краям соседей, а если они дальше `tolerance` секунд — к ровному времени. */
 export function snapStart(
     wanted: number,
@@ -362,7 +376,7 @@ export function snapStart(
     tolerance: number,
     ignoreId?: string,
 ) {
-    const step = SNAP_STEPS.find((seconds) => seconds <= tolerance * 10) ?? SNAP_STEPS.at(-1)!
+    const step = snapStep(tolerance)
     let best = Math.round(wanted / step) * step
     let distance = tolerance
 
@@ -414,8 +428,8 @@ export interface HistoryStep {
     date: string
     clips: Clip[]
     fillers: GapFiller[]
-    /** Этот ролик убрали прямо из эфира: пока его время не вышло, он может вернуться. */
-    aired?: string
+    /** Шаг изменил то, что в эфире: как и у каких роликов. Пока это в эфире, шаг можно вернуть. */
+    air?: { action: 'remove' | 'trim' | 'play'; ids: string[] }
 }
 
 export interface RevertOptions {
@@ -423,24 +437,23 @@ export interface RevertOptions {
     position: number
     /** Раньше этого времени ставить нельзя. */
     from: number
-    /** Ролик, который убрали из эфира, а его время ещё идёт: ему вернуться можно. */
-    resumed?: string
+    /** Ролики, которые шаг менял в эфире: им можно вернуться, хотя их время уже идёт. */
+    onAir?: readonly string[]
 }
 
-const clipKey = (clip: Clip) => JSON.stringify([clip.kind, clip.source, clip.start, clip.in, clip.out])
+/** Одинаков у роликов, которые выйдут одинаково. */
+export const clipKey = (clip: Clip) => JSON.stringify([clip.kind, clip.source, clip.start, clip.in, clip.out])
 
 /** Можно ли вернуть прежний список: уже вышедшее остаётся на месте, и ничего не появляется там, где поздно ставить. */
 export function canRevert(now: readonly Clip[], before: readonly Clip[], options: RevertOptions) {
-    const { position, from, resumed } = options
+    const { position, from, onAir = [] } = options
     const keys = (clips: readonly Clip[], until: number) =>
-        clips.filter((clip) => clip.start < until - EPSILON).map(clipKey)
+        clips.filter((clip) => clip.start < until - EPSILON && !onAir.includes(clip.id)).map(clipKey)
     const current = new Set(now.map(clipKey))
     const restored = new Set(before.map(clipKey))
 
-    const kept = before.filter(({ id }) => id !== resumed)
-
     return (
-        keys(now, position).every((item) => restored.has(item)) && keys(kept, from).every((item) => current.has(item))
+        keys(now, position).every((item) => restored.has(item)) && keys(before, from).every((item) => current.has(item))
     )
 }
 

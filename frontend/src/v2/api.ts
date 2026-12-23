@@ -49,6 +49,11 @@ export function isStatus(error: unknown, status: number) {
     return (error instanceof AuthFetchError || error instanceof UploadError) && error.status === status
 }
 
+/** До сервера не достучались. fetch без ответа бросает TypeError, на 502–504 отвечает прокси. */
+export function isUnreachable(error: unknown) {
+    return error instanceof TypeError || [502, 503, 504].some((status) => isStatus(error, status))
+}
+
 /** Текст ошибки для пользователя. */
 export function errorText(error: unknown) {
     if (isStatus(error, 401)) return 'Нужно войти заново'

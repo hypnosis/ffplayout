@@ -20,7 +20,7 @@ import { useBroadcast } from './stores/broadcast'
 import { useMedia } from './stores/media'
 import { useOutputs } from './stores/outputs'
 import { useSchedule } from './stores/schedule'
-import { usePultUi } from './stores/ui'
+import { textOf, usePultUi } from './stores/ui'
 import { TEXTS } from './texts'
 import { drag } from './useDrag'
 import './v2.css'
@@ -62,7 +62,10 @@ watch(
 )
 watch(
     () => visibleDays.value.join(),
-    () => visibleDays.value.forEach((date) => void schedule.load(date)),
+    () => {
+        visibleDays.value.forEach((date) => void schedule.load(date))
+        void schedule.takeDrafts()
+    },
     { immediate: true },
 )
 watch(
@@ -92,6 +95,7 @@ watch(
 
 function refreshDays() {
     if (!broadcast.online || document.hidden) return
+    void schedule.takeDrafts()
     visibleDays.value.forEach((date) => void schedule.refresh(date))
 }
 
@@ -101,15 +105,15 @@ useEventListener(window, 'focus', refreshDays)
 useEventListener(window, ['dragover', 'drop'], (event: Event) => event.preventDefault())
 
 useEventListener(window, 'beforeunload', (event: BeforeUnloadEvent) => {
-    if (schedule.unsaved) event.preventDefault()
+    if (schedule.atRisk) event.preventDefault()
 })
 onBeforeRouteLeave(async () => {
-    if (!schedule.unsaved || !auth.isLogin) return true
+    if (!schedule.atRisk || !auth.isLogin) return true
     await Promise.race([schedule.flush(), new Promise((resolve) => setTimeout(resolve, LEAVE_WAIT_MS))])
-    if (!schedule.unsaved) return true
+    if (!schedule.atRisk) return true
     const leave = await ui.ask({
         title: 'Уйти без сохранения?',
-        text: 'Последние правки расписания ещё не записаны на сервер.',
+        text: 'Расписание не сохранено.',
         yes: 'Уйти',
         danger: true,
     })
@@ -119,10 +123,18 @@ onBeforeRouteLeave(async () => {
     return leave
 })
 
+/** Кнопки вопроса: главная стоит последней, справа. */
+const options = computed(() => (ui.question?.options ?? []).map((option, index) => ({ option, index })).reverse())
+
+/** Событие приходит с задержкой: на экране уже может быть следующий вопрос. */
+function closed() {
+    if (!dialog.value?.open) ui.reply(null)
+}
+
 onBeforeUnmount(() => {
     broadcast.disconnect()
     outputs.close()
-    ui.reply(false)
+    ui.reply(null)
 })
 </script>
 <template>
@@ -172,19 +184,34 @@ onBeforeUnmount(() => {
             <div v-for="note in ui.notes" :key="note.id" class="note" :class="{ err: note.error }">{{ note.text }}</div>
         </div>
 
-        <dialog ref="dialog" aria-labelledby="pult-question" @close="ui.reply(false)">
+        <dialog
+            ref="dialog"
+            aria-labelledby="pult-question"
+            :closedby="ui.question?.noCancel ? 'any' : undefined"
+            @close="closed"
+        >
             <template v-if="ui.question">
-                <h2 id="pult-question">{{ ui.question.title }}</h2>
-                <p v-if="ui.question.text">{{ ui.question.text }}</p>
+                <h2
+                    id="pult-question"
+                    :tabindex="ui.question.noCancel ? -1 : undefined"
+                    :autofocus="ui.question.noCancel"
+                >
+                    {{ textOf(ui.question.title) }}
+                </h2>
+                <p v-if="ui.question.text">{{ textOf(ui.question.text) }}</p>
                 <div>
-                    <button type="button" class="pbtn" @click="ui.reply(false)">{{ TEXTS.cancel }}</button>
+                    <button v-if="!ui.question.noCancel" type="button" class="pbtn" @click="ui.reply(null)">
+                        {{ TEXTS.cancel }}
+                    </button>
                     <button
+                        v-for="{ option, index } in options"
+                        :key="index"
                         type="button"
                         class="pbtn"
-                        :class="ui.question.danger ? 'red' : 'blue'"
-                        @click="ui.reply(true)"
+                        :class="index === 0 && (ui.question.danger ? 'red' : 'blue')"
+                        @click="ui.reply(index)"
                     >
-                        {{ ui.question.yes }}
+                        {{ textOf(option) }}
                     </button>
                 </div>
             </template>

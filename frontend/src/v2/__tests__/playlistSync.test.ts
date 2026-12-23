@@ -42,10 +42,10 @@ test('an edit is written once and the next one goes through', async () => {
     const server = createServer([item('a')])
     const state = await start(server)
 
-    assert.equal(await syncProgram([item('a'), item('b')], state, server), null)
-    assert.equal(await syncProgram([item('a'), item('b')], state, server), null)
+    assert.equal(await syncProgram(() => [item('a'), item('b')], state, server), null)
+    assert.equal(await syncProgram(() => [item('a'), item('b')], state, server), null)
     assert.equal(server.writes, 1)
-    assert.equal(await syncProgram([item('b')], state, server), null)
+    assert.equal(await syncProgram(() => [item('b')], state, server), null)
     assert.deepEqual(server.program, [item('b')])
 })
 
@@ -54,8 +54,8 @@ test('our own version is recognised after the check read failed', async () => {
     const state = await start(server)
     server.afterWrite = () => (server.beforeRead = fail)
 
-    await assert.rejects(syncProgram([item('b')], state, server))
-    assert.equal(await syncProgram([item('b'), item('c')], state, server), null)
+    await assert.rejects(syncProgram(() => [item('b')], state, server))
+    assert.equal(await syncProgram(() => [item('b'), item('c')], state, server), null)
     assert.deepEqual(server.program, [item('b'), item('c')])
 })
 
@@ -64,8 +64,8 @@ test('a write that reached the server but lost its answer is ours too', async ()
     const state = await start(server)
     server.afterWrite = fail
 
-    await assert.rejects(syncProgram([item('b')], state, server))
-    assert.equal(await syncProgram([item('b')], state, server), null)
+    await assert.rejects(syncProgram(() => [item('b')], state, server))
+    assert.equal(await syncProgram(() => [item('b')], state, server), null)
     assert.equal(server.writes, 1)
 })
 
@@ -74,7 +74,7 @@ test('a version written by another window right after ours is returned, not over
     const state = await start(server)
     server.afterWrite = () => (server.program = [item('чужой')])
 
-    const foreign = await syncProgram([item('b')], state, server)
+    const foreign = await syncProgram(() => [item('b')], state, server)
 
     assert.deepEqual(foreign?.program, [item('чужой')])
     assert.deepEqual(server.program, [item('чужой')])
@@ -85,10 +85,10 @@ test('another window wins when it wrote while our check was failing', async () =
     const state = await start(server)
     server.afterWrite = () => (server.beforeRead = fail)
 
-    await assert.rejects(syncProgram([item('b')], state, server))
+    await assert.rejects(syncProgram(() => [item('b')], state, server))
     server.program = [item('чужой')]
 
-    assert.deepEqual((await syncProgram([item('b')], state, server))?.program, [item('чужой')])
+    assert.deepEqual((await syncProgram(() => [item('b')], state, server))?.program, [item('чужой')])
     assert.equal(server.writes, 1)
 })
 
@@ -97,6 +97,25 @@ test('a day changed elsewhere before the edit is never overwritten', async () =>
     const state = await start(server)
     server.program = [item('a', 30)]
 
-    assert.deepEqual((await syncProgram([item('b')], state, server))?.program, [item('a', 30)])
+    assert.deepEqual((await syncProgram(() => [item('b')], state, server))?.program, [item('a', 30)])
+    assert.equal(server.writes, 0)
+})
+
+test('the same list written by another window is not a conflict', async () => {
+    const server = createServer([item('a')])
+    const state = await start(server)
+    server.program = [item('b')]
+
+    assert.equal(await syncProgram(() => [item('b')], state, server), null)
+    assert.equal(server.writes, 0)
+    assert.equal(await syncProgram(() => [item('c')], state, server), null)
+    assert.deepEqual(server.program, [item('c')])
+})
+
+test('a list that does not fit the fresh version is not written', async () => {
+    const server = createServer([item('a')])
+    const state = await start(server)
+
+    assert.deepEqual((await syncProgram(() => null, state, server))?.program, [item('a')])
     assert.equal(server.writes, 0)
 })

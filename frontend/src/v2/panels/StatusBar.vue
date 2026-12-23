@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { refAutoReset } from '@vueuse/core'
+import { computed, watch } from 'vue'
 
 import { bytesText } from '../bytes'
-import { clockText, gigabytes, lengthText } from '../format'
+import { saveView } from '../drafts'
+import { gigabytes, lengthText } from '../format'
+import PultIcon from '../PultIcon.vue'
 import { useBroadcast } from '../stores/broadcast'
 import { useMedia } from '../stores/media'
 import { useSchedule } from '../stores/schedule'
@@ -12,12 +15,30 @@ import { TEXTS } from '../texts'
 const HIGH_CPU_PERCENT = 90
 const HIGH_MEMORY_SHARE = 0.9
 const LOW_DISK_BYTES = 20 * 1024 ** 3
+const SAVED_MS = 3000
 
 const broadcast = useBroadcast()
 const media = useMedia()
 const schedule = useSchedule()
 
-const lastData = computed(() => (broadcast.clockSeconds === null ? '' : clockText(broadcast.clockSeconds)))
+const justSaved = refAutoReset(false, SAVED_MS)
+/** До первого ответа сервера связь ещё не потеряна. */
+const connecting = computed(() => !broadcast.online && broadcast.lastMessageAt === null)
+const view = computed(() =>
+    connecting.value
+        ? null
+        : saveView({
+              online: broadcast.online,
+              unsaved: schedule.unsaved,
+              problem: schedule.problem,
+              justSaved: justSaved.value,
+          }),
+)
+
+watch(
+    () => schedule.savedAt,
+    (time) => (justSaved.value = time > 0),
+)
 
 const shift = computed(() => {
     const seconds = Math.round(broadcast.shift)
@@ -49,26 +70,81 @@ const load = computed(() => {
 })
 </script>
 <template>
-    <footer class="foot num">
+    <footer class="foot num" :class="{ told: view }">
+        <div class="save" role="status">
+            <Transition name="save">
+                <span v-if="view === 'saved'" class="good"><PultIcon name="check" />{{ TEXTS.saved }}</span>
+                <span v-else-if="view === 'waiting'" class="er">
+                    <PultIcon name="warning" />
+                    <span class="lines">
+                        <span>{{ TEXTS.unsaved }}. {{ TEXTS.disconnected }}</span>
+                        <span>Изменения сохранятся при подключении</span>
+                    </span>
+                </span>
+                <span v-else-if="view === 'refused'" class="er">
+                    <PultIcon name="warning" />{{ TEXTS.unsaved }}
+                    <button type="button" @click="schedule.retrySave()">{{ TEXTS.retry }}</button>
+                </span>
+                <span v-else-if="view === 'offline'" class="er">
+                    <PultIcon name="warning" />{{ TEXTS.disconnected }}
+                </span>
+            </Transition>
+        </div>
         <template v-if="broadcast.online">
             <span><i class="dot ok" />{{ TEXTS.connected }}</span>
             <span>{{ broadcast.running ? TEXTS.onAir : TEXTS.stopped }}</span>
             <span v-if="shift">
                 Сдвиг расписания <b>{{ shift }}</b>
             </span>
-            <span v-if="schedule.saveFailed" class="er">
-                Расписание не сохранено <button type="button" @click="schedule.retrySave()">{{ TEXTS.retry }}</button>
-            </span>
             <span v-for="(item, index) in load" :key="item.label" :class="{ sys: index === 0, er: item.high }">
                 {{ item.label }} <b>{{ item.value }}</b>
             </span>
         </template>
-        <template v-else-if="lastData">
-            <span class="er">
-                <i class="dot err" />{{ TEXTS.disconnected }}, данные на <b>{{ lastData }}</b>
-            </span>
-            <span>{{ TEXTS.reconnecting }}</span>
-        </template>
-        <span v-else><i class="dot conn" />Подключаемся к серверу…</span>
+        <span v-else-if="connecting"><i class="dot conn" />Подключаемся к серверу…</span>
     </footer>
 </template>
+<style>
+.pult {
+    .foot .save {
+        display: contents;
+    }
+    .foot .save > span {
+        font-size: 14px;
+        font-weight: 500;
+    }
+    .foot .save svg {
+        flex: none;
+        width: 18px;
+        height: 18px;
+        fill: currentColor;
+    }
+    .foot .good {
+        color: #6fdc83;
+    }
+    .foot .lines {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0 12px;
+    }
+    .good.save-leave-active {
+        transition: opacity 0.4s;
+    }
+    .good.save-leave-to {
+        opacity: 0;
+    }
+    @container (max-width:960px) {
+        /* Таймлайн выше экрана: строка о сохранении держится у нижнего края. */
+        .foot.told {
+            position: sticky;
+            bottom: 0;
+            z-index: 40;
+        }
+        .foot .save > span {
+            width: 100%;
+        }
+        .foot .save button {
+            min-height: 40px;
+        }
+    }
+}
+</style>

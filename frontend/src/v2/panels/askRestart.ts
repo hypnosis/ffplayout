@@ -7,7 +7,7 @@ export async function askRestart() {
     if (ui.airLocked) return false
     const agreed = await ui.ask({
         title: 'Перезапустить эфир?',
-        text: 'Новая заставка появится только после перезапуска. Эфир прервётся на несколько секунд на всех подключениях.',
+        text: 'Эфир прервётся на несколько секунд.',
         yes: 'Перезапустить',
         danger: true,
     })

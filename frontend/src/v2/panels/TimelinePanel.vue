@@ -11,7 +11,7 @@ import { usePultUi } from '../stores/ui'
 import { TEXTS } from '../texts'
 import { type Block, clampScale, DEFAULT_SCALE, type RibbonPoint, scaleToSlider, sliderToScale } from '../timeline'
 import type { Clip, ClipSource } from '../types'
-import { type ClipAction, type ClipDraft, useClipDrag } from '../useClipDrag'
+import { type AirMove, type ClipAction, type ClipDraft, useClipDrag } from '../useClipDrag'
 import { useCardSync } from '../useCardSync'
 import { drag, type DragItem, type DropPoint, refreshDrag, useDropTarget } from '../useDrag'
 import { useMarker } from '../useMarker'
@@ -41,7 +41,7 @@ const schedule = useSchedule()
 const ui = usePultUi()
 const scroller = useTemplateRef<HTMLElement>('scroller')
 /** Пока что-то тащат, ленту под указателем не перестраиваем. */
-const view = useRibbon(scroller, () => draft.value !== null || drag.item !== null || marker.held.value)
+const view = useRibbon(scroller, () => shownDraft.value !== null || drag.item !== null || marker.held.value)
 const marker = useMarker(view, scroller)
 const { scale, pixels } = view
 
@@ -83,14 +83,21 @@ const {
     allowed: (clip) => schedule.checkRemove(clip, schedule.dateOf(clip.id)),
     move: (clip, shift) => {
         const { id, duration } = clip
-        // Ролик в эфире можно только вынести вверх.
-        if (schedule.isLocked(clip, schedule.dateOf(id))) return { id, start: clip.start, duration }
+        const date = schedule.dateOf(id)
         const wanted = clip.start + shift
-        const start =
-            schedule.snappedSlotFor(wanted, clip.duration, tolerance.value, schedule.dateOf(clip.id), clip.id) ??
-            clip.start
+        const onAir = schedule.isLocked(clip, date)
+        // Прямой эфир можно только вынести вверх.
+        if (onAir && clip.kind !== 'clip') return { id, start: clip.start, duration }
+        const air = schedule.snappedAirStart(clip, wanted, tolerance.value, date)
 
-        return { id: clip.id, start, duration: clip.duration }
+        if (air !== null) {
+            const kind = onAir ? 'seek' : air === broadcast.position ? 'start' : 'middle'
+
+            return { id, start: air, duration, air: kind }
+        }
+        const start = schedule.snappedSlotFor(wanted, duration, tolerance.value, date, id) ?? clip.start
+
+        return { id, start, duration }
     },
     resize: (clip, shift) => {
         const wanted = Math.round((clip.duration + shift) / RESIZE_STEP) * RESIZE_STEP
@@ -99,8 +106,11 @@ const {
     },
     trimStart: (clip, shift) => trim(clip, 'start', shift),
     trimEnd: (clip, shift) => trim(clip, 'end', shift),
-    drop: ({ id, start, duration, edge, out }, action) => {
+    drop: (change, action) => {
+        const { id, start, duration, edge, out, air } = change
+
         if (out) void dragOut(id, out)
+        else if (air) void dropOnAir(change, air)
         else if (action === 'move') schedule.move(id, start)
         else if (edge) schedule.trim(id, edge, edge === 'start' ? start : start + duration)
         else schedule.resize(id, duration)
@@ -111,8 +121,28 @@ const {
     stopEdgeScroll: view.stopEdgeScroll,
 })
 
+/** Ролик, который отпустили в эфире: пока вопрос на экране, он стоит на новом месте. */
+const asked = ref<ClipDraft | null>(null)
+const shownDraft = computed(() => draft.value ?? asked.value)
+
+async function dropOnAir({ id, start, duration }: ClipDraft, air: AirMove) {
+    const date = schedule.dateOf(id)
+    const clip = findClip(id)
+    if (!clip || (start === clip.start && schedule.airRange(clip, date))) return
+
+    asked.value = { id, start, duration, air }
+    if (air === 'seek') await schedule.seek(id, () => schedule.airPlace(clip, start), date)
+    else await schedule.startNow(id, air === 'start' ? null : start, date)
+    asked.value = null
+}
+
+function airText(clip: Clip, start: number, air: AirMove) {
+    if (air === 'start') return 'С начала, сейчас'
+    return `${air === 'seek' ? 'Эфир' : 'Начнётся'} с ${timer(schedule.airPlace(clip, start))}`
+}
+
 /** День клипа, который тащат. */
-const draftDate = computed(() => (draft.value ? schedule.dateOf(draft.value.id) : ''))
+const draftDate = computed(() => (shownDraft.value ? schedule.dateOf(shownDraft.value.id) : ''))
 const headX = computed(() =>
     broadcast.today && position.value !== null && view.ribbon.value.count
         ? view.xOf({ date: broadcast.today, seconds: position.value })
@@ -150,8 +180,7 @@ const away = computed(() => {
 /** Только что пробовали править под замком: подсвечиваем его и пишем причину. */
 const lockHint = refAutoReset(false, LOCK_HINT_MS)
 const lockTitle = computed(() => {
-    if (!broadcast.online) return TEXTS.disconnected
-    if (!schedule.canWrite) return TEXTS.noRights
+    if (!schedule.canWrite) return schedule.editHint
     return ui.timelineLocked ? TEXTS.unlock : TEXTS.lock
 })
 
@@ -271,13 +300,18 @@ const shownGap = computed(() => {
 
 /** Начало клипа, который тащат: на узком клипе подписи не видно. */
 const dragged = computed(() => {
-    const own = draft.value && !draft.value.edge && draft.value.lift === undefined ? draft.value.start : null
+    const change = shownDraft.value
+    const own = change && !change.edge && change.lift === undefined ? change.start : null
     const start = dropPlace.value?.start ?? own
     if (start === null) return null
+    const clip = findClip(change?.id)
+
+    if (change?.air && clip) return { x: headX.value ?? 0, text: airText(clip, start, change.air), air: true }
 
     return {
         x: view.xOf({ date: dropPlace.value?.date ?? draftDate.value, seconds: start }),
         text: schedule.timeText(start),
+        air: false,
     }
 })
 /** Клип, который тащат мышью: его копия идёт за указателем поверх дорожки и панелей. */
@@ -285,17 +319,21 @@ const lifted = computed(() => {
     const change = draft.value
     const clip = findClip(change?.id)
     if (change?.lift === undefined || !clip) return null
-    const { start, duration, lift, out } = change
+    const { start, duration, lift, out, air } = change
     const day = view.xOf({ date: draftDate.value, seconds: 0 }) - view.scrollLeft.value
     const block: Block = { key: 'lifted', segment: clip, start, duration, state: 'future', count: 1 }
 
     return {
         block,
         out: out !== undefined,
+        air: air !== undefined && !out,
         day: `${day}px`,
         top: `${-lift}px`,
-        label: `${Math.min(Math.max(day + start * pixels.value, 0), view.width.value - LABEL_ROOM)}px`,
-        text: out ? 'Убрать' : schedule.timeText(start),
+        label:
+            air && !out
+                ? `clamp(90px, ${(headX.value ?? 0) - view.scrollLeft.value}px, 100% - 90px)`
+                : `${Math.min(Math.max(day + start * pixels.value, 0), view.width.value - LABEL_ROOM)}px`,
+        text: out ? 'Убрать' : air ? airText(clip, start, air) : schedule.timeText(start),
     }
 })
 /** Какой вид у указателя, пока тянут. */
@@ -363,10 +401,12 @@ function press(event: PointerEvent) {
         if (event.pointerType !== 'touch' && !target?.dataset.pack) marker.grab(event, false)
         return
     }
-    // Палец по закрытому клипу прокручивает таймлайн.
-    if (event.pointerType === 'touch' && (!schedule.canEdit || schedule.isLocked(clip, schedule.dateOf(clip.id))))
-        return
-    startClipDrag(event, clip, ((event.target as HTMLElement).dataset.grip ?? 'move') as ClipAction)
+    const action = ((event.target as HTMLElement).dataset.grip ?? 'move') as ClipAction
+    const locked = !schedule.canEdit || schedule.isLocked(clip, schedule.dateOf(clip.id))
+
+    // Палец по закрытому клипу прокручивает таймлайн. Край у него есть, только если ролик в эфире можно сократить.
+    if (event.pointerType === 'touch' && locked && action === 'move') return
+    startClipDrag(event, clip, action)
 }
 
 function click(event: MouseEvent) {
@@ -434,7 +474,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.code !== 'KeyZ') return
     if (ui.question || (event.target as HTMLElement).closest?.('input, textarea, dialog')) return
     event.preventDefault()
-    schedule.undo()
+    void schedule.undo()
 })
 </script>
 <template>
@@ -540,7 +580,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                         :seen="day.seen"
                         :view-width="view.width.value"
                         :head-x="day.headX"
-                        :draft="day.date === draftDate ? draft : null"
+                        :draft="day.date === draftDate ? shownDraft : null"
                         :drop="day.date === dropPlace?.date ? dropPlace : null"
                         :style="{ left: `${day.x}px` }"
                     />
@@ -565,7 +605,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                         </b>
                         <i class="mk" />
                     </div>
-                    <b v-if="dragged" class="at num" :style="{ left: `${dragged.x}px` }">
+                    <b v-if="dragged" class="at num" :class="{ mid: dragged.air }" :style="{ left: `${dragged.x}px` }">
                         {{ dragged.text }}
                     </b>
                 </div>
@@ -584,7 +624,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                         passive
                     />
                 </div>
-                <b class="at num" :style="{ left: lifted.label }">{{ lifted.text }}</b>
+                <b class="at num" :class="{ mid: lifted.air }" :style="{ left: lifted.label }">{{ lifted.text }}</b>
             </div>
             <i v-if="puff" :key="puff.id" class="puff" :style="{ left: puff.left, top: puff.top }" />
             <div v-if="!days.length" class="drop" role="status">
@@ -645,6 +685,13 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
         line-height: 21px;
         white-space: nowrap;
         pointer-events: none;
+    }
+    /* Над линией «сейчас», чтобы не закрыть её время. */
+    .at.mid {
+        transform: translateX(-50%);
+    }
+    .lift .at.mid {
+        top: -25px;
     }
     /* Время маркера внизу, под дорожкой: наверху его закрывала бы отметка LIVE. */
     .hv,

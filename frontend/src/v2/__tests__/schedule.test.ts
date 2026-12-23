@@ -530,7 +530,7 @@ test('a clip removed from air can come back while its time is running', () => {
     const edge = { position: 3 * HOUR + 600, from: 3 * HOUR + 660 }
 
     assert.equal(canRevert([next], [aired, next], edge), false)
-    assert.equal(canRevert([next], [aired, next], { ...edge, resumed: aired.id }), true)
+    assert.equal(canRevert([next], [aired, next], { ...edge, onAir: [aired.id] }), true)
 })
 
 test('plus says why the clip does not land on the marker', () => {

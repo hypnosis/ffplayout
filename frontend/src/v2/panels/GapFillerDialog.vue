@@ -137,11 +137,7 @@ onBeforeUnmount(() => (closed = true))
         <form @submit.prevent="save">
             <h2 id="pult-gap-filler">{{ title }}</h2>
             <p>
-                {{
-                    now
-                        ? 'Зрители увидят замену сразу.'
-                        : 'Только в этом промежутке. Файл повторится до следующего ролика.'
-                }}
+                {{ now ? 'Сменится сразу' : 'Только в этом промежутке' }}
             </p>
             <input
                 v-if="files.length > SEARCH_FROM"

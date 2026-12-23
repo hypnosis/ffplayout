@@ -3,6 +3,7 @@ import { computed } from 'vue'
 
 import { dayName } from '../format'
 import { followGaps } from '../gapFiller'
+import { placeOnAir } from '../onAir'
 import { gapsOf, segmentIndexAt, segments } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
 import { useSchedule } from '../stores/schedule'
@@ -61,9 +62,14 @@ const filler = computed(() => broadcast.airFiller || broadcast.fillerSource)
 const shown = computed(() => {
     const change = props.draft
     if (!change) return schedule.segmentsOf(props.date)
-    const clips = schedule
-        .clipsOf(props.date)
-        .map((clip) => (clip.id === change.id ? { ...clip, start: change.start, duration: change.duration } : clip))
+    const own = schedule.clipsOf(props.date)
+    const dragged = own.find(({ id }) => id === change.id)
+    const clips =
+        change.air && dragged
+            ? placeOnAir(own, dragged, change.start)
+            : own.map((clip) =>
+                  clip.id === change.id ? { ...clip, start: change.start, duration: change.duration } : clip,
+              )
     const { dayLength } = broadcast
 
     return segments(clips, dayLength, followGaps(schedule.fillersOf(props.date), gapsOf(clips, dayLength)))
@@ -108,7 +114,7 @@ const hint = computed(() => {
     if (!day.value || day.value.clips.length || props.drop) return ''
     const past = nowIndex.value === shown.value.length
 
-    return schedule.canEdit && !past ? 'Перетащите ролик сюда. Пока весь день идёт заставка' : 'Весь день — заставка'
+    return schedule.canEdit && !past ? 'Перетащите ролик сюда' : 'Весь день — заставка'
 })
 
 /** Надпись стоит посередине видимой части дня. На узком кусочке её не показываем. */

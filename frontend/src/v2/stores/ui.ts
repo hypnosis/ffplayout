@@ -11,23 +11,35 @@ export interface Note {
     error: boolean
 }
 
-export interface Question {
-    title: string
-    text?: string
-    /** Подпись кнопки согласия. */
-    yes: string
+/** Функция — для чисел, которые меняются, пока вопрос на экране. */
+export type LiveText = string | (() => string)
+
+export interface Choice {
+    title: LiveText
+    text?: LiveText
+    /** Подписи кнопок, главная первая. */
+    options: LiveText[]
     danger?: boolean
+    /** Без кнопки «Отмена». Закрыть такой вопрос можно нажатием мимо него или Esc. */
+    noCancel?: boolean
 }
 
-let lastNote = 0
-let answer: ((yes: boolean) => void) | undefined
+export interface Question extends Omit<Choice, 'options' | 'noCancel'> {
+    /** Подпись кнопки согласия. */
+    yes: string
+}
 
-/** Общее для всех панелей: сообщения, вопрос «да или нет» и видимость «Медиа». */
+export const textOf = (text: LiveText) => (typeof text === 'function' ? text() : text)
+
+let lastNote = 0
+let answer: ((option: number | null) => void) | undefined
+
+/** Общее для всех панелей: сообщения, вопрос и видимость «Медиа». */
 export const usePultUi = defineStore('pult-ui', {
     state: () => ({
         mediaOpen: true,
         notes: [] as Note[],
-        question: null as Question | null,
+        question: null as Choice | null,
         /** Замок от случайного нажатия: кнопки эфира и громкость. */
         airLocked: true,
         /** Замок от случайного сдвига: таймлайн и добавление в расписание. */
@@ -52,13 +64,17 @@ export const usePultUi = defineStore('pult-ui', {
         followAir(running: boolean) {
             this.airLocked = this.timelineLocked = running
         },
-        ask(question: Question) {
-            this.reply(false)
-            this.question = question
-            return new Promise<boolean>((resolve) => (answer = resolve))
+        async ask({ yes, ...question }: Question) {
+            return (await this.choose({ ...question, options: [yes] })) !== null
         },
-        reply(yes: boolean) {
-            answer?.(yes)
+        /** Номер нажатой кнопки, `null` — закрыли без выбора. */
+        choose(question: Choice) {
+            this.reply(null)
+            this.question = question
+            return new Promise<number | null>((resolve) => (answer = resolve))
+        },
+        reply(option: number | null) {
+            answer?.(option)
             answer = undefined
             this.question = null
         },

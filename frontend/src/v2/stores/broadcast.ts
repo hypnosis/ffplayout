@@ -143,6 +143,10 @@ export const useBroadcast = defineStore('pult-broadcast', {
         position(): number | null {
             return this.place?.position ?? null
         },
+        /** Место, куда эфир вернётся по команде `reset`: без сдвига расписания. */
+        plannedPosition(): number | null {
+            return this.position === null ? null : Math.max(0, this.position - this.shift)
+        },
         /** Что в эфире, сколько прошло и осталось. `null` — эфир остановлен или данных ещё нет. */
         current(): OnAir | null {
             if (!this.status?.running || !this.place) return null

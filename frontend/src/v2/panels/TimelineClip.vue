@@ -24,7 +24,7 @@ const props = defineProps<{
     selected?: boolean
     locked?: boolean
     dragged?: boolean
-    /** Ролик в эфире: сдвинуть нельзя, но можно вынести вверх. */
+    /** Ролик в эфире: можно вынести вверх, перемотать и сократить. */
     removable?: boolean
     /** Тень на месте вставки: нажать нельзя. */
     passive?: boolean
@@ -44,7 +44,7 @@ const frame = useFrame(() => {
 })
 /** Ширина зоны захвата у края ролика, 0 — обрезать нельзя. */
 const grip = computed(() => {
-    if (kind.value !== 'clip' || isPack.value || props.locked || props.passive) return 0
+    if (kind.value !== 'clip' || isPack.value || (props.locked && !props.removable) || props.passive) return 0
     // Пока край тянут, ручка остаётся: у пальца нельзя убирать элемент, которого он коснулся.
     return width.value >= TRIM_WIDTH || props.dragged ? Math.min(GRIP_WIDTH, width.value / 4) : 0
 })
@@ -108,7 +108,7 @@ const button = computed(() => {
         <div v-if="width > LABEL_WIDTH" class="nm num">{{ label }}</div>
         <div v-if="kind === 'live' && !isPack && !locked && !passive" class="grip" data-grip="resize" />
         <template v-if="grip">
-            <div class="grip trim" data-grip="trimStart" :style="{ width: `${grip}px` }" />
+            <div v-if="!locked" class="grip trim" data-grip="trimStart" :style="{ width: `${grip}px` }" />
             <div class="grip trim end" data-grip="trimEnd" :style="{ width: `${grip}px` }" />
         </template>
     </div>

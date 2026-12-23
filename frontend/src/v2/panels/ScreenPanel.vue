@@ -7,6 +7,7 @@ import { useBroadcast } from '../stores/broadcast'
 import { usePultUi } from '../stores/ui'
 import { TEXTS } from '../texts'
 import type { OnAir } from '../types'
+import { useAirCard } from '../useAirCard'
 import { MAX_VOLUME_PERCENT, snapVolume } from '../volume'
 import { askRestart } from './askRestart'
 import PreviewVideo from './PreviewVideo.vue'
@@ -20,6 +21,7 @@ const broadcast = useBroadcast()
 const ui = usePultUi()
 const preview = ref<'loading' | 'playing' | 'waiting' | 'error'>('loading')
 const muted = ref(true)
+const card = useAirCard()
 
 const showsVideo = computed(() => broadcast.running === true && broadcast.previewUrl !== '')
 const message = computed(() => {
@@ -29,7 +31,8 @@ const message = computed(() => {
     if (preview.value === 'error') return 'Превью недоступно'
     return preview.value === 'loading' ? 'Загрузка…' : ''
 })
-const live = computed(() => broadcast.online && showsVideo.value && preview.value === 'playing')
+/** Видео идёт своим потоком: без связи с сервером оно остаётся живым. */
+const live = computed(() => showsVideo.value && preview.value === 'playing')
 const status = computed(() => {
     if (!broadcast.online) {
         return broadcast.lastMessageAt === null ? { text: 'Подключение…', dot: 'conn' } : { text: 'Нет связи', dot: '' }
@@ -93,7 +96,7 @@ function changeVolume(event: Event) {
 watch([() => current.value?.source, progress, elapsed], ([source, now, played], [lastSource, before, playedBefore]) => {
     if (source !== lastSource || now < before || played - playedBefore > SMOOTH_STEP_S) barKey.value++
 })
-watch(showsVideo, () => {
+watch([showsVideo, () => broadcast.previewUrl], () => {
     preview.value = 'loading'
     muted.value = true
 })
@@ -102,7 +105,15 @@ watch(showsVideo, () => {
     <section class="view" aria-label="Экран эфира">
         <div class="scr">
             <div class="pic">
-                <PreviewVideo v-if="showsVideo" v-model:state="preview" :src="broadcast.previewUrl" :muted="muted" />
+                <PreviewVideo
+                    v-if="showsVideo"
+                    :key="broadcast.previewUrl"
+                    v-model:state="preview"
+                    :src="broadcast.previewUrl"
+                    :muted="muted"
+                    :online="broadcast.online"
+                    :card="card"
+                />
                 <div v-if="live" class="onair"><i />LIVE</div>
                 <span v-if="message" :class="{ veil: showsVideo }">{{ message }}</span>
                 <button

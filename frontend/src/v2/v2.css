@@ -72,7 +72,8 @@
         display: grid;
         grid-template-columns: 260px minmax(0, 1fr) minmax(300px, 0.42fr);
         gap: 4px;
-        overflow: hidden;
+        /* Не hidden: у него своя прокрутка, и строка состояния не прилипла бы к экрану. */
+        overflow: clip;
     }
     .app.nolib {
         grid-template-columns: minmax(0, 1.95fr) minmax(300px, 1fr);
@@ -1082,6 +1083,7 @@
     }
     dialog div {
         display: flex;
+        flex-wrap: wrap;
         justify-content: flex-end;
         gap: 8px;
         margin-top: 18px;

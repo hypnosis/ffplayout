@@ -4,3 +4,6 @@ ssh-target:70ecd224995f7d76
 
 # frontend/src/v2/types.ts
 ssh-target:d467e3e972bcc307
+
+# frontend/src/v2/drafts.ts
+ssh-target:1df63a2e692e6892

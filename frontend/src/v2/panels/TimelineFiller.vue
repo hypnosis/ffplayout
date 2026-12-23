@@ -21,7 +21,12 @@ const choosing = ref(false)
 const preparing = ref(false)
 
 const now = computed(() => schedule.isOnAir(props.gap, props.date))
-const disabled = computed(() => !schedule.canEdit || preparing.value || (!now.value && schedule.isLocked(props.gap)))
+const disabled = computed(
+    () =>
+        !schedule.canEdit ||
+        preparing.value ||
+        (now.value ? !broadcast.online : schedule.isLocked(props.gap, props.date)),
+)
 const title = computed(() => `Заставка с ${schedule.timeText(props.gap.start)}`)
 /** Время следующего ролика. Пусто — дальше в этом дне ничего нет. */
 const nextTime = computed(() => {

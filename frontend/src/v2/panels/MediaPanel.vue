@@ -2,7 +2,6 @@
 import { useEventListener, useIntervalFn } from '@vueuse/core'
 import { computed, nextTick, ref, shallowRef, useTemplateRef, watch } from 'vue'
 
-import { clipCount } from '../format'
 import {
     baseName,
     countFiles,
@@ -10,7 +9,6 @@ import {
     flatRows,
     type MediaRow,
     parentPath,
-    subtree,
     treeRows,
     withoutExtension,
 } from '../media'
@@ -170,12 +168,8 @@ async function finishRename(item: MediaSelection, name: string | null) {
 }
 
 function removalText({ type, path }: MediaSelection) {
-    if (type === 'file') return `Удалить «${media.allFiles.find((file) => file.path === path)?.name}»?`
-    const nested = subtree(media.folders, path).length - 1
-    const files = countFiles(media.folders, path) ?? 0
-    const inside = [nested && `вложенных папок ${nested}`, files && clipCount(files)].filter(Boolean).join(', ')
-
-    return `Удалить папку «${baseName(path)}» и всё её содержимое, включая файлы, которых нет в списке?${inside && ` В списке: ${inside}.`}`
+    if (type === 'folder') return `Удалить папку «${baseName(path)}» и все файлы в ней? Вернуть их нельзя.`
+    return `Удалить «${media.allFiles.find((file) => file.path === path)?.name}»? Восстановить будет нельзя.`
 }
 
 async function askRemoval() {
@@ -198,9 +192,7 @@ async function askRemoval() {
             }
             block = await media.removalBlock(item)
         }
-        next = block
-            ? { item, text: block, state: 'blocked' }
-            : { item, text: `${removalText(item)} Восстановить будет нельзя.`, state: 'allowed' }
+        next = block ? { item, text: block, state: 'blocked' } : { item, text: removalText(item), state: 'allowed' }
     } catch (error) {
         const reason = error instanceof Error ? error.message : ''
         next = { item, text: `Удалить сейчас нельзя: ${reason}`, state: 'blocked' }
@@ -567,7 +559,7 @@ function errorOf(folder: string) {
             <p id="media-removal" aria-live="polite">{{ removal.text }}</p>
             <div>
                 <button ref="refuse" type="button" class="pbtn" @click="closeRemoval">
-                    {{ removal.state === 'blocked' ? 'Понятно' : TEXTS.cancel }}
+                    {{ removal.state === 'blocked' ? 'ОК' : TEXTS.cancel }}
                 </button>
                 <button v-if="removal.state === 'allowed'" type="button" class="pbtn red" @click="confirmRemoval">
                     {{ TEXTS.remove }}

@@ -35,7 +35,7 @@ export function useCardSync() {
 
     function stale(): Stale[] {
         const { today, position } = broadcast
-        if (!today || position === null || !schedule.canWrite) return []
+        if (!today || position === null || !broadcast.online || !schedule.canWrite) return []
 
         return Object.values(schedule.days).flatMap(({ date, fillers }) =>
             fillers.flatMap((filler) => {
@@ -116,7 +116,7 @@ export function useCardSync() {
         (now, before = []) => {
             const added = now.filter((source) => !before.includes(source))
 
-            if (added.length && schedule.canWrite) void restore(added)
+            if (added.length && broadcast.online && schedule.canWrite) void restore(added)
             if (now.join() !== before.join()) planTidy(TIDY_MS)
         },
     )

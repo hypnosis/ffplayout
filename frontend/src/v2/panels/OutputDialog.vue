@@ -3,7 +3,6 @@ import { computed, nextTick, onMounted, reactive, ref, useTemplateRef } from 'vu
 
 import { errorText } from '../api'
 import { formProblems, type FormProblems, splitFullAddress } from '../outputs'
-import { useBroadcast } from '../stores/broadcast'
 import { useOutputs } from '../stores/outputs'
 import { TEXTS } from '../texts'
 
@@ -13,7 +12,6 @@ const LABEL_LENGTH = 40
 const { id } = defineProps<{ id: number }>()
 const emit = defineEmits<{ close: [] }>()
 
-const broadcast = useBroadcast()
 const outputs = useOutputs()
 const dialog = useTemplateRef('dialog')
 
@@ -28,14 +26,9 @@ const startNow = ref(true)
 const item = computed(() => outputs.items.find((output) => output.id === id))
 const busy = computed(() => outputs.busy.includes(id))
 const onAir = computed(() => item.value?.state === 'ok')
-const startHint = computed(() => {
-    if (!startNow.value) return 'Сюда он пойдёт, когда вы включите подключение.'
-    return broadcast.running ? 'Он пойдёт сюда сразу.' : 'Он пойдёт сюда после старта.'
-})
 const hint = computed(() => {
-    if (!id) return `Все подключения получают один и тот же эфир. ${startHint.value}`
     if (onAir.value && (form.server !== saved.server || form.key !== saved.key)) {
-        return 'Это подключение ненадолго прервётся, остальные продолжат.'
+        return 'Подключение ненадолго прервётся.'
     }
     return ''
 })
