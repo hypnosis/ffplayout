@@ -39,7 +39,10 @@ const ALLOWED_MIME_TYPES: &[&str] = &[
     "video/mp4",
     "video/ogg",
     "video/quicktime",
+    // The type `mime_guess` gives to `ts` files.
+    "video/vnd.dlna.mpeg-tts",
     "video/webm",
+    "video/x-matroska",
 ];
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -519,8 +522,11 @@ pub(super) async fn received_ranges(upload: &Upload) -> Vec<(u64, u64)> {
     let mut state = upload.state.lock().await;
     state.last_activity = Instant::now();
 
+    // All bytes are here, but the file still has no final name. It gets one with the next chunk, so ask for the last.
     if is_upload_complete(&state.ranges, state.total_size) && !state.finalizing {
-        return Vec::new();
+        let end = state.total_size - 1;
+
+        return if end > 0 { vec![(0, end)] } else { Vec::new() };
     }
 
     state
@@ -540,22 +546,24 @@ async fn remove_tracked_upload(output_file: &Path, upload: &Upload) {
     }
 }
 
-pub(super) async fn finalize_upload(
-    output_file: &Path,
-    upload: &Upload,
-) -> Result<(), ServiceError> {
+async fn move_into_place(output_file: &Path, temp_file: &Path) -> Result<(), ServiceError> {
     if fs::try_exists(output_file).await? {
-        let mut state = upload.state.lock().await;
-        state.finalizing = false;
         return Err(ServiceError::Conflict(format!(
             "File '{}' already exists",
             output_file.display()
         )));
     }
-    if let Err(error) = fs::rename(&upload.temp_file, output_file).await {
-        let mut state = upload.state.lock().await;
-        state.finalizing = false;
-        return Err(error.into());
+
+    Ok(fs::rename(temp_file, output_file).await?)
+}
+
+pub(super) async fn finalize_upload(
+    output_file: &Path,
+    upload: &Upload,
+) -> Result<(), ServiceError> {
+    if let Err(error) = move_into_place(output_file, &upload.temp_file).await {
+        upload.state.lock().await.finalizing = false;
+        return Err(error);
     }
 
     remove_tracked_upload(output_file, upload).await;
@@ -600,6 +608,13 @@ mod tests {
         assert!(validate_chunk(4, 7, 6, 3).is_err());
         assert!(sanitize_upload_filename("/").is_err());
         assert!(sanitize_upload_filename("video.exe").is_err());
+    }
+
+    #[test]
+    fn accepts_every_video_container_the_panel_offers() {
+        for name in ["a.mp4", "a.mov", "a.webm", "a.mkv", "a.ts"] {
+            assert_eq!(sanitize_upload_filename(name).unwrap(), name);
+        }
     }
 
     #[test]
@@ -703,6 +718,57 @@ mod tests {
         assert_eq!(fs::read(&upload.temp_file).await.unwrap(), b"new");
 
         remove_tracked_upload(&output, &upload).await;
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_check_of_the_final_name_does_not_lock_the_upload() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).await.unwrap();
+        let output = directory.join("video.mp4");
+        let upload = get_or_create_upload(3, &output, "batch-a", 7)
+            .await
+            .unwrap();
+        assert!(write_upload_chunk(&upload, 0, 3, b"new").await.unwrap());
+
+        // A path below a regular file cannot be checked at all.
+        let unreachable = upload.temp_file.join("video.mp4");
+        assert!(finalize_upload(&unreachable, &upload).await.is_err());
+
+        assert!(write_upload_chunk(&upload, 0, 3, b"new").await.unwrap());
+        finalize_upload(&output, &upload).await.unwrap();
+        assert_eq!(fs::read(&output).await.unwrap(), b"new");
+
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn complete_upload_without_final_name_asks_for_one_chunk_only() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).await.unwrap();
+        let output = directory.join("video.mp4");
+        let upload = get_or_create_upload(6, &output, "batch-a", 7)
+            .await
+            .unwrap();
+        assert!(!write_upload_chunk(&upload, 0, 3, b"abc").await.unwrap());
+        assert!(write_upload_chunk(&upload, 3, 6, b"def").await.unwrap());
+
+        // The server stopped before the rename.
+        remove_tracked_upload(&output, &upload).await;
+        let restored = get_or_create_upload(6, &output, "batch-b", 7)
+            .await
+            .unwrap();
+        let received = received_ranges(&restored).await;
+        let missing = [(0, 3), (3, 6)]
+            .into_iter()
+            .filter(|(start, end)| !received.iter().any(|(a, b)| a <= start && b >= end))
+            .collect::<Vec<_>>();
+        assert_eq!(missing, [(3, 6)]);
+
+        assert!(write_upload_chunk(&restored, 3, 6, b"def").await.unwrap());
+        finalize_upload(&output, &restored).await.unwrap();
+        assert_eq!(fs::read(&output).await.unwrap(), b"abcdef");
+
         fs::remove_dir_all(directory).await.unwrap();
     }
 

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     fs,
     sync::{Mutex, Semaphore},
-    time::timeout,
+    time::{error::Elapsed, timeout},
 };
 
 mod cut;
@@ -209,7 +209,7 @@ impl FrameStrips {
         let result = match timeout(BUILD_LIMIT, (self.cutter)(source.path.clone())).await {
             Ok(Ok(sheet)) => self.save(&source, sheet).await.map_err(Into::into),
             Ok(Err(error)) => Err(error),
-            Err(_) => Err(anyhow::anyhow!("time limit reached")),
+            Err(error) => Err(anyhow::Error::new(error).context("time limit reached")),
         };
 
         match result {
@@ -220,14 +220,15 @@ impl FrameStrips {
             ),
             Err(error) => {
                 warn!("Frame strip for {:?} failed: {error:#}", source.path);
-                self.remember_failure(source);
+                self.remember_failure(source, error.is::<Elapsed>());
             }
         }
 
         self.clean().await;
     }
 
-    fn remember_failure(&self, source: Source) {
+    /// A busy disk makes any video too slow, so `timed_out` failures delay the next attempt but do not use one up.
+    fn remember_failure(&self, source: Source, timed_out: bool) {
         let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
         let attempts = failures
             .get(&source.path)
@@ -239,7 +240,7 @@ impl FrameStrips {
             source.path.clone(),
             Failure {
                 source,
-                attempts: attempts + 1,
+                attempts: attempts + u32::from(!timed_out),
                 at: Instant::now(),
             },
         );
@@ -339,12 +340,13 @@ async fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use anyhow::Context;
     use tempfile::TempDir;
     use tokio::sync::Notify;
 
     use super::*;
 
-    /// Strips with a cutter that waits for `finish` and fails for files containing "broken".
+    /// Strips with a cutter that waits for `finish`, fails for files containing "broken" and times out for "slow" ones.
     struct Fixture {
         strips: Arc<FrameStrips>,
         finish: Arc<Notify>,
@@ -368,6 +370,11 @@ mod tests {
                     let content = std::fs::read(path)?;
 
                     anyhow::ensure!(content != b"broken", "broken video");
+                    if content == b"slow" {
+                        timeout(Duration::ZERO, std::future::pending::<()>())
+                            .await
+                            .context("time limit reached")?;
+                    }
 
                     Ok(Sheet {
                         picture: content,
@@ -385,6 +392,15 @@ mod tests {
                 cuts,
                 folder,
             }
+        }
+
+        /// Pretends that the pause between attempts is over.
+        fn end_pause(&self, path: &Path) {
+            let mut failures = self.strips.failures.lock().unwrap();
+
+            failures.get_mut(path).unwrap().at = Instant::now()
+                .checked_sub(RETRY_DELAY)
+                .expect("the clock runs long enough");
         }
 
         fn video(&self, name: &str, content: &str) -> PathBuf {
@@ -500,12 +516,7 @@ mod tests {
             assert_eq!(fixture.status(&path).await, StripStatus::Failed);
             assert_eq!(fixture.cuts.load(Ordering::SeqCst), attempt);
 
-            // Pretend that the pause between attempts is over.
-            let mut failures = fixture.strips.failures.lock().unwrap();
-
-            failures.get_mut(&path).unwrap().at = Instant::now()
-                .checked_sub(RETRY_DELAY)
-                .expect("the clock runs long enough");
+            fixture.end_pause(&path);
         }
 
         assert_eq!(fixture.status(&path).await, StripStatus::Failed);
@@ -513,5 +524,20 @@ mod tests {
 
         fixture.video("video.mp4", "repaired");
         fixture.ready(&path).await;
+    }
+
+    #[tokio::test]
+    async fn timeouts_never_give_a_video_up() {
+        let fixture = Fixture::new();
+        let path = fixture.video("video.mp4", "slow");
+
+        for _ in 0..=MAX_ATTEMPTS {
+            assert_eq!(fixture.status(&path).await, StripStatus::Pending);
+            fixture.finish_build().await;
+            assert_eq!(fixture.status(&path).await, StripStatus::Failed);
+            fixture.end_pause(&path);
+        }
+
+        assert_eq!(fixture.status(&path).await, StripStatus::Pending);
     }
 }

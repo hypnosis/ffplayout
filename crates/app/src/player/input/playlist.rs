@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ff_engine::MediaContinuation;
 use jiff::{SignedDuration, civil::Date};
 use log::*;
 
@@ -16,7 +17,7 @@ use crate::{
         controller::ChannelManager,
         utils::{
             JsonPlaylist, Media, get_date, get_delta, is_close, is_image_source, is_live_source,
-            is_remote,
+            is_remote, json_reader,
             json_serializer::{read_json, set_defaults},
             modified_time, probe_media, time_in_seconds, utc_offset_change,
         },
@@ -35,6 +36,8 @@ const NEXT_START_THRESHOLD: f64 = 1.5;
 const IS_CLOSE_THRESHOLD: f64 = 2.0;
 const CLIP_DURATION_ADJUSTMENT_THRESHOLD: f64 = 0.5;
 const DAY_END_ADJUSTMENT_LIMIT: f64 = 5.0;
+// About one program frame.
+const CONTINUATION_TOLERANCE: f64 = 0.05;
 const INFINITE_ARCHIVE_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq)]
@@ -460,7 +463,8 @@ impl CurrentProgram {
         };
     }
 
-    // Check if last and/or next clip is a advertisement.
+    // Check if last and/or next clip is a advertisement,
+    // and if the next clip resumes the media of this one.
     async fn last_next_ad(&mut self, node: &mut Media) {
         let index = self.manager.current_index.load(Ordering::SeqCst);
         let list = self.manager.current_list.lock().await;
@@ -483,6 +487,42 @@ impl CurrentProgram {
         {
             node.last_ad = true;
         }
+
+        let next = list
+            .iter()
+            .skip(index.saturating_add(1))
+            .find(|item| !item.skip)
+            .cloned();
+        drop(list);
+
+        let next = match next {
+            Some(next) => Some(next),
+            None => self.first_clip_after_list().await,
+        };
+
+        node.continuation = next.map_or_else(Default::default, |next| continuation(node, &next));
+    }
+
+    // Get the clip that follows the end of the current list without a gap.
+    async fn first_clip_after_list(&self) -> Option<Media> {
+        if self.config.playlist.infinit {
+            let list = self.manager.current_list.lock().await;
+
+            return list.iter().find(|item| !item.skip).cloned();
+        }
+
+        if !is_close(self.json_playlist.length?, 86_400.0, CONTINUATION_TOLERANCE) {
+            return None;
+        }
+
+        let today = self.json_playlist.date.parse::<Date>().ok()?;
+        let tomorrow = today.tomorrow().ok()?.to_string();
+        let path = stored_playlist(&self.config, &tomorrow).await?;
+        let mut playlist = json_reader(&path).await.ok()?;
+        playlist.start_sec = Some(self.start_sec);
+        set_defaults(&self.config, &mut playlist);
+
+        playlist.program.into_iter().next()
     }
 
     // Get current time and when we are before start time,
@@ -817,6 +857,7 @@ impl CurrentProgram {
         if node.probe.is_none() && !is_live_source(&node.source) {
             node.input_options = Default::default();
             node.effective_input_options = Default::default();
+            node.continuation = Default::default();
             trace!("clip index: {node_index} | last index: {last_index}");
 
             if node_index < last_index {
@@ -1115,6 +1156,19 @@ impl CurrentProgram {
     }
 }
 
+/// Compare the scheduled cut points, so a small day-end adjustment of the
+/// running clip does not hide that both parts belong together.
+fn continuation(node: &Media, next: &Media) -> MediaContinuation {
+    let video = !next.is_short_slot()
+        && node.source == next.source
+        && is_close(node.out, next.seek, CONTINUATION_TOLERANCE);
+
+    MediaContinuation {
+        video,
+        audio: video && node.audio == next.audio,
+    }
+}
+
 /// Sources without a seekable timeline need special handling when playout
 /// starts in the middle of their scheduled slot. Still images keep their first
 /// frame for the remaining slot; live transports start at their current edge.
@@ -1257,6 +1311,99 @@ mod tests {
         manager.list_init.store(false, Ordering::SeqCst);
 
         program
+    }
+
+    #[tokio::test]
+    async fn recognizes_the_same_media_resumed_by_the_next_clip() {
+        use std::{fs, sync::atomic::Ordering};
+
+        let (manager, _pool) = crate::test_support::channel_manager().await;
+        {
+            let mut config = manager.config.write().await;
+            config.playlist.start_sec = Some(21_565.0);
+            config.playlist.length_sec = Some(86_400.0);
+            config.playlist.infinit = false;
+        }
+        let mut program = super::CurrentProgram::new(manager.clone()).await;
+        let root = program.config.channel.playlists.join("2027/01");
+        let tomorrow = root.join("2027-01-01.json");
+        fs::create_dir_all(&root).unwrap();
+
+        let clip = |source: &str, seek, out| Media {
+            source: source.into(),
+            audio: "voice.wav".into(),
+            ..media(seek, out, 90_000.0)
+        };
+        program.json_playlist.date = "2026-12-31".into();
+        program.json_playlist.start_sec = Some(21_565.0);
+        program.json_playlist.program = vec![
+            clip("day.mp4", 0.0, 86_390.0),
+            clip("film.mp4", 0.0, 5.0),
+            clip("film.mp4", 5.0, 10.0),
+        ];
+        super::set_defaults(&program.config, &mut program.json_playlist);
+        let list = program.json_playlist.program.clone();
+        *manager.current_list.lock().await = list.clone();
+
+        for (index, expected) in [(0, false), (1, true)] {
+            let mut node = list[index].clone();
+            manager.current_index.store(index, Ordering::SeqCst);
+            program.last_next_ad(&mut node).await;
+            assert_eq!(
+                (node.continuation.video, node.continuation.audio),
+                (expected, expected)
+            );
+        }
+
+        let first = |source: &str, seek: f64, audio: &str| {
+            serde_json::json!({"date": "2027-01-01", "program": [
+                {"source": source, "in": seek, "out": 60.0, "duration": 90_000.0, "audio": audio}
+            ]})
+            .to_string()
+        };
+        manager.current_index.store(2, Ordering::SeqCst);
+
+        for (contents, expected) in [
+            (None, (false, false)),
+            (Some("{".into()), (false, false)),
+            (Some(first("other.mp4", 10.0, "voice.wav")), (false, false)),
+            (Some(first("film.mp4", 20.0, "voice.wav")), (false, false)),
+            (Some(first("film.mp4", 10.0, "")), (true, false)),
+            (Some(first("film.mp4", 10.0, "voice.wav")), (true, true)),
+        ] {
+            if let Some(contents) = &contents {
+                fs::write(&tomorrow, contents).unwrap();
+            }
+
+            let mut node = list[2].clone();
+            program.last_next_ad(&mut node).await;
+            assert_eq!(
+                (node.continuation.video, node.continuation.audio),
+                expected,
+                "{contents:?}"
+            );
+            assert!(
+                serde_json::to_value(&node)
+                    .unwrap()
+                    .get("continuation")
+                    .is_none()
+            );
+        }
+
+        program.json_playlist.length = Some(86_390.0);
+        let mut node = list[2].clone();
+        program.last_next_ad(&mut node).await;
+        assert!(!node.continuation.video, "filler separates the days");
+
+        // A looped playlist returns to its own first clip.
+        program.config.playlist.infinit = true;
+        let mut looped = vec![clip("film.mp4", 5.0, 10.0), clip("film.mp4", 0.0, 5.0)];
+        *manager.current_list.lock().await = looped.clone();
+        manager.current_index.store(1, Ordering::SeqCst);
+        program.last_next_ad(&mut looped[1]).await;
+        assert!(looped[1].continuation.video && looped[1].continuation.audio);
+
+        fs::remove_dir_all(&program.config.storage.path).unwrap();
     }
 
     #[test]

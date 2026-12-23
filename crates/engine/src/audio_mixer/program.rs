@@ -904,6 +904,7 @@ mod tests {
                         external_audio_path: None,
                         subtitles_media_path: None,
                         logo_fade: crate::LogoFade::default(),
+                        continuation: Default::default(),
                         graphics: None,
                     },
                 )

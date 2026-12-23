@@ -696,6 +696,7 @@ async fn play_loop(
                         fade_in: !is_ad && node.last_ad,
                         fade_out: !is_ad && node.next_ad,
                     },
+                    continuation: node.continuation,
                     playout_rate: 1.0,
                     graphics: manager.graphics.for_clip(
                         &node,

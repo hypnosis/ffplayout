@@ -18,7 +18,7 @@ mod pipeline;
 mod seek;
 
 use crate::{
-    LogoFade, PlaybackControl,
+    LogoFade, MediaContinuation, PlaybackControl,
     benchmark::{self, Stage},
     graphics::text_adapter::{AsyncTextOverlay, TextPreparation, TextTiming},
     input::timestamps::LiveTimestampTracker,
@@ -189,6 +189,7 @@ pub(crate) fn play_clip_with_external_audio<O: FrameOutput>(
         duration_seconds,
         subtitles_media_path,
         logo_fade,
+        Default::default(),
         playback_control,
     )
 }
@@ -205,6 +206,7 @@ pub(crate) fn play_clip_with_source_options<O: FrameOutput>(
     duration_seconds: Option<f64>,
     subtitles_media_path: Option<&str>,
     logo_fade: LogoFade,
+    continuation: MediaContinuation,
     playback_control: &PlaybackControl,
 ) -> Result<()> {
     play_clip_with_audio_track(
@@ -218,6 +220,7 @@ pub(crate) fn play_clip_with_source_options<O: FrameOutput>(
         duration_seconds,
         subtitles_media_path,
         logo_fade,
+        continuation,
         playback_control,
         None,
     )
@@ -235,6 +238,7 @@ pub(crate) fn play_clip_with_audio_track<O: FrameOutput>(
     duration_seconds: Option<f64>,
     subtitles_media_path: Option<&str>,
     logo_fade: LogoFade,
+    continuation: MediaContinuation,
     playback_control: &PlaybackControl,
     audio_track: Option<usize>,
 ) -> Result<()> {
@@ -263,6 +267,10 @@ pub(crate) fn play_clip_with_audio_track<O: FrameOutput>(
         })
         .transpose()?;
 
+    if let Some(audio) = external_audio.as_mut() {
+        audio.fade_plan = audio.fade_plan.without_continued(continuation);
+    }
+
     let result = if should_loop_input(source_is_live, duration_seconds) {
         let duration_seconds = duration_seconds.expect("checked by should_loop_input");
         play_looped_clip(
@@ -275,6 +283,7 @@ pub(crate) fn play_clip_with_audio_track<O: FrameOutput>(
             duration_seconds,
             subtitles_media_path,
             logo_fade_plan,
+            continuation,
             playback_control,
             external_audio.as_mut(),
             copy_audio_path,
@@ -294,6 +303,7 @@ pub(crate) fn play_clip_with_audio_track<O: FrameOutput>(
                 duration_seconds,
                 subtitles_media_path,
                 logo_fade_plan,
+                continuation,
                 playback_control,
                 preserve_source_timestamps: false,
                 audio_track,
@@ -337,6 +347,7 @@ fn play_looped_clip<O: FrameOutput>(
     duration_seconds: f64,
     subtitles_media_path: Option<&str>,
     logo_fade_plan: LogoFadePlan,
+    continuation: MediaContinuation,
     playback_control: &PlaybackControl,
     mut external_audio: Option<&mut ExternalAudioInput>,
     copy_audio_path: Option<&str>,
@@ -392,6 +403,7 @@ fn play_looped_clip<O: FrameOutput>(
                 duration_seconds: Some(remaining),
                 subtitles_media_path: first_iteration.then_some(subtitles_media_path).flatten(),
                 logo_fade_plan,
+                continuation,
                 playback_control,
                 preserve_source_timestamps: false,
                 audio_track,
@@ -468,6 +480,7 @@ pub(crate) struct InputPlaybackOptions<'a> {
     pub(crate) duration_seconds: Option<f64>,
     pub(crate) subtitles_media_path: Option<&'a str>,
     pub(crate) logo_fade_plan: LogoFadePlan,
+    pub(crate) continuation: MediaContinuation,
     pub(crate) playback_control: &'a PlaybackControl,
     pub(crate) preserve_source_timestamps: bool,
     pub(crate) audio_track: Option<usize>,
@@ -525,6 +538,19 @@ impl MediaFadePlan {
                 .round()
                 .max(1.0) as i64,
         }
+    }
+
+    /// Keep full level on tracks that the next clip resumes.
+    fn without_continued(mut self, continuation: MediaContinuation) -> Self {
+        if continuation.video {
+            self.video_end_pts = None;
+        }
+
+        if continuation.audio {
+            self.audio_end_pts = None;
+        }
+
+        self
     }
 
     fn video_opacity_at(self, pts: i64) -> f32 {
@@ -831,7 +857,8 @@ pub(crate) fn play_opened_input<O: FrameOutput>(
         video_duration_us.or(audio_duration_us),
         timeline,
         cfg,
-    );
+    )
+    .without_continued(options.continuation);
 
     let video = video_stream.as_ref().map(pipeline::StreamSpec::new);
     let audio = audio_stream
@@ -3224,10 +3251,10 @@ mod tests {
 
     use super::{
         AudioDecoder, FrameRateConverter, InputPlaybackOptions, LogoFade, LogoFadePlan,
-        MediaFadePlan, PlaybackControl, Rational, Timeline, VideoDecoder, apply_audio_fade,
-        fallback_video_time_base, fit_dimensions, has_valid_time_base, padding_to_sync,
-        parse_duration_us, play_clip, play_clip_with_external_audio, play_opened_input,
-        resample_audio_frame, should_loop_input, should_play_loop_iteration,
+        MediaContinuation, MediaFadePlan, PlaybackControl, Rational, Timeline, VideoDecoder,
+        apply_audio_fade, fallback_video_time_base, fit_dimensions, has_valid_time_base,
+        padding_to_sync, parse_duration_us, play_clip, play_clip_with_external_audio,
+        play_opened_input, resample_audio_frame, should_loop_input, should_play_loop_iteration,
         single_frame_repeat_frames, synchronize_after_skip, synchronize_declared_stream_ends,
         video_frame_needs_write, write_padding_video_frames,
     };
@@ -3354,6 +3381,7 @@ mod tests {
             Some(0.4),
             None,
             LogoFade::default(),
+            Default::default(),
             &PlaybackControl::default(),
             Some(0),
         )
@@ -3825,6 +3853,7 @@ mod tests {
                 duration_seconds: None,
                 subtitles_media_path: None,
                 logo_fade_plan: LogoFadePlan::none(0, &cfg),
+                continuation: Default::default(),
                 playback_control: &PlaybackControl::default(),
                 preserve_source_timestamps: true,
                 audio_track: None,
@@ -4319,6 +4348,7 @@ mod tests {
                 duration_seconds: Some(0.4),
                 subtitles_media_path: None,
                 logo_fade_plan: LogoFadePlan::none(0, &cfg),
+                continuation: Default::default(),
                 playback_control: &control,
                 preserve_source_timestamps: true,
                 audio_track: None,
@@ -4370,6 +4400,7 @@ mod tests {
                 duration_seconds: None,
                 subtitles_media_path: None,
                 logo_fade_plan: LogoFadePlan::none(0, &cfg),
+                continuation: Default::default(),
                 playback_control: &PlaybackControl::default(),
                 preserve_source_timestamps: true,
                 audio_track: None,
@@ -4442,6 +4473,7 @@ mod tests {
                 duration_seconds: None,
                 subtitles_media_path: None,
                 logo_fade_plan: LogoFadePlan::none(0, &cfg),
+                continuation: Default::default(),
                 playback_control: &PlaybackControl::default(),
                 preserve_source_timestamps: true,
                 audio_track: None,
@@ -4533,6 +4565,23 @@ mod tests {
         assert_eq!(trimmed_clip.video_opacity_at(7 * 25), 1.0);
         assert!(trimmed_clip.video_opacity_at(7 * 25 + 13) < 0.5);
         assert_eq!(trimmed_clip.video_opacity_at(8 * 25), 0.0);
+    }
+
+    #[test]
+    fn media_fade_is_dropped_only_for_tracks_that_the_next_clip_resumes() {
+        let cfg = OutputConfig::new(320, 240, 25, 1_000);
+        let timeline = Timeline::new();
+        let fade =
+            MediaFadePlan::for_trimmed_clip(Some(8_000_000), 0, Some(10_000_000), &timeline, &cfg);
+        let levels = |video, audio| {
+            let fade = fade.without_continued(MediaContinuation { video, audio });
+
+            (fade.video_opacity_at(8 * 25), fade.audio_gain_at(8_000))
+        };
+
+        assert_eq!(levels(false, false), (0.0, 0.0));
+        assert_eq!(levels(true, false), (1.0, 0.0));
+        assert_eq!(levels(true, true), (1.0, 1.0));
     }
 
     #[test]
@@ -4764,6 +4813,46 @@ mod tests {
         assert!((48_000..=50_000).contains(&timeline.audio_pts));
         assert!(output.audio_samples > 0);
         assert_eq!(output.events.last(), Some(&"video_finished"));
+    }
+
+    #[test]
+    fn a_resumed_clip_keeps_embedded_and_external_audio_at_full_level() {
+        let cfg = OutputConfig::new(320, 240, 25, 48_000);
+        let external = media_mix_asset("audio.mp3");
+
+        for (source, external) in [
+            ("with_audio.mp4", None),
+            ("no_audio.mp4", Some(external.as_str())),
+        ] {
+            let tail_level = |audio| {
+                let mut output = RecordingOutput {
+                    audio_waveform: Some(Vec::new()),
+                    ..RecordingOutput::default()
+                };
+
+                super::play_clip_with_source_options(
+                    &media_mix_asset(source),
+                    external,
+                    &Default::default(),
+                    &cfg,
+                    &mut Timeline::new(),
+                    &mut output,
+                    Some(1.0),
+                    Some(2.0),
+                    None,
+                    LogoFade::default(),
+                    MediaContinuation { video: true, audio },
+                    &PlaybackControl::default(),
+                )
+                .unwrap();
+
+                output.audio_waveform.unwrap()[86_400..96_000]
+                    .iter()
+                    .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+            };
+
+            assert!(tail_level(true) > 4.0 * tail_level(false), "{source}");
+        }
     }
 
     #[test]

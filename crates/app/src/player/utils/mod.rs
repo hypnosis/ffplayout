@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ff_engine::SourceInputOptions;
+use ff_engine::{MediaContinuation, SourceInputOptions};
 use jiff::{
     SignedDuration, Timestamp, ToSpan,
     civil::{Date, Time},
@@ -403,6 +403,9 @@ pub struct Media {
     #[serde(skip_serializing, skip_deserializing)]
     pub next_ad: bool,
 
+    #[serde(skip)]
+    pub(crate) continuation: MediaContinuation,
+
     #[serde(default, skip_serializing, skip_deserializing)]
     pub skip: bool,
 
@@ -469,6 +472,7 @@ impl Media {
             probe_audio: None,
             last_ad: false,
             next_ad: false,
+            continuation: Default::default(),
             skip: false,
             is_placeholder: false,
             fallback_deadline: None,
@@ -582,6 +586,7 @@ impl Default for Media {
             probe_audio: None,
             last_ad: false,
             next_ad: false,
+            continuation: Default::default(),
             skip: false,
             is_placeholder: false,
             fallback_deadline: None,

@@ -561,6 +561,7 @@ mod tests {
                 duration_seconds: Some(0.2),
                 subtitles_media_path: None,
                 logo_fade_plan,
+                continuation: Default::default(),
                 playback_control: &control,
                 preserve_source_timestamps: false,
                 audio_track: None,

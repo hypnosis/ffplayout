@@ -1171,6 +1171,7 @@ fn run_live_listener(
                                 duration_seconds: None,
                                 subtitles_media_path: None,
                                 logo_fade_plan,
+                                continuation: Default::default(),
                                 playback_control: &playback_control,
                                 preserve_source_timestamps: true,
                                 audio_track: None,

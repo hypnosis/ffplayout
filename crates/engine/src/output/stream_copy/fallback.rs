@@ -342,6 +342,7 @@ fn play_encoded(
         Some(duration),
         None,
         LogoFade::default(),
+        Default::default(),
         &control,
         Some(audio_track),
     );

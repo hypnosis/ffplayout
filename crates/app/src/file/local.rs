@@ -64,6 +64,15 @@ fn protect_playlist_paths(path: &Path, protected: &[PathBuf]) -> Result<(), Serv
     Ok(())
 }
 
+/// Metadata of a folder entry, `None` if it was removed or renamed after the folder had been read.
+async fn existing_metadata(entry: &fs::DirEntry) -> std::io::Result<Option<std::fs::Metadata>> {
+    match entry.metadata().await {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 impl LocalStorage {
     pub async fn new(root: PathBuf, extensions: Vec<String>) -> Result<Self, ServiceError> {
         if !root.is_dir() {
@@ -102,7 +111,9 @@ impl LocalStorage {
             let mut parents = fs::read_dir(&parent_path).await?;
 
             while let Some(child) = parents.next_entry().await? {
-                if child.metadata().await?.is_dir() {
+                if let Some(metadata) = existing_metadata(&child).await?
+                    && metadata.is_dir()
+                {
                     parent_folders.push(
                         child
                             .path()
@@ -125,7 +136,9 @@ impl LocalStorage {
         let mut folders = vec![];
 
         while let Some(child) = paths_obj.next_entry().await? {
-            let f_meta = child.metadata().await?;
+            let Some(f_meta) = existing_metadata(&child).await? else {
+                continue;
+            };
 
             // ignore hidden files/folders on unix
             if child.path().to_string_lossy().to_string().contains("/.") {
@@ -666,6 +679,42 @@ mod tests {
         }
 
         assert!(base.join("clip.mp4").is_file());
+        fs::remove_dir_all(base).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn folder_is_listed_while_an_upload_renames_its_files() {
+        let base = std::env::temp_dir().join(format!(
+            "ffplayout-storage-list-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let storage = LocalStorage::new(base.clone(), Vec::new()).await.unwrap();
+        let is_done = Arc::new(AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let (base, is_done) = (base.clone(), is_done.clone());
+
+            move || {
+                while !is_done.load(std::sync::atomic::Ordering::Relaxed) {
+                    for index in 0..20 {
+                        let temporary = base.join(format!("{index}.json.tmp"));
+
+                        std::fs::write(&temporary, b"{}").unwrap();
+                        std::fs::rename(&temporary, base.join(format!("{index}.json"))).unwrap();
+                    }
+                }
+            }
+        });
+        let request = PathObject::new(String::new(), None);
+        let mut failed = 0;
+
+        for _ in 0..500 {
+            failed += usize::from(storage.browser(&request).await.is_err());
+        }
+
+        is_done.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+        assert_eq!(failed, 0);
         fs::remove_dir_all(base).await.unwrap();
     }
 

@@ -131,6 +131,13 @@ pub struct LogoFade {
     pub fade_out: bool,
 }
 
+/// Tracks that the next clip resumes exactly where this one ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaContinuation {
+    pub video: bool,
+    pub audio: bool,
+}
+
 /// Per-occurrence playback options. Graphics must be prepared before submitting
 /// playback; omitting them preserves the existing logo/text-only path.
 pub struct ClipPlaybackOptions {
@@ -142,6 +149,7 @@ pub struct ClipPlaybackOptions {
     pub external_audio_path: Option<String>,
     pub subtitles_media_path: Option<String>,
     pub logo_fade: LogoFade,
+    pub continuation: MediaContinuation,
     pub playout_rate: f64,
     pub graphics: Option<ClipGraphics>,
 }
@@ -156,6 +164,7 @@ impl Default for ClipPlaybackOptions {
             external_audio_path: None,
             subtitles_media_path: None,
             logo_fade: LogoFade::default(),
+            continuation: MediaContinuation::default(),
             playout_rate: 1.0,
             graphics: None,
         }
@@ -208,6 +217,7 @@ struct PlayOptions<'a> {
     external_audio_path: Option<&'a str>,
     subtitles_media_path: Option<&'a str>,
     logo_fade: LogoFade,
+    continuation: MediaContinuation,
     graphics: Option<ClipGraphics>,
 }
 
@@ -405,6 +415,7 @@ impl AsyncPlayout {
                 external_audio_path,
                 subtitles_media_path,
                 logo_fade,
+                continuation: MediaContinuation::default(),
                 playout_rate,
                 graphics: None,
             },
@@ -742,6 +753,7 @@ impl Playout {
                     external_audio_path: None,
                     subtitles_media_path: None,
                     logo_fade: LogoFade::default(),
+                    continuation: MediaContinuation::default(),
                     graphics: None,
                 },
             );
@@ -841,6 +853,7 @@ impl Playout {
                 external_audio_path: external_audio_path.map(str::to_string),
                 subtitles_media_path: subtitles_media_path.map(str::to_string),
                 logo_fade,
+                continuation: MediaContinuation::default(),
                 playout_rate,
                 graphics: None,
             },
@@ -862,6 +875,7 @@ impl Playout {
             external_audio_path,
             subtitles_media_path,
             logo_fade,
+            continuation,
             playout_rate,
             graphics,
         } = options;
@@ -907,6 +921,7 @@ impl Playout {
                         external_audio_path: external_audio_path.as_deref(),
                         subtitles_media_path: subtitles_media_path.as_deref(),
                         logo_fade,
+                        continuation,
                         graphics,
                     },
                 );
@@ -958,6 +973,7 @@ impl Playout {
                 external_audio_path: external_audio_path.as_deref(),
                 subtitles_media_path: subtitles_media_path.as_deref(),
                 logo_fade,
+                continuation,
                 graphics,
             },
         );
@@ -1076,6 +1092,7 @@ fn play_to_output<O: FrameOutput>(
         options.duration_seconds,
         options.subtitles_media_path,
         options.logo_fade,
+        options.continuation,
         playback_control,
     ) {
         Ok(()) => Ok(ClipResult::Played),
@@ -1329,6 +1346,7 @@ mod tests {
                         external_audio_path: None,
                         subtitles_media_path: None,
                         logo_fade: Default::default(),
+                        continuation: Default::default(),
                         graphics: enabled.then(|| crate::graphics::clip::tests::fixture((32, 16))),
                     },
                 )
@@ -1400,6 +1418,7 @@ mod tests {
                 external_audio_path: None,
                 subtitles_media_path: None,
                 logo_fade: LogoFade::default(),
+                continuation: Default::default(),
                 graphics: None,
             },
         )
