@@ -2,49 +2,37 @@
 import { refAutoReset, useEventListener } from '@vueuse/core'
 import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
 
-import { clockText, dayName, lengthText, shiftDay, timer } from '../format'
+import { clockText, dayName, lengthText, timer } from '../format'
 import PultIcon from '../PultIcon.vue'
-import { followGaps } from '../gapFiller'
-import { byStart, type ClipEdge, edgeTime, gapsOf, segmentIndexAt, segments } from '../schedule'
+import { type ClipEdge, edgeTime } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
 import { useSchedule } from '../stores/schedule'
 import { usePultUi } from '../stores/ui'
 import { TEXTS } from '../texts'
-import {
-    type Block,
-    clampScale,
-    clipId,
-    DEFAULT_SCALE,
-    inRange,
-    MIN_CLIP_WIDTH,
-    scaleToSlider,
-    sliderToScale,
-    ticks,
-    toBlocks,
-} from '../timeline'
+import { type Block, clampScale, DEFAULT_SCALE, type RibbonPoint, scaleToSlider, sliderToScale } from '../timeline'
 import type { Clip, ClipSource } from '../types'
 import { type ClipAction, type ClipDraft, useClipDrag } from '../useClipDrag'
 import { useCardSync } from '../useCardSync'
-import { type DragItem, type DropPoint, refreshDrag, useDropTarget } from '../useDrag'
-import { useTimelineView } from '../useTimelineView'
+import { drag, type DragItem, type DropPoint, refreshDrag, useDropTarget } from '../useDrag'
+import { useMarker } from '../useMarker'
+import { useRibbon } from '../useRibbon'
 import HoverFrame from './media/HoverFrame.vue'
 import TimelineClip from './TimelineClip.vue'
+import TimelineDay from './TimelineDay.vue'
 import TimelineEdit from './TimelineEdit.vue'
 import TimelineFiller from './TimelineFiller.vue'
 
-/** Сколько следующего дня видно справа. */
-const NEXT_DAY_SECONDS = 2 * 3600
-/** Куда смотреть в пустом дне, секунды от полуночи. */
-const EMPTY_DAY_VIEW = 9 * 3600
 const KEY_STEP = 300
+const MARKER_KEY_STEP = 60
 const RESIZE_STEP = 300
 const SNAP_PIXELS = 8
 /** Ширина ролика после нажатия на пачку. */
 const PACK_CLIP_WIDTH = 60
-/** Где подпись линии «сейчас» закрыла бы час на шкале. */
-const HEAD_LEFT = 68
-const HEAD_RIGHT = 26
 const LOCK_HINT_MS = 2000
+/** Столько же длится анимация облачка. */
+const PUFF_MS = 500
+/** Место под подпись «Убрать» у правого края. */
+const LABEL_ROOM = 80
 /** В самой последней секунде файла кадра уже может не быть. */
 const LAST_FRAME = 0.1
 
@@ -52,23 +40,33 @@ const broadcast = useBroadcast()
 const schedule = useSchedule()
 const ui = usePultUi()
 const scroller = useTemplateRef<HTMLElement>('scroller')
-const view = useTimelineView(scroller)
+/** Пока что-то тащат, ленту под указателем не перестраиваем. */
+const view = useRibbon(scroller, () => draft.value !== null || drag.item !== null || marker.held.value)
+const marker = useMarker(view, scroller)
 const { scale, pixels } = view
 
 useCardSync()
 
 const tolerance = computed(() => SNAP_PIXELS / pixels.value)
-const nextDate = computed(() => (schedule.date ? shiftDay(schedule.date, 1) : ''))
-const nextName = computed(() => (broadcast.today && nextDate.value ? dayName(nextDate.value, broadcast.today) : ''))
+const canGoForward = computed(() => schedule.date !== '' && schedule.date < schedule.lastDate)
 const forwardTitle = computed(() =>
-    schedule.date && !schedule.canGoForward ? 'Планировать можно на две недели вперёд' : undefined,
+    schedule.date && !canGoForward.value ? 'Планировать можно на две недели вперёд' : undefined,
 )
-const end = computed(() => broadcast.dayLength + NEXT_DAY_SECONDS)
 /** Секунды эфира без долей: чаще линию двигать незачем. */
 const position = computed(() => (broadcast.position === null ? null : Math.floor(broadcast.position)))
-/** Новая заставка из настроек выйдет только после перезапуска, до него эфир крутит прежнюю. */
-const filler = computed(() => broadcast.airFiller || broadcast.fillerSource)
+/** Без связи не знаем, идёт ли эфир. */
+const live = computed(() => broadcast.online && broadcast.running === true)
 const headTime = computed(() => (position.value === null ? '' : schedule.timeText(position.value)))
+
+/** Облачко на месте убранного ролика. */
+const puff = refAutoReset<{ id: string; left: string; top: string } | null>(null, PUFF_MS)
+
+async function dragOut(id: string, { x, y }: { x: number; y: number }) {
+    if (!(await schedule.remove(id)) || !scroller.value) return
+    const { left, top } = scroller.value.getBoundingClientRect()
+
+    puff.value = { id, left: `${x - left}px`, top: `${y - top}px` }
+}
 
 function trim(clip: Clip, edge: ClipEdge, shift: number): ClipDraft {
     const next = schedule.snappedTrim(clip, edge, edgeTime(clip, edge) + shift, tolerance.value)
@@ -82,10 +80,15 @@ const {
     start: startClipDrag,
     cancel: cancelClipDrag,
 } = useClipDrag({
-    allowed: (clip) => schedule.checkEdit(clip),
+    allowed: (clip) => schedule.checkRemove(clip, schedule.dateOf(clip.id)),
     move: (clip, shift) => {
+        const { id, duration } = clip
+        // Ролик в эфире можно только вынести вверх.
+        if (schedule.isLocked(clip, schedule.dateOf(id))) return { id, start: clip.start, duration }
         const wanted = clip.start + shift
-        const start = schedule.snappedSlotFor(wanted, clip.duration, tolerance.value, clip.id) ?? clip.start
+        const start =
+            schedule.snappedSlotFor(wanted, clip.duration, tolerance.value, schedule.dateOf(clip.id), clip.id) ??
+            clip.start
 
         return { id: clip.id, start, duration: clip.duration }
     },
@@ -96,95 +99,52 @@ const {
     },
     trimStart: (clip, shift) => trim(clip, 'start', shift),
     trimEnd: (clip, shift) => trim(clip, 'end', shift),
-    drop: ({ id, start, duration, edge }, action) => {
-        if (action === 'move') schedule.move(id, start)
+    drop: ({ id, start, duration, edge, out }, action) => {
+        if (out) void dragOut(id, out)
+        else if (action === 'move') schedule.move(id, start)
         else if (edge) schedule.trim(id, edge, edge === 'start' ? start : start + duration)
         else schedule.resize(id, duration)
     },
+    tap: marker.set,
     timeAt: view.timeAt,
     edgeScroll: view.edgeScroll,
     stopEdgeScroll: view.stopEdgeScroll,
 })
 
-/** Отрезки дня. Пока клип тащат, он уже стоит на новом месте. */
-const shown = computed(() => {
-    const change = draft.value
-    if (!change) return schedule.segments
-    const clips = schedule.clips.map((clip) =>
-        clip.id === change.id ? { ...clip, start: change.start, duration: change.duration } : clip,
-    )
-
-    const { dayLength } = broadcast
-    const fillers = followGaps(schedule.fillersOf(schedule.date), gapsOf(clips, dayLength))
-
-    return segments(clips, dayLength, fillers)
-})
-/** Номер отрезка, где сейчас эфир. В прошедшем дне — за последним, в будущем — перед первым. */
-const nowIndex = computed(() => {
-    const { today } = broadcast
-
-    if (!today || position.value === null || schedule.date > today) return -1
-    if (schedule.date < today) return shown.value.length
-    const index = segmentIndexAt(shown.value, position.value)
-
-    return index < 0 ? shown.value.length : index
-})
-const blocks = computed(() =>
-    toBlocks(shown.value, scale.value, { nowIndex: nowIndex.value, selected: schedule.selectedClip }),
+/** День клипа, который тащат. */
+const draftDate = computed(() => (draft.value ? schedule.dateOf(draft.value.id) : ''))
+const headX = computed(() =>
+    broadcast.today && position.value !== null && view.ribbon.value.count
+        ? view.xOf({ date: broadcast.today, seconds: position.value })
+        : null,
 )
-const visible = computed(() => {
-    // Узкий клип нарисован шире, чем длится, и у края не должен пропадать.
-    const margin = MIN_CLIP_WIDTH / pixels.value
+const days = computed(() => {
+    const dayWidth = broadcast.dayLength * pixels.value
 
-    return inRange(blocks.value, { from: view.range.value.from - margin, to: view.range.value.to })
+    return view.drawn.value.map((date) => {
+        const x = view.xOf({ date, seconds: 0 })
+        const start = x / pixels.value
+        const { from, to } = view.range.value
+        const left = Math.max(0, view.scrollLeft.value - x)
+        const right = Math.min(dayWidth, view.scrollLeft.value + view.width.value - x)
+
+        return {
+            date,
+            x,
+            range: { from: from - start, to: to - start },
+            seen: { left, width: Math.max(0, right - left) },
+            headX: headX.value === null ? null : headX.value - x,
+        }
+    })
 })
-const nextBlocks = computed(() => {
-    const { dayLength } = broadcast
-    if (view.range.value.to < dayLength) return []
-    const list = inRange(schedule.segmentsOf(nextDate.value), { from: 0, to: NEXT_DAY_SECONDS }).map((segment) => ({
-        ...segment,
-        start: segment.start + dayLength,
-        duration: Math.min(segment.duration, NEXT_DAY_SECONDS - segment.start),
-    }))
-
-    return toBlocks(list, scale.value, { nowIndex: -1 })
-})
-const marks = computed(() => {
-    const { from, to } = view.range.value
-
-    return ticks(scale.value, { from, to: Math.min(to, broadcast.dayLength) }, broadcast.dayStart)
-})
-const headX = computed(() => (schedule.isToday && position.value !== null ? position.value * pixels.value : null))
-
-function isUnderHead(mark: number) {
-    if (headX.value === null) return false
-    const x = mark * pixels.value
-
-    return x > headX.value - HEAD_LEFT && x < headX.value + HEAD_RIGHT
-}
-
-function played(block: Block) {
-    if (block.state !== 'now' || !broadcast.running || block.duration <= 0) return undefined
-    return Math.min(1, (position.value! - block.start) / block.duration)
-}
-
 /** С какой стороны осталось «сейчас», если его не видно. */
 const away = computed(() => {
-    const { today } = broadcast
-
-    if (!today || position.value === null || !schedule.date) return null
-    if (schedule.date !== today) return schedule.date > today ? 'left' : 'right'
-    const x = headX.value! - view.scrollLeft.value
+    if (headX.value === null) return null
+    const x = headX.value - view.scrollLeft.value
 
     return x < 0 ? 'left' : x > view.width.value ? 'right' : null
 })
 
-const hint = computed(() => {
-    if (!schedule.day || schedule.clips.length || dropPlace.value) return ''
-    const past = nowIndex.value === shown.value.length
-
-    return schedule.canEdit && !past ? 'Перетащите ролик сюда. Пока весь день идёт заставка' : 'Весь день — заставка'
-})
 // Замок
 
 /** Только что пробовали править под замком: подсвечиваем его и пишем причину. */
@@ -210,46 +170,47 @@ watch(
 
 // Прокрутка и масштаб
 
-function showDay() {
-    if (schedule.isToday && position.value !== null) return view.show(position.value)
-    const first = byStart(schedule.clips)[0]
-
-    view.show(first ? first.start : EMPTY_DAY_VIEW - broadcast.dayStart)
-}
-
-async function showNow() {
-    if (broadcast.today && !schedule.isToday) schedule.select(broadcast.today)
-    await nextTick()
-    showDay()
+function showNow() {
+    if (!broadcast.today || position.value === null) return
+    void view.show({ date: broadcast.today, seconds: position.value })
     scroller.value?.focus({ preventScroll: true })
 }
 
-const readyToShow = computed(() => view.width.value > 0 && !!schedule.day && position.value !== null)
-
-watch(
-    () => (readyToShow.value ? schedule.date : ''),
-    (date) => date && showDay(),
-    { flush: 'post' },
-)
-watch(nextDate, (date) => date && void schedule.refresh(date), { immediate: true })
 watch(
     () => schedule.selectedClip,
     () => {
-        const { clip } = schedule
-        if (!clip || draft.value) return
+        const { clip, selectedDate } = schedule
+        if (!clip || !selectedDate || draft.value) return
         const middle = clip.start + Math.min(clip.duration, view.width.value / pixels.value) / 2
 
-        if (!view.isVisible(middle)) view.show(clip.start)
+        if (!view.isVisible({ date: selectedDate, seconds: middle }))
+            void view.show({ date: selectedDate, seconds: clip.start })
+    },
+    { flush: 'post' },
+)
+watch(
+    () => schedule.revealed,
+    (place) => {
+        if (!place) return
+        const point = { date: place.date, seconds: place.start }
+
+        if (!view.isVisible(point)) void view.show(point)
     },
     { flush: 'post' },
 )
 
-/** Точка, которая при смене масштаба остаётся на месте: выбранный клип, линия «сейчас» или середина экрана. */
+/** Точка, которая при смене масштаба остаётся на месте: маркер, выбранный клип, линия «сейчас» или середина экрана. Секунды ленты. */
 function anchor() {
-    const { clip } = schedule
+    const { clip, marker: place, selectedDate } = schedule
+    const { today } = broadcast
+    const points = [
+        place,
+        clip && selectedDate && { date: selectedDate, seconds: clip.start },
+        today && position.value !== null && { date: today, seconds: position.value },
+    ]
+    const seen = points.find((point) => point && view.isVisible(point))
 
-    if (clip && view.isVisible(clip.start)) return clip.start
-    if (schedule.isToday && position.value !== null && view.isVisible(position.value)) return position.value
+    if (seen) return view.xOf(seen) / pixels.value
     return (view.scrollLeft.value + view.width.value / 2) / pixels.value
 }
 
@@ -257,24 +218,26 @@ function zoomBySlider(event: Event) {
     void view.zoom(sliderToScale(Number((event.target as HTMLInputElement).value)), anchor())
 }
 
-function openPack(key: string, clientX: number) {
-    const pack = blocks.value.find((block) => block.key === key)
-    if (!pack) return
-    const pointed = clientX ? view.timeAt(clientX) : pack.start
-    const next = Math.max(scale.value * 2, (PACK_CLIP_WIDTH * pack.count * 3600) / pack.duration)
+/** Раскрывает пачку роликов: приближает её вокруг указателя. */
+function openPack(pack: HTMLElement, clientX: number) {
+    const { left, right, width } = pack.getBoundingClientRect()
+    const count = Number(pack.dataset.count)
+    const next = Math.max(scale.value * 2, (PACK_CLIP_WIDTH * count * scale.value) / width)
 
-    void view.zoom(clampScale(next), Math.min(Math.max(pointed, pack.start), pack.start + pack.duration))
+    void view.zoom(clampScale(next), view.timeAt(clientX ? Math.min(Math.max(clientX, left), right) : left))
 }
 
 // Ролик из «Медиа»
 
-const dropPlace = ref<{ media: ClipSource; start: number } | null>(null)
+const dropPlace = ref<{ date: string; media: ClipSource; start: number } | null>(null)
 
 function placeFor(item: DragItem, { clientX }: DropPoint) {
     if (item.type === 'folder' || !schedule.canEdit || item.clip.duration <= 0) return null
-    const start = schedule.snappedSlotFor(view.timeAt(clientX), item.clip.duration, tolerance.value)
+    const { date, seconds } = view.pointAt(clientX)
+    if (!schedule.days[date]) return null
+    const start = schedule.snappedSlotFor(seconds, item.clip.duration, tolerance.value, date)
 
-    return start === null ? null : { media: item.clip, start }
+    return start === null ? null : { date, media: item.clip, start }
 }
 
 function leaveDrop() {
@@ -284,7 +247,8 @@ function leaveDrop() {
 
 useDropTarget('timeline', {
     over: (item, point) => {
-        if (item.type !== 'folder' && ui.timelineLocked) return schedule.checkEdit()
+        if (item.type !== 'folder' && ui.timelineLocked)
+            return schedule.checkEdit(undefined, view.pointAt(point.clientX).date)
         dropPlace.value = placeFor(item, point)
         if (item.type !== 'folder') view.edgeScroll(point.clientX, refreshDrag)
         return dropPlace.value !== null
@@ -293,36 +257,80 @@ useDropTarget('timeline', {
     drop: (item, point) => {
         const place = placeFor(item, point)
 
-        if (place) schedule.add(place.media, place.start)
+        if (place) schedule.add(place.media, place.start, place.date)
     },
-})
-
-const dropBlock = computed<Block | null>(() => {
-    if (!dropPlace.value) return null
-    const { media, start } = dropPlace.value
-    const segment = { ...media, start }
-
-    return { key: 'drop', segment, start, duration: media.duration, state: 'future', count: 1 }
 })
 
 /** Прошедшую заставку менять поздно, и она перестаёт быть выбранной. */
 const shownGap = computed(() => {
-    const { gap } = schedule
+    const { gap, selectedDate } = schedule
+    if (!gap || !selectedDate) return null
 
-    return gap && (schedule.isOnAir(gap) || !schedule.isLocked(gap)) ? gap : null
+    return schedule.isOnAir(gap, selectedDate) || !schedule.isLocked(gap, selectedDate) ? gap : null
 })
 
 /** Начало клипа, который тащат: на узком клипе подписи не видно. */
-const draggedStart = computed(() => dropPlace.value?.start ?? (draft.value?.edge ? null : draft.value?.start) ?? null)
+const dragged = computed(() => {
+    const own = draft.value && !draft.value.edge && draft.value.lift === undefined ? draft.value.start : null
+    const start = dropPlace.value?.start ?? own
+    if (start === null) return null
+
+    return {
+        x: view.xOf({ date: dropPlace.value?.date ?? draftDate.value, seconds: start }),
+        text: schedule.timeText(start),
+    }
+})
+/** Клип, который тащат мышью: его копия идёт за указателем поверх дорожки и панелей. */
+const lifted = computed(() => {
+    const change = draft.value
+    const clip = findClip(change?.id)
+    if (change?.lift === undefined || !clip) return null
+    const { start, duration, lift, out } = change
+    const day = view.xOf({ date: draftDate.value, seconds: 0 }) - view.scrollLeft.value
+    const block: Block = { key: 'lifted', segment: clip, start, duration, state: 'future', count: 1 }
+
+    return {
+        block,
+        out: out !== undefined,
+        day: `${day}px`,
+        top: `${-lift}px`,
+        label: `${Math.min(Math.max(day + start * pixels.value, 0), view.width.value - LABEL_ROOM)}px`,
+        text: out ? 'Убрать' : schedule.timeText(start),
+    }
+})
+/** Какой вид у указателя, пока тянут. */
+const dragKind = computed(() => {
+    if (marker.dragging.value || lifted.value) return 'move'
+    return draft.value ? 'edge' : undefined
+})
+/** Жёлтые линии: маркер и время под мышью. */
+const markerLine = computed(() => (schedule.marker ? lineAt(schedule.marker) : null))
+const hoverLine = computed(() => {
+    if (draft.value || drag.item || !marker.hover.value) return null
+    return lineAt(marker.hover.value)
+})
+
+function lineAt(point: RibbonPoint) {
+    const x = view.xOf(point)
+    const time = schedule.markerText(point.seconds)
+    if (x < 0 || x > view.length.value) return null
+
+    return {
+        x: `${x}px`,
+        time,
+        seconds: point.seconds,
+        label: `${dayName(point.date, broadcast.today ?? '')}, ${time}`,
+    }
+}
 /** Край ролика, который тянут: где он теперь, какой стала длина и какой кадр файла под ним. */
 const trimming = computed(() => {
     const change = draft.value
-    const clip = change?.edge && schedule.clips.find((item) => item.id === change.id)
+    const clip = change?.edge && findClip(change.id)
     if (!change?.edge || !clip) return null
     const time = change.start + (change.edge === 'end' ? change.duration : 0)
 
     return {
-        x: time * pixels.value,
+        x: view.xOf({ date: draftDate.value, seconds: time }),
         text: `${clockText(broadcast.dayStart + time)}, длина ${timer(change.duration)}`,
         file: { path: clip.source },
         seconds: change.at ?? 0,
@@ -331,34 +339,41 @@ const trimming = computed(() => {
 
 // Клипы: указатель и клавиатура
 
-const findClip = (id: string | undefined) => schedule.clips.find((clip) => clip.id === id)
 const targetOf = (event: Event) =>
     (event.target as HTMLElement).closest<HTMLElement>('[data-id], [data-pack], [data-gap]')
-const isSelected = ({ segment }: Block) =>
-    segment.kind === 'filler'
-        ? segment.start === schedule.gap?.start
-        : clipId(segment) !== '' && clipId(segment) === schedule.selectedClip
-const isLocked = (block: Block) =>
-    !schedule.canEdit || (block.segment.kind !== 'filler' && schedule.isLocked(block.segment))
+const dateOf = (target: HTMLElement) => target.closest<HTMLElement>('[data-day]')!.dataset.day!
+
+function findClip(id: string | undefined) {
+    return id ? schedule.clipsOf(schedule.dateOf(id)).find((clip) => clip.id === id) : undefined
+}
+
+/** Чем нажали: палец ставит маркер, только если не прокручивал. */
+let pressedBy = ''
 
 function press(event: PointerEvent) {
-    if (event.button !== 0 || (event.target as HTMLElement).closest('.day button')) return
-    const clip = findClip(targetOf(event)?.dataset.id)
+    if (event.button !== 0 || (event.target as HTMLElement).closest('button') || marker.onScrollbar(event)) return
+    pressedBy = event.pointerType
+    if ((event.target as HTMLElement).closest('.mk')) return marker.grab(event, true)
+    const target = targetOf(event)
+    const clip = findClip(target?.dataset.id)
 
-    const gap = targetOf(event)?.dataset.gap
-
-    if (gap !== undefined) return schedule.selectGap(Number(gap))
-    schedule.selectClip(clip?.id ?? null)
-    if (!clip) return
+    if (target?.dataset.gap !== undefined) schedule.selectGap(Number(target.dataset.gap), dateOf(target))
+    else schedule.selectClip(clip?.id ?? null)
+    if (!clip) {
+        if (event.pointerType !== 'touch' && !target?.dataset.pack) marker.grab(event, false)
+        return
+    }
     // Палец по закрытому клипу прокручивает таймлайн.
-    if (event.pointerType === 'touch' && (!schedule.canEdit || schedule.isLocked(clip))) return
+    if (event.pointerType === 'touch' && (!schedule.canEdit || schedule.isLocked(clip, schedule.dateOf(clip.id))))
+        return
     startClipDrag(event, clip, ((event.target as HTMLElement).dataset.grip ?? 'move') as ClipAction)
 }
 
 function click(event: MouseEvent) {
-    const key = targetOf(event)?.dataset.pack
+    const target = targetOf(event)
 
-    if (key) openPack(key, event.clientX)
+    if (target?.dataset.pack) openPack(target, event.clientX)
+    else if (pressedBy === 'touch' && !(event.target as HTMLElement).closest('button, .mk')) marker.set(event.clientX)
 }
 
 async function moveByKey(clip: Clip, shift: number) {
@@ -366,7 +381,10 @@ async function moveByKey(clip: Clip, shift: number) {
     await nextTick()
     const moved = findClip(clip.id)
 
-    if (moved && !view.isVisible(moved.start)) view.show(moved.start)
+    if (!moved) return
+    const point = { date: schedule.dateOf(moved.id), seconds: moved.start }
+
+    if (!view.isVisible(point)) void view.show(point)
 }
 
 function pressKey(event: KeyboardEvent) {
@@ -375,21 +393,36 @@ function pressKey(event: KeyboardEvent) {
 
     if (event.metaKey || event.ctrlKey || event.altKey) return
     if (key === 'Escape') {
+        // Перетаскивание отменяет свой обработчик, выбор и маркер остаются.
+        if (draft.value || marker.held.value) return
         schedule.selectClip(null)
+        if ((event.target as HTMLElement).closest('.mk')) scroller.value?.focus({ preventScroll: true })
+        schedule.marker = null
+        return
+    }
+    if ((event.target as HTMLElement).closest('.mk') && (key === 'ArrowLeft' || key === 'ArrowRight')) {
+        event.preventDefault()
+        marker.step(key === 'ArrowLeft' ? -MARKER_KEY_STEP : MARKER_KEY_STEP)
         return
     }
     if (target && (key === 'Enter' || key === ' ')) {
         event.preventDefault()
-        if (target.dataset.pack) openPack(target.dataset.pack, 0)
-        else if (target.dataset.gap !== undefined) schedule.selectGap(Number(target.dataset.gap))
-        else schedule.selectClip(target.dataset.id ?? null)
+        if (target.dataset.pack) openPack(target, 0)
+        else {
+            const { gap, id } = target.dataset
+            const start = gap === undefined ? findClip(id)?.start : Number(gap)
+
+            if (gap !== undefined) schedule.selectGap(Number(gap), dateOf(target))
+            else schedule.selectClip(id ?? null)
+            if (start !== undefined) schedule.marker = { date: dateOf(target), seconds: start }
+        }
         return
     }
     const { clip } = schedule
     if (!clip) return
     if (key === 'Delete' || key === 'Backspace') {
         event.preventDefault()
-        schedule.remove(clip.id)
+        void schedule.remove(clip.id)
         scroller.value?.focus({ preventScroll: true })
     } else if (key === 'ArrowLeft' || key === 'ArrowRight') {
         event.preventDefault()
@@ -405,7 +438,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
 })
 </script>
 <template>
-    <section class="tl" aria-label="Таймлайн">
+    <section class="tl" aria-label="Таймлайн" :data-drag="dragKind">
         <div class="tb">
             <span class="lkw">
                 <button
@@ -432,13 +465,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
             >
                 <PultIcon name="undo" />
             </button>
-            <button
-                type="button"
-                class="ic"
-                aria-label="День раньше"
-                :disabled="!schedule.date"
-                @click="schedule.shiftDay(-1)"
-            >
+            <button type="button" class="ic" aria-label="День раньше" :disabled="!schedule.date" @click="view.step(-1)">
                 <PultIcon name="caretLeft" />
             </button>
             <b class="dn" aria-live="polite">{{ schedule.title }}</b>
@@ -447,17 +474,22 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                 class="ic"
                 aria-label="День позже"
                 :title="forwardTitle"
-                :disabled="!schedule.canGoForward"
-                @click="schedule.shiftDay(1)"
+                :disabled="!canGoForward"
+                @click="view.step(1)"
             >
                 <PultIcon name="caretRight" />
             </button>
-            <TimelineEdit v-if="schedule.clip" :key="schedule.clip.id" :clip="schedule.clip" :date="schedule.date" />
+            <TimelineEdit
+                v-if="schedule.clip && schedule.selectedDate"
+                :key="schedule.clip.id"
+                :clip="schedule.clip"
+                :date="schedule.selectedDate"
+            />
             <TimelineFiller
-                v-else-if="shownGap"
-                :key="`${schedule.date} ${shownGap.start}`"
+                v-else-if="shownGap && schedule.selectedDate"
+                :key="`${schedule.selectedDate} ${shownGap.start}`"
                 :gap="shownGap"
-                :date="schedule.date"
+                :date="schedule.selectedDate"
             />
             <span class="sp" />
             <label class="zoom" :class="{ changed: scale !== DEFAULT_SCALE }">
@@ -479,7 +511,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                 v-if="away"
                 type="button"
                 class="nowb num"
-                :class="{ r: away === 'right', no: !broadcast.running }"
+                :class="{ r: away === 'right', no: !live }"
                 @click="showNow"
             >
                 {{ away === 'left' ? `‹ Сейчас ${headTime}` : `Сейчас ${headTime} ›` }}
@@ -490,72 +522,51 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                 data-drop="timeline"
                 tabindex="0"
                 role="group"
-                aria-label="Таймлайн дня"
+                aria-label="Таймлайн по дням"
                 @pointerdown="press"
+                @pointermove="marker.follow"
+                @pointerleave="marker.leave"
                 @click="click"
                 @keydown="pressKey"
             >
-                <div class="tk" :style="{ width: `${end * pixels}px` }">
-                    <div
-                        v-for="mark in marks"
-                        :key="mark"
-                        class="tick num"
-                        :class="{ hid: isUnderHead(mark) }"
-                        :style="{ left: `${mark * pixels}px` }"
-                    >
-                        {{ schedule.timeText(mark) }}
+                <div class="tk" :style="{ width: `${view.length.value}px` }">
+                    <TimelineDay
+                        v-for="day in days"
+                        :key="day.date"
+                        :date="day.date"
+                        :range="day.range"
+                        :scale="scale"
+                        :pixels="pixels"
+                        :seen="day.seen"
+                        :view-width="view.width.value"
+                        :head-x="day.headX"
+                        :draft="day.date === draftDate ? draft : null"
+                        :drop="day.date === dropPlace?.date ? dropPlace : null"
+                        :style="{ left: `${day.x}px` }"
+                    />
+                    <div v-if="headX !== null" class="ph" :class="{ no: !live }" :style="{ left: `${headX}px` }">
+                        <b class="num">{{ live ? `LIVE ${headTime}` : headTime }}</b>
                     </div>
-                    <div class="lane">
-                        <TimelineClip
-                            v-for="block in visible"
-                            :key="block.key"
-                            :block="block"
-                            :pixels="pixels"
-                            :day-start="broadcast.dayStart"
-                            :filler="filler"
-                            :selected="isSelected(block)"
-                            :locked="isLocked(block)"
-                            :dragged="draft !== null && clipId(block.segment) === draft.id"
-                            :played="played(block)"
-                        />
-                        <TimelineClip
-                            v-for="block in nextBlocks"
-                            :key="`next-${block.key}`"
-                            :block="block"
-                            :pixels="pixels"
-                            :day-start="broadcast.dayStart"
-                            :filler="filler"
-                            passive="next"
-                        />
-                        <TimelineClip
-                            v-if="dropBlock"
-                            :block="dropBlock"
-                            :pixels="pixels"
-                            :day-start="broadcast.dayStart"
-                            :filler="filler"
-                            passive="drop"
-                        />
+                    <div v-if="hoverLine" class="hv" aria-hidden="true" :style="{ left: hoverLine.x }">
+                        <b class="num">{{ hoverLine.time }}</b>
                     </div>
-                    <div v-if="nextName" class="day" :style="{ left: `${broadcast.dayLength * pixels}px` }">
-                        <button
-                            type="button"
-                            :title="forwardTitle || 'Открыть этот день'"
-                            :disabled="!schedule.canGoForward"
-                            @click="schedule.shiftDay(1)"
+                    <div v-if="markerLine" class="ml" :style="{ left: markerLine.x }">
+                        <b
+                            class="mk num"
+                            role="slider"
+                            tabindex="0"
+                            aria-label="Маркер: место для нового ролика"
+                            aria-valuemin="0"
+                            :aria-valuemax="broadcast.dayLength"
+                            :aria-valuenow="markerLine.seconds"
+                            :aria-valuetext="markerLine.label"
                         >
-                            {{ nextName }}
-                        </button>
+                            {{ markerLine.time }}
+                        </b>
+                        <i class="mk" />
                     </div>
-                    <div
-                        v-if="headX !== null"
-                        class="ph"
-                        :class="{ no: !broadcast.running }"
-                        :style="{ left: `${headX}px` }"
-                    >
-                        <b class="num">{{ headTime }}</b>
-                    </div>
-                    <b v-if="draggedStart !== null" class="at num" :style="{ left: `${draggedStart * pixels}px` }">
-                        {{ schedule.timeText(draggedStart) }}
+                    <b v-if="dragged" class="at num" :style="{ left: `${dragged.x}px` }">
+                        {{ dragged.text }}
                     </b>
                 </div>
             </div>
@@ -563,15 +574,21 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                 <HoverFrame :file="trimming.file" :seconds="trimming.seconds" />
                 <b class="at num">{{ trimming.text }}</b>
             </div>
-            <div v-if="!schedule.day" class="drop" role="status">
-                <span v-if="schedule.loadError" class="fail">
-                    Расписание не загружено: {{ schedule.loadError }}
-                    <button type="button" class="pbtn" @click="schedule.load(schedule.date)">{{ TEXTS.retry }}</button>
-                </span>
-                <span v-else>Загружаем расписание…</span>
+            <div v-if="lifted" class="lift" :class="{ out: lifted.out }" :style="{ top: lifted.top }">
+                <div class="lane" :style="{ left: lifted.day }">
+                    <TimelineClip
+                        :block="lifted.block"
+                        :pixels="pixels"
+                        :day-start="broadcast.dayStart"
+                        filler=""
+                        passive
+                    />
+                </div>
+                <b class="at num" :style="{ left: lifted.label }">{{ lifted.text }}</b>
             </div>
-            <div v-else-if="hint" class="drop">
-                <span>{{ hint }}</span>
+            <i v-if="puff" :key="puff.id" class="puff" :style="{ left: puff.left, top: puff.top }" />
+            <div v-if="!days.length" class="drop" role="status">
+                <span>Загружаем расписание…</span>
             </div>
         </div>
     </section>
@@ -614,14 +631,6 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
         margin: 0 16px;
         text-align: center;
     }
-    .drop .fail {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 8px 12px;
-        align-items: center;
-        justify-content: center;
-        pointer-events: auto;
-    }
     .at {
         position: absolute;
         top: 6px;
@@ -637,6 +646,57 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
         white-space: nowrap;
         pointer-events: none;
     }
+    /* Время маркера внизу, под дорожкой: наверху его закрывала бы отметка LIVE. */
+    .hv,
+    .ml {
+        position: absolute;
+        top: 0;
+        bottom: 2px;
+        z-index: 7;
+        width: 2px;
+        margin-left: -1px;
+        background: var(--sel);
+        pointer-events: none;
+    }
+    .hv {
+        z-index: 8;
+        width: 1px;
+        margin-left: 0;
+    }
+    .hv b,
+    .ml b {
+        position: absolute;
+        bottom: 0;
+        left: 50%;
+        height: 21px;
+        padding: 0 7px;
+        border-radius: 5px;
+        transform: translateX(-50%);
+        background: var(--sel);
+        color: #1d1700;
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 21px;
+        white-space: nowrap;
+    }
+    .hv b {
+        background: #1a1a1a;
+        box-shadow: inset 0 0 0 1px var(--sel);
+        color: var(--sel);
+    }
+    .mk {
+        cursor: grab;
+        pointer-events: auto;
+        touch-action: none;
+    }
+    /* Над дорожкой маркер берут за линию на шкале, на самой дорожке нажатие достаётся ролику. */
+    .ml i {
+        position: absolute;
+        top: 0;
+        left: -7px;
+        width: 16px;
+        height: 40px;
+    }
     .edge {
         position: absolute;
         bottom: calc(100% + 4px);
@@ -646,16 +706,42 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
         aspect-ratio: 16/9;
         pointer-events: none;
     }
+    .lift {
+        position: absolute;
+        left: 0;
+        z-index: 30;
+        width: 100%;
+        height: 100%;
+        /* Длинный ролик не вылезает за края таймлайна, а вверх уходит свободно. */
+        overflow-x: clip;
+        pointer-events: none;
+    }
+    .lift.out .clip {
+        opacity: 0.45;
+    }
+    .puff {
+        position: absolute;
+        z-index: 30;
+        width: 70px;
+        height: 70px;
+        margin: -35px;
+        background:
+            radial-gradient(circle at 35% 40%, #fff 0 18%, #0000 40%),
+            radial-gradient(circle at 65% 45%, #eee 0 18%, #0000 42%),
+            radial-gradient(circle at 50% 68%, #ddd 0 18%, #0000 42%);
+        pointer-events: none;
+        animation: puff 0.5s ease-out forwards;
+    }
+    @media (prefers-reduced-motion: reduce) {
+        .puff {
+            display: none;
+        }
+    }
     /* Подпись не уходит за край экрана вместе с краем ролика. */
     .edge .at {
         top: calc(100% + 10px);
         left: 50%;
         transform: translateX(-50%);
-    }
-    .day button::before {
-        content: '';
-        position: absolute;
-        inset: 0 0 -8px;
     }
     @container (max-width:560px) {
         .tb .ic {
@@ -670,6 +756,22 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
         .zoom input {
             height: 40px;
         }
+    }
+}
+/* Указатель уходит с ролика и с его края, а вид должен остаться до отпускания. */
+.pult:has(.tl[data-drag='move']) * {
+    cursor: grabbing !important;
+}
+.pult:has(.tl[data-drag='edge']) * {
+    cursor: ew-resize !important;
+}
+@keyframes puff {
+    from {
+        transform: scale(0.4);
+    }
+    to {
+        opacity: 0;
+        transform: scale(1.7);
     }
 }
 </style>

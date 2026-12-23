@@ -174,6 +174,7 @@ mod tests {
 
     use crate::{
         api::file_access::FileAccessState,
+        file::strip::FrameStrips,
         player::controller::ChannelController,
         sse::{SseAuthState, broadcast::Broadcaster},
         utils::system::SystemStat,
@@ -254,6 +255,7 @@ mod tests {
             broadcaster: Broadcaster::create(system.clone()),
             controller: Arc::new(RwLock::new(ChannelController::new())),
             file_access: Arc::new(FileAccessState::default()),
+            frame_strips: Arc::new(FrameStrips::new(&std::env::temp_dir())),
             mail_queues: Arc::new(Mutex::new(Vec::new())),
             pool,
             shutdown: CancellationToken::new(),

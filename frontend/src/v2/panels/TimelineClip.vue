@@ -24,8 +24,10 @@ const props = defineProps<{
     selected?: boolean
     locked?: boolean
     dragged?: boolean
-    /** Тень на месте вставки или начало следующего дня: нажать нельзя. */
-    passive?: 'drop' | 'next'
+    /** Ролик в эфире: сдвинуть нельзя, но можно вынести вверх. */
+    removable?: boolean
+    /** Тень на месте вставки: нажать нельзя. */
+    passive?: boolean
     /** Доля от 0 до 1, которая уже вышла, — только у клипа в эфире. */
     played?: number
 }>()
@@ -49,14 +51,14 @@ const grip = computed(() => {
 const time = computed(() => hoursMinutes(props.dayStart + props.block.start))
 const name = computed(() => (isPack.value ? clipCount(props.block.count) : props.block.segment.name))
 const label = computed(() => {
-    const timed = props.passive !== 'next' && width.value > (isFiller.value ? FILLER_TIME_WIDTH : TIME_WIDTH)
+    const timed = width.value > (isFiller.value ? FILLER_TIME_WIDTH : TIME_WIDTH)
 
     return timed ? `${time.value} ${name.value}` : name.value
 })
 const button = computed(() => {
     const past = isFiller.value && props.block.state === 'past'
 
-    if (past || props.passive) return { 'aria-hidden': props.passive === 'drop' || undefined }
+    if (past || props.passive) return { 'aria-hidden': props.passive || undefined }
     if (isFiller.value) {
         const title = fillerTitle(props.block.segment)
 
@@ -74,6 +76,7 @@ const button = computed(() => {
         tabindex: 0,
         'data-id': isPack.value ? undefined : clipId(props.block.segment),
         'data-pack': isPack.value ? props.block.key : undefined,
+        'data-count': isPack.value ? props.block.count : undefined,
         'aria-pressed': isPack.value ? undefined : !!props.selected,
         'aria-label': `${name.value}, ${time.value}, ${lengthText(props.block.duration)}`,
         title: isPack.value ? 'Показать крупнее' : `${time.value} ${name.value}`,
@@ -90,9 +93,9 @@ const button = computed(() => {
             old: block.state === 'past',
             on: played !== undefined,
             lock: locked,
-            sel: selected || passive === 'drop',
-            drag: dragged || passive === 'drop',
-            nxt: passive === 'next',
+            held: removable,
+            sel: selected || passive,
+            drag: dragged || passive,
         }"
         :style="{
             left: `${block.start * pixels + 1}px`,
@@ -118,6 +121,9 @@ const button = computed(() => {
     .clip.lock {
         touch-action: auto;
     }
+    .clip.lock.held {
+        cursor: grab;
+    }
     .clip.gap[data-gap] {
         cursor: pointer;
         pointer-events: auto;
@@ -130,6 +136,10 @@ const button = computed(() => {
     }
     .clip.drag {
         z-index: 5;
+    }
+    /* Поднятый ролик рисует TimelinePanel поверх панелей, на дорожке остаётся пустое место. */
+    .clip.drag.lifted {
+        opacity: 0;
     }
     .grip.trim {
         right: auto;

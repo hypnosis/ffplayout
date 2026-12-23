@@ -5,6 +5,8 @@ import type { Clip } from './types'
 
 /** Сдвиг в пикселях, после которого нажатие становится перетаскиванием. */
 const THRESHOLD = 4
+/** На сколько пикселей вверх увести ролик, чтобы убрать его. На высокой дорожке — на её высоту. */
+const OUT_MIN = 60
 
 export interface ClipDraft {
     id: string
@@ -13,6 +15,10 @@ export interface ClipDraft {
     /** Край, который тянут, и место в файле под ним. */
     edge?: ClipEdge
     at?: number
+    /** На сколько пикселей клип подняли над дорожкой. Нет — поднимать нельзя: тянут край или ведут пальцем. */
+    lift?: number
+    /** Клип утащили вверх, отпустят — уберём. Здесь указатель в окне. */
+    out?: { x: number; y: number }
 }
 
 export type ClipAction = 'move' | 'resize' | 'trimStart' | 'trimEnd'
@@ -26,6 +32,8 @@ export interface ClipDragOptions {
     trimStart: (clip: Clip, shift: number) => ClipDraft
     trimEnd: (clip: Clip, shift: number) => ClipDraft
     drop: (draft: ClipDraft, action: ClipAction) => void
+    /** Нажали и отпустили, не потянув. */
+    tap: (clientX: number) => void
     timeAt: (clientX: number) => number
     edgeScroll: (clientX: number, onScroll: () => void) => void
     stopEdgeScroll: () => void
@@ -48,13 +56,28 @@ export function useClipDrag(options: ClipDragOptions) {
 
     function start(event: PointerEvent, clip: Clip, action: ClipAction) {
         finish()
-        const { clientX, clientY, pointerId } = event
+        const { clientX, clientY, pointerId, pointerType } = event
+        const outShift = Math.max(
+            OUT_MIN,
+            (event.target as HTMLElement).closest<HTMLElement>('.clip')?.offsetHeight ?? 0,
+        )
         const grabbed = options.timeAt(clientX)
+        // Пальцем вверх прокручивают страницу, поэтому касанием не поднимаем и не убираем.
+        const liftable = action === 'move' && pointerType !== 'touch'
         let lastX = clientX
+        let lastY = clientY
 
         listeners = new AbortController()
         const { signal } = listeners
-        const update = () => (draft.value = options[action](clip, options.timeAt(lastX) - grabbed))
+        const update = () => {
+            const next = options[action](clip, options.timeAt(lastX) - grabbed)
+
+            if (liftable) {
+                next.lift = Math.max(0, clientY - lastY)
+                if (next.lift >= outShift) next.out = { x: lastX, y: lastY }
+            }
+            draft.value = next
+        }
         const ours = (handler: (move: PointerEvent) => void) => (move: PointerEvent) => {
             if (move.pointerId === pointerId) handler(move)
         }
@@ -65,14 +88,21 @@ export function useClipDrag(options: ClipDragOptions) {
                 if (!draft.value && Math.hypot(move.clientX - clientX, move.clientY - clientY) < THRESHOLD) return
                 if (!draft.value && !options.allowed(clip)) return finish()
                 lastX = move.clientX
+                lastY = move.clientY
                 update()
-                options.edgeScroll(lastX, update)
+                if (draft.value?.out) options.stopEdgeScroll()
+                else options.edgeScroll(lastX, update)
             }),
             { signal },
         )
         window.addEventListener(
             'pointerup',
-            ours(() => finish(action)),
+            ours(() => {
+                const tapped = !draft.value
+
+                finish(action)
+                if (tapped) options.tap(clientX)
+            }),
             { signal },
         )
         window.addEventListener(

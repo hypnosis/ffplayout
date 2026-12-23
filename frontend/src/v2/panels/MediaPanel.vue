@@ -24,7 +24,6 @@ import { TEXTS } from '../texts'
 import type { ClipSource, MediaFile, MediaFolder } from '../types'
 import { drag, refreshDrag, startDrag, useDropTarget } from '../useDrag'
 import FileRow from './media/FileRow.vue'
-import HoverFrame from './media/HoverFrame.vue'
 import MediaPreview from './media/MediaPreview.vue'
 import MiniPlayer from './media/MiniPlayer.vue'
 import NameInput from './media/NameInput.vue'
@@ -57,8 +56,8 @@ const removal = ref<Removal | null>(null)
 const overFolder = ref<string | null>(null)
 /** Откуда открыть выбранный ролик. */
 const start = shallowRef({ seconds: 0 })
-/** Кадр под курсором. */
-const skimmed = shallowRef<{ file: MediaFile; seconds: number } | null>(null)
+/** Место маленького плеера в секундах. */
+const playhead = ref(0)
 /** Окно просмотра открыто: с какого места и играл ли ролик. */
 const enlarged = shallowRef<{ seconds: number; playing: boolean } | null>(null)
 /** Над окном держат файлы с компьютера. */
@@ -76,7 +75,7 @@ const selectedFile = computed(() => {
 })
 /** С плеером большой кнопке загрузки места нет. Пока над окном держат файлы, она нужна как цель. */
 const compact = computed(() => selectedFile.value !== undefined && !filesOver.value)
-const addHint = computed(() => schedule.editHint || 'На ближайшее свободное место')
+const addHint = (duration: number) => schedule.addHint ?? schedule.addPlace(duration)
 const canUpload = computed(() => can('upload'))
 const canMove = computed(() => can('move'))
 const target = computed(() => baseName(media.targetFolder))
@@ -107,6 +106,7 @@ function clickFile(path: string) {
 
 function selectFile(path: string, seconds = 0) {
     start.value = { seconds }
+    playhead.value = seconds
     media.selection = { type: 'file', path }
 }
 
@@ -123,10 +123,6 @@ async function setView(view: 'folders' | 'all') {
 
 // Просмотр
 
-function skim(file: MediaFile, seconds: number | null) {
-    if (seconds !== null) skimmed.value = { file, seconds }
-    else if (skimmed.value?.file.path === file.path) skimmed.value = null
-}
 async function togglePlay({ path }: MediaFile) {
     if (!isSelected('file', path)) selectFile(path)
     await nextTick()
@@ -397,10 +393,8 @@ function errorOf(folder: string) {
             :file="selectedFile"
             :start="start"
             @enlarge="(seconds, playing) => (enlarged = { seconds, playing })"
-        >
-            <HoverFrame v-if="skimmed" v-bind="skimmed" />
-        </MiniPlayer>
-        <HoverFrame v-else-if="skimmed" v-bind="skimmed" />
+            @moved="playhead = $event"
+        />
 
         <div
             ref="list"
@@ -420,9 +414,9 @@ function errorOf(folder: string) {
                 </span>
                 <button
                     type="button"
-                    :aria-label="`Поставить следующим: ${TEXTS.live}`"
-                    :title="addHint"
-                    :disabled="!schedule.canEdit"
+                    :aria-label="`Поставить: ${TEXTS.live}. ${addHint(live.duration)}`"
+                    :title="addHint(live.duration)"
+                    :disabled="schedule.addHint !== undefined"
                     @click="schedule.add(live)"
                 >
                     +
@@ -473,9 +467,9 @@ function errorOf(folder: string) {
                     :renaming="renaming === row.file.path"
                     :with-folder="flat"
                     :can-drag="broadcast.online"
-                    :can-add="schedule.canEdit"
-                    :add-hint="addHint"
-                    @skim="skim(row.file, $event)"
+                    :can-add="schedule.addHint === undefined"
+                    :add-hint="addHint(row.file.duration)"
+                    :playhead="isSelected('file', row.file.path) ? playhead : null"
                     @pick="selectFile(row.file.path, $event)"
                     @click="clickFile(row.file.path)"
                     @add="schedule.add($event)"
@@ -586,8 +580,8 @@ function errorOf(folder: string) {
             :file="selectedFile"
             :start="enlarged"
             :files="files"
-            :can-add="schedule.canEdit"
-            :add-hint="addHint"
+            :can-add="schedule.addHint === undefined"
+            :add-hint="addHint(selectedFile.duration)"
             @show="selectFile($event.path)"
             @add="schedule.add($event)"
             @close="closeEnlarged"

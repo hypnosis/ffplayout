@@ -1,0 +1,38 @@
+import { isFillerItem } from './gapFiller.ts'
+import type { BroadcastStatus } from './types.ts'
+
+/** Сдвиг расписания больше стольких секунд — эфир переключили. */
+const SHIFT_JUMP = 1
+
+/** С какого момента в эфире то, что идёт сейчас. Сервер этого не сообщает, момент смены замечает пульт. */
+export interface AirTrace {
+    /** Что в эфире. */
+    key: string
+    shift: number
+    /** Время сервера в миллисекундах. `null` — смену не видели. */
+    since: number | null
+}
+
+/**
+ * Прежний след, если в эфире то же самое, иначе новый. `watched` — пульт следил за эфиром без перерыва: только тогда он
+ * знает, когда случилась смена. `fillerOf` сводит
+ * файлы из папки-заставки к самой папке: их чередование — не смена.
+ */
+export function traceAir(
+    last: AirTrace | null,
+    status: BroadcastStatus,
+    { time, watched, fillerOf }: { time: number; watched: boolean; fillerOf: (source: string) => string },
+): AirTrace | null {
+    let key = ''
+    let shift = 0
+
+    if (status.running) {
+        const { source } = status.media
+        // Между показами заставки сервер на миг остаётся без файла.
+        if (!source && !status.ingest) return last
+        key = status.ingest ? 'live' : isFillerItem(status.media) ? `own:${source}` : fillerOf(source)
+        shift = status.shift
+    }
+    if (last?.key === key && Math.abs(last.shift - shift) <= SHIFT_JUMP) return last
+    return { key, shift, since: watched && last ? time : null }
+}

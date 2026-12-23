@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 
 import { hoursMinutes, shiftDay } from '../format'
-import { fillerTitle, segmentIndexAt } from '../schedule'
+import { fillerTitle, isSameFiller, segmentIndexAt } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
 import { useSchedule } from '../stores/schedule'
 import { TEXTS } from '../texts'
@@ -49,8 +49,7 @@ const todayRows = computed(() =>
 const tomorrowRows = computed(() => {
     const [first, ...rest] = tomorrow.value
     // Заставка через полночь — один пункт, а не два.
-    const last = today.value.at(-1)
-    const joined = first?.kind === 'filler' && last?.kind === 'filler' && first.source === last.source
+    const joined = isSameFiller(first, today.value.at(-1))
 
     return (joined ? rest : tomorrow.value).map((segment) => toRow(segment, segment.start))
 })
@@ -60,6 +59,12 @@ const groups = computed(() =>
         { title: TEXTS.tomorrow, rows: tomorrowRows.value },
     ].filter(({ rows }) => rows.length > 0),
 )
+
+const loadError = computed(() => {
+    const { today: date } = broadcast
+
+    return date ? (schedule.loadErrors[date] ?? schedule.loadErrors[shiftDay(date, 1)]) : undefined
+})
 
 function reload() {
     if (!broadcast.today) return
@@ -81,8 +86,8 @@ function reload() {
                     </span>
                 </div>
             </template>
-            <p v-if="schedule.loadError" class="stub">
-                Расписание не загружено: {{ schedule.loadError }}
+            <p v-if="loadError" class="stub">
+                Расписание не загружено: {{ loadError }}
                 <button type="button" class="again" @click="reload">{{ TEXTS.retry }}</button>
             </p>
             <p v-else-if="!groups.length" class="stub">
@@ -92,6 +97,10 @@ function reload() {
     </section>
 </template>
 <style>
+/* Список пустеет и наполняется, а таймлайн под ним стоит на месте. */
+.pult .nxl {
+    height: 134px;
+}
 .pult .nxl .again {
     color: var(--ink);
     text-decoration: underline;

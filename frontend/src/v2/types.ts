@@ -101,7 +101,7 @@ export type BroadcastStatus = { running: false } | ({ running: true } & OnAirSta
 /** Что сейчас в эфире, по данным сервера и расписанию. */
 export interface OnAir extends Segment {
     elapsed: number
-    /** Неизвестно, пока идёт прямой эфир поверх расписания. */
+    /** Когда смена, неизвестно: идёт прямой эфир поверх расписания или впереди ничего нет. Тогда `duration` — 0. */
     remaining: number | null
 }
 

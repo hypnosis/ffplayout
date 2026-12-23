@@ -15,6 +15,7 @@ async fn configuration_output_and_preset_routes_cover_crud_and_permissions() {
         broadcaster: Broadcaster::create(manager.system.clone()),
         controller,
         file_access: Arc::new(FileAccessState::default()),
+        frame_strips: Arc::new(FrameStrips::new(&env::temp_dir())),
         mail_queues: Arc::new(Mutex::new(vec![])),
         pool: pool.clone(),
         shutdown: CancellationToken::new(),

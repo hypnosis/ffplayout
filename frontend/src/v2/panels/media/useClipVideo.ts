@@ -31,6 +31,10 @@ async function linkTo(channel: number, path: string) {
 export function useClipVideo(video: Readonly<ShallowRef<HTMLVideoElement | null>>, path: () => string) {
     const media = useMedia()
     const loading = ref(true)
+    /** Ролик открыт, но нужное место ещё не пришло. */
+    const buffering = ref(false)
+    /** На экране кадр, который соответствует `time`. */
+    const settled = ref(false)
     const error = ref('')
     const playing = ref(false)
     const time = ref(0)
@@ -46,7 +50,7 @@ export function useClipVideo(video: Readonly<ShallowRef<HTMLVideoElement | null>
     function unload() {
         turn++
         wanted = null
-        playing.value = false
+        playing.value = buffering.value = settled.value = false
         video.value?.pause()
         video.value?.removeAttribute('src')
         video.value?.load()
@@ -102,6 +106,7 @@ export function useClipVideo(video: Readonly<ShallowRef<HTMLVideoElement | null>
     /** Перемоток может прийти больше, чем успевает браузер: выполняется последняя. */
     function seek(seconds: number) {
         time.value = wanted = seconds
+        settled.value = false
         applySeek()
     }
 
@@ -115,6 +120,22 @@ export function useClipVideo(video: Readonly<ShallowRef<HTMLVideoElement | null>
             gap = undefined
             applySeek()
         }, SEEK_GAP_MS)
+    }
+
+    const isSettled = () =>
+        wanted === null &&
+        video.value?.seeking === false &&
+        video.value.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+
+    function settle() {
+        const own = turn
+
+        // Событие приходит раньше, чем новый кадр попадает на экран.
+        requestAnimationFrame(() =>
+            requestAnimationFrame(() => {
+                if (own === turn && isSettled()) settled.value = true
+            }),
+        )
     }
 
     async function onError() {
@@ -138,6 +159,9 @@ export function useClipVideo(video: Readonly<ShallowRef<HTMLVideoElement | null>
     useEventListener(video, 'error', onError)
     useEventListener(video, 'loadedmetadata', () => (loading.value = false))
     useEventListener(video, 'seeked', applySeek)
+    useEventListener(video, ['seeking', 'waiting'], () => (buffering.value = true))
+    useEventListener(video, ['seeked', 'canplay', 'playing', 'emptied', 'error'], () => (buffering.value = false))
+    useEventListener(video, ['loadeddata', 'seeked', 'canplay', 'playing'], settle)
     useEventListener(video, 'timeupdate', () => {
         if (wanted === null && video.value) time.value = video.value.currentTime
     })
@@ -149,6 +173,8 @@ export function useClipVideo(video: Readonly<ShallowRef<HTMLVideoElement | null>
 
     return {
         loading: readonly(loading),
+        buffering: readonly(buffering),
+        settled: readonly(settled),
         error: readonly(error),
         playing: readonly(playing),
         time: readonly(time),

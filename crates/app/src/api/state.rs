@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     api::file_access::FileAccessState,
+    file::strip::FrameStrips,
     player::controller::ChannelController,
     sse::{SseAuthState, broadcast::Broadcaster},
     utils::{mail::MailQueue, system::SystemStat},
@@ -17,6 +18,7 @@ pub struct AppState {
     pub broadcaster: Arc<Broadcaster>,
     pub controller: Arc<RwLock<ChannelController>>,
     pub file_access: Arc<FileAccessState>,
+    pub frame_strips: Arc<FrameStrips>,
     pub mail_queues: Arc<Mutex<Vec<Arc<Mutex<MailQueue>>>>>,
     pub pool: SqlitePool,
     pub shutdown: CancellationToken,

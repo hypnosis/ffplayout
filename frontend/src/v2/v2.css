@@ -160,6 +160,28 @@
         font-weight: 600;
         color: #fff;
     }
+    .onair {
+        position: absolute;
+        left: 8px;
+        top: 8px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 3px 9px;
+        border-radius: 5px;
+        background: var(--live);
+        color: #fff;
+        font-size: 13px;
+        line-height: 1.4;
+        font-weight: 700;
+    }
+    .onair i {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #fff;
+        animation: onair-blink 1.6s ease-in-out infinite;
+    }
     .pg {
         height: 6px;
         background: #5a5a5a;
@@ -170,8 +192,9 @@
     .pg i {
         position: absolute;
         inset: 0 auto 0 0;
-        background: var(--prog);
+        background: var(--sel);
         border-radius: 3px;
+        transition: width 0.3s linear;
     }
     .cap {
         display: flex;
@@ -789,8 +812,8 @@
         height: 23px;
         padding: 0 9px;
         border-radius: 5px;
-        background: var(--play);
-        color: #06190a;
+        background: var(--live);
+        color: #fff;
         font-size: 13px;
         font-weight: 600;
         box-shadow: 0 0 0 5px var(--bg);
@@ -806,6 +829,7 @@
     }
     .nowb.no {
         background: #a8a8a8;
+        color: #111;
     }
     .sc {
         overflow-x: auto;
@@ -923,7 +947,7 @@
         width: 2px;
         margin-left: -1px;
         border-radius: 0 0 1px 1px;
-        background: var(--play);
+        background: var(--live);
         box-shadow: 0 0 0 1px #0007;
         z-index: 6;
         pointer-events: none;
@@ -936,11 +960,12 @@
         height: 21px;
         padding: 0 7px;
         border-radius: 5px;
-        background: var(--play);
-        color: #06190a;
+        background: var(--live);
+        color: #fff;
         font-size: 13px;
         font-weight: 600;
         line-height: 21px;
+        white-space: nowrap;
     }
     .ph b::after {
         content: '';
@@ -949,7 +974,7 @@
         top: 100%;
         margin-left: -5px;
         border: 5px solid transparent;
-        border-top-color: var(--play);
+        border-top-color: var(--live);
         border-bottom: 0;
     }
     .ph.no {
@@ -957,40 +982,10 @@
     }
     .ph.no b {
         background: #a8a8a8;
+        color: #111;
     }
     .ph.no b::after {
         border-top-color: #a8a8a8;
-    }
-    .day {
-        position: absolute;
-        top: 0;
-        bottom: 0;
-        right: 0;
-        background: #ffffff0d;
-        pointer-events: none;
-    }
-    .day button {
-        position: absolute;
-        left: 0;
-        top: 0;
-        height: 32px;
-        padding: 0 9px;
-        border-left: 2px solid #e4e4e4;
-        font-size: 13px;
-        font-weight: 600;
-        white-space: nowrap;
-        pointer-events: auto;
-    }
-    .day button:hover:not(:disabled) {
-        text-decoration: underline;
-    }
-    .day button:disabled {
-        opacity: 1;
-    }
-    .clip.nxt {
-        opacity: 0.45;
-        pointer-events: none;
-        cursor: default;
     }
     .drop {
         position: absolute;
@@ -1227,5 +1222,13 @@
         * {
             transition: none !important;
         }
+        .onair i {
+            animation: none;
+        }
+    }
+}
+@keyframes onair-blink {
+    50% {
+        opacity: 0.25;
     }
 }

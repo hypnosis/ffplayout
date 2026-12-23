@@ -2,9 +2,10 @@ import { defineStore } from 'pinia'
 
 import { useConfig } from '@/stores/config'
 import * as api from '../api'
-import { dayName, hoursMinutes, lengthText, shiftDay } from '../format'
+import { clockText, dayName, hoursMinutes, lengthText, shiftDay } from '../format'
 import { cardTime, createFiller, followGaps, shortestLoop, splitByRepeats } from '../gapFiller'
 import {
+    afterRemoval,
     canRevert,
     type ClipEdge,
     clipsToProgram,
@@ -12,11 +13,13 @@ import {
     earliestStart,
     fillerTitle,
     findSlot,
+    firstChange,
     forgetInHistory,
     gapsOf,
     type HistoryStep,
     isInside,
     isLocked,
+    isReservation,
     liveLength,
     programToClips,
     programToFillers,
@@ -24,12 +27,15 @@ import {
     renameSources,
     resizeLive,
     segments,
+    slotAfter,
+    whyMoved,
     snapEdge,
     snapStart,
     trimClip,
 } from '../schedule'
 import { snapshot, syncProgram, type SyncState } from '../playlistSync'
 import { TEXTS } from '../texts'
+import type { RibbonPoint } from '../timeline'
 import type { Clip, ClipSource, DayPlaylist, GapFiller, Segment } from '../types'
 import { useBroadcast } from './broadcast'
 import { usePultUi } from './ui'
@@ -68,34 +74,33 @@ export const useSchedule = defineStore('pult-schedule', {
     state: () => ({
         channel: null as number | null,
         days: {} as Record<string, ScheduleDay>,
-        /** Выбранный день, `null` — сегодня, в том числе после полуночи. */
-        selected: null as string | null,
+        /** День, который показан в середине таймлайна. `null` — таймлайн ещё не открыт. */
+        shown: null as string | null,
+        /** Дни на экране и рядом с ними: их загружаем и обновляем. */
+        near: [] as string[],
+        /** День выбранного ролика или заставки. Показанный день может быть уже другим. */
+        selectedDate: null as string | null,
         selectedClip: null as string | null,
         /** Начало выбранного промежутка с заставкой. Действует, пока не выбран ролик. */
         selectedGap: null as number | null,
         history: [] as HistoryStep[],
         /** Сколько раз пробовали править при закрытом замке. На каждую попытку таймлайн подсвечивает замок. */
         lockedAttempts: 0,
-        loadError: '',
+        /** Почему день не загрузился. */
+        loadErrors: {} as Record<string, string>,
+        /** Жёлтый маркер: сюда «+» поставит ролик. */
+        marker: null as RibbonPoint | null,
+        /** Правка, которую надо показать: отменили её, а место может быть за экраном. */
+        revealed: null as { date: string; start: number } | null,
     }),
 
     getters: {
-        /** Выбранный день. Пусто, пока не известно время сервера. */
+        /** Показанный день, в него ставит «+». Пусто, пока не известно время сервера. */
         date(): string {
-            return this.selected ?? useBroadcast().today ?? ''
+            return this.shown ?? useBroadcast().today ?? ''
         },
         day(): ScheduleDay | null {
             return this.days[this.date] ?? null
-        },
-        clips(): Clip[] {
-            return this.day?.clips ?? []
-        },
-        /** Клипы выбранного дня вместе с заставкой между ними. */
-        segments(): (Clip | Segment)[] {
-            return this.day ? segments(this.clips, useBroadcast().dayLength, this.day.fillers) : []
-        },
-        isToday(): boolean {
-            return this.date !== '' && this.date === useBroadcast().today
         },
         title(): string {
             const { today } = useBroadcast()
@@ -103,12 +108,15 @@ export const useSchedule = defineStore('pult-schedule', {
             return today && this.date ? dayName(this.date, today) : ''
         },
         clip(): Clip | null {
-            return this.clips.find((clip) => clip.id === this.selectedClip) ?? null
+            return this.days[this.selectedDate ?? '']?.clips.find((clip) => clip.id === this.selectedClip) ?? null
         },
         /** Выбранная заставка. */
         gap(): Segment | null {
             if (this.selectedClip !== null || this.selectedGap === null) return null
-            return this.segments.find((item) => item.kind === 'filler' && item.start === this.selectedGap) ?? null
+            const day = this.days[this.selectedDate ?? '']
+            const list = day ? segments(day.clips, useBroadcast().dayLength, day.fillers) : []
+
+            return list.find((item) => item.kind === 'filler' && item.start === this.selectedGap) ?? null
         },
         /** Есть связь и права на расписание. */
         canWrite(): boolean {
@@ -116,7 +124,7 @@ export const useSchedule = defineStore('pult-schedule', {
 
             return useBroadcast().online && (!rights || (rights.write && rights.update))
         },
-        /** Правки разрешены, замок открыт, и сам день уже загружен. */
+        /** Правки разрешены, и замок открыт. */
         canEdit(): boolean {
             return this.editHint === undefined
         },
@@ -124,17 +132,21 @@ export const useSchedule = defineStore('pult-schedule', {
         editHint(): string | undefined {
             if (!useBroadcast().online) return TEXTS.disconnected
             if (!this.canWrite) return TEXTS.noRights
-            if (usePultUi().timelineLocked) return TEXTS.locked
-            return this.day ? undefined : 'Расписание не загружено'
+            return usePultUi().timelineLocked ? TEXTS.locked : undefined
+        },
+        /** День, в который ставит «+»: где стоит маркер, а без него — показанный. */
+        addDate(): string {
+            return this.marker?.date ?? this.date
+        },
+        /** Почему «+» сейчас ничего не поставит. `undefined` — можно. */
+        addHint(): string | undefined {
+            return this.editHint ?? (this.days[this.addDate] ? undefined : 'Расписание не загружено')
         },
         /** Последний день, на который можно планировать. */
         lastDate(): string {
             const { today } = useBroadcast()
 
             return today ? shiftDay(today, HORIZON_DAYS - 1) : ''
-        },
-        canGoForward(): boolean {
-            return this.date !== '' && this.date < this.lastDate
         },
         /** Есть правки, которых ещё нет на сервере. */
         unsaved: (state) => Object.values(state.days).some((day) => day.dirty || day.saving),
@@ -151,7 +163,10 @@ export const useSchedule = defineStore('pult-schedule', {
 
                 this.days = Object.fromEntries(unsaved)
                 this.history = this.history.filter((step) => this.days[step.date])
-                this.selected = this.selectedClip = this.selectedGap = null
+                this.shown = null
+                this.near = []
+                this.loadErrors = {}
+                this.selectClip(null)
                 return
             }
             session++
@@ -159,6 +174,11 @@ export const useSchedule = defineStore('pult-schedule', {
             saves.clear()
             this.$reset()
             this.channel = channel
+        },
+
+        /** День, где лежит ролик. */
+        dateOf(id: string) {
+            return Object.values(this.days).find(({ clips }) => clips.some((clip) => clip.id === id))?.date ?? this.date
         },
 
         clipsOf(date: string): Clip[] {
@@ -191,10 +211,10 @@ export const useSchedule = defineStore('pult-schedule', {
             try {
                 const day = await request
 
-                if (own === session) this.loadError = ''
+                if (own === session) delete this.loadErrors[date]
                 return day
             } catch (error) {
-                if (own === session) this.loadError = api.errorText(error)
+                if (own === session) this.loadErrors[date] = api.errorText(error)
                 return null
             }
         },
@@ -233,7 +253,7 @@ export const useSchedule = defineStore('pult-schedule', {
             if (!day) {
                 const loaded = await this.load(date)
 
-                if (!loaded) throw new Error(this.loadError || 'расписание не загружено')
+                if (!loaded) throw new Error(this.loadErrors[date] || 'расписание не загружено')
                 return loaded
             }
             if (day.dirty || day.saving) return day
@@ -251,22 +271,15 @@ export const useSchedule = defineStore('pult-schedule', {
             this.history = this.history.filter((step) => step.date !== playlist.date)
         },
 
-        select(date: string) {
-            if (date > this.lastDate) return
-            this.selected = date === useBroadcast().today ? null : date
-            this.selectClip(null)
-            void this.load(date)
-        },
         selectClip(id: string | null) {
             this.selectedClip = id
+            this.selectedDate = id === null ? null : this.dateOf(id)
             this.selectedGap = null
         },
-        selectGap(start: number) {
+        selectGap(start: number, date: string) {
             this.selectedClip = null
+            this.selectedDate = date
             this.selectedGap = start
-        },
-        shiftDay(days: number) {
-            if (this.date) this.select(shiftDay(this.date, days))
         },
 
         /** Раньше этого времени в этот день ставить нельзя. */
@@ -294,38 +307,92 @@ export const useSchedule = defineStore('pult-schedule', {
             return findSlot(wanted, duration, this.clipsOf(date), { from, length: useBroadcast().dayLength, ignoreId })
         },
         /** То же с притягиванием к соседям и пяти минутам. `tolerance` — сколько секунд в 8 пикселях. */
-        snappedSlotFor(wanted: number, duration: number, tolerance: number, ignoreId?: string) {
-            return this.slotFor(snapStart(wanted, duration, this.clips, tolerance, ignoreId), duration, ignoreId)
+        snappedSlotFor(wanted: number, duration: number, tolerance: number, date: string, ignoreId?: string) {
+            const start = snapStart(wanted, duration, this.clipsOf(date), tolerance, ignoreId)
+
+            return this.slotFor(start, duration, ignoreId, date)
+        },
+
+        /** Куда «+» поставит ролик такой длины. `null` — места нет. */
+        addSlot(duration: number) {
+            const { marker, addDate } = this
+            const from = this.earliest(addDate)
+            if (!marker) return this.slotFor(from, duration, undefined, addDate)
+
+            return slotAfter(marker.seconds, duration, this.clipsOf(addDate), {
+                from,
+                length: useBroadcast().dayLength,
+            })
+        },
+        /** Подпись «+» для ролика такой длины. */
+        addPlace(duration: number) {
+            const { marker, addDate } = this
+            if (!marker) return 'На ближайшее свободное место'
+            const start = this.addSlot(duration)
+            if (start === null) return 'После маркера в этом дне нет места'
+            const { today } = useBroadcast()
+            const day = addDate === today ? '' : `${dayName(addDate, today ?? '')}, `
+            const time = this.markerText(start)
+
+            return start === marker.seconds
+                ? `На маркер: ${day}${time}`
+                : `${this.whyMoved(duration)}, встанет на ${day}${time}`
+        },
+        /** Почему ролик не встанет ровно на маркер. */
+        whyMoved(duration: number) {
+            const { today, position, dayLength } = useBroadcast()
+            const { date, seconds } = this.marker!
+
+            return whyMoved(seconds, duration, this.clipsOf(date), {
+                position: date === today ? position! : 0,
+                length: dayLength,
+            })
+        },
+        /** Время с секундами, если они не нулевые. */
+        markerText(seconds: number) {
+            const text = clockText(useBroadcast().dayStart + seconds)
+
+            return text.endsWith(':00') ? text.slice(0, -3) : text
         },
 
         /** Допустимая длина прямого эфира, ближайшая к `wanted`. */
         lengthFor(clip: Clip, wanted: number, day?: string) {
-            const date = day ?? this.date
+            const date = day ?? this.dateOf(clip.id)
+
             return liveLength(clip, wanted, this.clipsOf(date), useBroadcast().dayLength)
         },
 
-        /** Ставит ролик в выбранный день. Без `wanted` — на ближайшее свободное место. */
-        add(media: ClipSource, wanted?: number): Clip | null {
-            if (!this.checkEdit()) return null
-            const start = this.slotFor(wanted ?? this.earliest(this.date), media.duration)
+        /** Ставит ролик на `wanted` в день `day`, а без них — на маркер или на ближайшее свободное место. */
+        add(media: ClipSource, wanted?: number, day?: string): Clip | null {
+            const { marker } = this
+            const date = day ?? this.addDate
+            if (!this.checkEdit(undefined, date)) return null
+            const start =
+                wanted === undefined
+                    ? this.addSlot(media.duration)
+                    : this.slotFor(wanted, media.duration, undefined, date)
 
             if (media.duration <= 0) {
                 usePultUi().say('Не удалось узнать длину ролика', true)
                 return null
             }
             if (start === null) {
-                usePultUi().say(`В этом дне нет свободных ${lengthText(media.duration)}`)
+                const where = wanted === undefined && marker ? 'После маркера в этом дне' : 'В этом дне'
+
+                usePultUi().say(`${where} нет свободных ${lengthText(media.duration)}`)
                 return null
             }
+            if (wanted === undefined && marker && start !== marker.seconds)
+                usePultUi().say(`${this.whyMoved(media.duration)}, поставлено на ${this.markerText(start)}`)
             const clip = createClip(media, start)
-            this.change([...this.clips, clip])
+            this.change([...this.clipsOf(date), clip], date)
             this.selectClip(clip.id)
             return clip
         },
 
         /** Двигает ролик на ближайшее к `wanted` свободное место и возвращает, куда он встал. */
         move(id: string, wanted: number, day?: string): number | null {
-            const date = day ?? this.date
+            const date = day ?? this.dateOf(id)
             const clip = this.clipsOf(date).find((item) => item.id === id)
             if (!clip || !this.checkEdit(clip, date)) return null
             const start = this.slotFor(wanted, clip.duration, id, date)
@@ -336,7 +403,7 @@ export const useSchedule = defineStore('pult-schedule', {
 
         /** Меняет длину прямого эфира, до следующего ролика или конца дня. */
         resize(id: string, duration: number, day?: string) {
-            const date = day ?? this.date
+            const date = day ?? this.dateOf(id)
             const clip = this.clipsOf(date).find((item) => item.id === id)
             if (!clip || clip.kind !== 'live' || !this.checkEdit(clip, date)) return
             const length = this.lengthFor(clip, duration, date)
@@ -346,17 +413,17 @@ export const useSchedule = defineStore('pult-schedule', {
 
         /** Каким станет ролик, если его край поставить на `wanted`. */
         trimmed(clip: Clip, edge: ClipEdge, wanted: number, day?: string) {
-            const date = day ?? this.date
+            const date = day ?? this.dateOf(clip.id)
             const from = this.earliest(date)
 
             return trimClip(clip, edge, wanted, this.clipsOf(date), { from, length: useBroadcast().dayLength })
         },
         snappedTrim(clip: Clip, edge: ClipEdge, wanted: number, tolerance: number) {
-            return this.trimmed(clip, edge, snapEdge(wanted, this.clips, tolerance, clip.id))
+            return this.trimmed(clip, edge, snapEdge(wanted, this.clipsOf(this.dateOf(clip.id)), tolerance, clip.id))
         },
         /** Обрезает ролик с одного края или возвращает обрезанное. */
         trim(id: string, edge: ClipEdge, wanted: number, day?: string) {
-            const date = day ?? this.date
+            const date = day ?? this.dateOf(id)
             const clip = this.clipsOf(date).find((item) => item.id === id)
             if (!clip || clip.kind !== 'clip' || !this.checkEdit(clip, date)) return
             const next = this.trimmed(clip, edge, wanted, date)
@@ -364,35 +431,89 @@ export const useSchedule = defineStore('pult-schedule', {
             if (next.in !== clip.in || next.out !== clip.out) this.patch(next, date)
         },
 
-        remove(id: string) {
-            const clip = this.clips.find((item) => item.id === id)
-            if (!clip || !this.checkEdit(clip)) return
-            this.change(this.clips.filter((item) => item.id !== id))
+        /** Убирает ролик. Из эфира — только после вопроса. `false` — не убран, причину уже показали. */
+        async remove(id: string): Promise<boolean> {
+            const ui = usePultUi()
+            const date = this.dateOf(id)
+            const find = () => this.clipsOf(date).find((item) => item.id === id)
+            let clip = find()
+            if (!clip || !this.checkRemove(clip, date)) return false
+            const aired = this.lockReason(clip, date) === TEXTS.onAir
+
+            if (aired) {
+                const text = `«${clip.name}» сейчас в эфире. ${this.afterRemoval(clip, date)}`
+                if (!(await ui.ask({ title: 'Вы уверены?', text, yes: 'Убрать', danger: true }))) return false
+                // Пока спрашивали, ролик мог кончиться, а расписание — измениться.
+                clip = find()
+                if (!clip) ui.say('Расписание изменилось, повторите')
+                if (!clip || !this.checkRemove(clip, date)) return false
+            }
+            this.change(
+                this.clipsOf(date).filter((item) => item.id !== id),
+                date,
+            )
             this.selectClip(null)
-            usePultUi().say(clip.kind === 'live' ? 'Убрано, пойдёт заставка' : 'Убрано, вместо ролика пойдёт заставка')
+            // Что пойдёт из эфира дальше, уже сказано в вопросе, и это не всегда заставка.
+            if (aired) ui.say('Убрано из эфира')
+            else ui.say(clip.kind === 'live' ? 'Убрано, пойдёт заставка' : 'Убрано, вместо ролика пойдёт заставка')
+            if (aired) {
+                this.history.at(-1)!.aired = id
+                void this.followSchedule()
+            }
+            return true
+        },
+        /** Что пойдёт в эфир, если убрать из него ролик. */
+        afterRemoval(clip: Clip, date: string) {
+            const { position, shift, dayLength, airDays } = useBroadcast()
+            // Чтобы сервер бросил ролик, эфир возвращают к расписанию, и сдвиг пропадает.
+            const { segment, end } = afterRemoval(
+                { clips: this.clipsOf(date), fillers: this.fillersOf(date) },
+                clip.id,
+                { position: Math.max(0, (position ?? 0) - shift), days: airDays, length: dayLength },
+            )
+            const lead = shift ? 'Эфир вернётся ко времени сервера. ' : ''
+
+            if (segment && segment.kind !== 'filler' && !isReservation(segment))
+                return `${lead}Пойдёт «${segment.name}».`
+            if (end === null) return `${lead}Пойдёт заставка.`
+            return `${lead}До ${this.timeText(end)}${end >= dayLength ? ' завтра' : ''} пойдёт заставка.`
+        },
+        /** Сервер доигрывает то, что начал. Возврат к расписанию заставляет его взять новый список сразу. */
+        async followSchedule() {
+            const broadcast = useBroadcast()
+
+            if (!(await this.flush()) || !broadcast.running) return
+            if (!(await broadcast.reset())) usePultUi().say('Расписание изменено, но эфир доиграет начатое', true)
         },
 
         undo() {
             const step = this.history.at(-1)
-            if (!step || !this.checkEdit()) return
+            if (!step || !this.checkEdit(undefined, step.date)) return
             const day = this.days[step.date]
 
             this.history.pop()
             if (!day) return
             const { today, position, dayLength } = useBroadcast()
             const from = this.earliest(step.date)
+            // Убранный из эфира ролик возвращается с того места, где был бы сейчас.
+            const returning = step.clips.find(({ id }) => id === step.aired)
+            const resumed =
+                step.date === today && returning && returning.start + returning.duration > position!
+                    ? returning.id
+                    : undefined
             const reached = step.date === today ? position! : step.date < today! ? dayLength : 0
 
-            if (!canRevert(day.clips, step.clips, { position: reached, from })) {
+            if (!canRevert(day.clips, step.clips, { position: reached, from, resumed })) {
                 usePultUi().say('Отменить нельзя: это место уже вышло в эфир')
                 return
             }
-            this.select(step.date)
+            this.revealed = { date: step.date, start: firstChange(day, step) }
             // Идущую заставку отмена не меняет: для неё есть отдельная кнопка.
             const started = (filler: GapFiller) => filler.start < reached
             const fillers = [...day.fillers.filter(started), ...step.fillers.filter((filler) => !started(filler))]
 
             this.store(day, step.clips, fillers)
+            if (resumed) void this.followSchedule()
         },
 
         /** Ролик сразу после промежутка, который начинается в `start`. */
@@ -465,6 +586,31 @@ export const useSchedule = defineStore('pult-schedule', {
         },
 
         /** Можно ли править день или ролик. Если нет, сообщает почему. */
+        /** Почему ролик уже не поменять. Пусто — поменять можно. */
+        lockReason(clip: Clip, date: string) {
+            const { today, position } = useBroadcast()
+
+            if (position === null || !this.isLocked(clip, date)) return ''
+            return date === today && clip.start + clip.duration > position ? TEXTS.onAir : TEXTS.past
+        },
+        /** Почему ролик не убрать. `undefined` — можно, в том числе из эфира. */
+        removeHint(clip: Clip, date: string): string | undefined {
+            const { status, canControl, position } = useBroadcast()
+            const reason = this.lockReason(clip, date)
+
+            if (this.editHint || position === null) return this.editHint ?? TEXTS.disconnected
+            if (reason !== TEXTS.onAir) return reason || undefined
+            if (!canControl) return TEXTS.noRights
+            return status?.running && status.ingest ? 'Идёт прямой эфир, сначала отключите его' : undefined
+        },
+        checkRemove(clip: Clip, date: string) {
+            const onAir = this.lockReason(clip, date) === TEXTS.onAir
+            if (!this.checkEdit(onAir ? undefined : clip, date)) return false
+            const hint = this.removeHint(clip, date)
+
+            if (hint) usePultUi().say(hint)
+            return !hint
+        },
         checkEdit(clip?: Clip, day?: string) {
             const date = day ?? this.date
             const ui = usePultUi()
@@ -482,10 +628,9 @@ export const useSchedule = defineStore('pult-schedule', {
                 return false
             }
             if (clip && this.isLocked(clip, date)) {
-                const { today, position } = useBroadcast()
-                const onAir = date === today && clip.start + clip.duration > position!
+                const onAir = this.lockReason(clip, date) === TEXTS.onAir
 
-                ui.say(!onAir ? 'Уже прошло' : clip.kind === 'live' ? 'Это время уже идёт' : 'Эта запись в эфире')
+                ui.say(!onAir ? TEXTS.past : clip.kind === 'live' ? 'Это время уже идёт' : 'Эта запись в эфире')
                 return false
             }
             return true
@@ -498,8 +643,8 @@ export const useSchedule = defineStore('pult-schedule', {
         },
 
         /** Любая правка дня: запоминает шаг для отмены и сразу сохраняет. */
-        change(clips: Clip[], date?: string, fillers?: GapFiller[]) {
-            const day = this.days[date ?? this.date]
+        change(clips: Clip[], date: string, fillers?: GapFiller[]) {
+            const day = this.days[date]
             if (!day) return
             const step = { date: day.date, clips: day.clips, fillers: day.fillers }
 
@@ -649,7 +794,7 @@ export const useSchedule = defineStore('pult-schedule', {
             try {
                 for (const date of this.horizon()) {
                     if (this.days[date]) continue
-                    if (!(await this.load(date))) throw new Error(this.loadError || 'расписание не загружено')
+                    if (!(await this.load(date))) throw new Error(this.loadErrors[date] || 'расписание не загружено')
                     await pause()
                 }
             } finally {

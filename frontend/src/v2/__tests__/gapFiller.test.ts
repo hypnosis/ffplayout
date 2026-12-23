@@ -115,7 +115,7 @@ const status = (source: string, title?: string) => ({
 })
 
 test('an own filler on air is a filler counted to the next clip, even when it is late', () => {
-    const context = { clips: [clip('a', HOUR)], fillers: [crane(0, HOUR)], filler: 'ny.mp4', root: '' }
+    const context = { clips: [clip('a', HOUR)], fillers: [crane(0, HOUR)], filler: 'ny.mp4', root: '', since: 0 }
     const now = onAirNow(status('crane.mp4', 'Заставка'), { ...context, position: HOUR - 100 })
     const late = onAirNow(status('crane.mp4', 'Заставка'), { ...context, position: HOUR + 5 })
 
@@ -125,7 +125,7 @@ test('an own filler on air is a filler counted to the next clip, even when it is
 })
 
 test('the same file as a filler and as the next clip is told apart', () => {
-    const context = { clips: [clip('crane', HOUR)], fillers: [crane(0, HOUR)], filler: 'ny.mp4', root: '' }
+    const context = { clips: [clip('crane', HOUR)], fillers: [crane(0, HOUR)], filler: 'ny.mp4', root: '', since: 0 }
 
     assert.equal(onAirNow(status('crane.mp4', 'Заставка'), { ...context, position: HOUR + 5 }).kind, 'filler')
     assert.equal(onAirNow(status('crane.mp4'), { ...context, position: HOUR + 5 }).kind, 'clip')

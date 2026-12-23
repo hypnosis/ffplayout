@@ -42,11 +42,11 @@ const dialog = useTemplateRef('dialog')
 useHead({ title: TEXTS.appTitle })
 
 const channel = computed(() => config.channels[config.i]?.id)
-/** Дни, которые видны на экране: сегодня, завтра и выбранный. */
+/** Дни, которые видны на экране: сегодня, завтра и те, что рядом на таймлайне. */
 const visibleDays = computed(() => {
     const { today } = broadcast
 
-    return today ? [...new Set([today, shiftDay(today, 1), schedule.date])] : []
+    return today ? [...new Set([today, shiftDay(today, 1), ...schedule.near])] : []
 })
 
 watch(

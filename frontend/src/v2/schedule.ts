@@ -1,4 +1,13 @@
-import { cardName, cardTime, FILLER_NAME, fillerItems, type Gap, isFillerItem, itemToFiller } from './gapFiller.ts'
+import {
+    cardName,
+    cardTime,
+    FILLER_NAME,
+    fillerItems,
+    followGaps,
+    type Gap,
+    isFillerItem,
+    itemToFiller,
+} from './gapFiller.ts'
 import type { Clip, ClipSource, GapFiller, OnAir, OnAirStatus, ProgramItem, Segment } from './types.ts'
 
 export const DAY_SECONDS = 86400
@@ -321,6 +330,30 @@ export function findSlot(wanted: number, duration: number, clips: readonly Clip[
     return best
 }
 
+/** Первое свободное место не раньше `wanted`. `null` — до конца дня его нет. */
+export function slotAfter(wanted: number, duration: number, clips: readonly Clip[], options: SlotOptions) {
+    const { from, length = DAY_SECONDS } = options
+    let start = Math.max(wanted, from)
+
+    for (const clip of byStart(clips)) {
+        if (end(clip) <= start + EPSILON) continue
+        if (clip.start - start >= duration - EPSILON) break
+        start = end(clip)
+    }
+    return length - start >= duration - EPSILON ? start : null
+}
+
+/** Почему ролик не встанет на `wanted`. Спрашивают, когда уже известно, что не встанет. */
+export function whyMoved(
+    wanted: number,
+    duration: number,
+    clips: readonly Clip[],
+    { position, length }: { position: number; length?: number },
+) {
+    if (wanted < position) return 'Это время прошло'
+    return slotAfter(wanted, duration, clips, { from: 0, length }) === wanted ? 'Слишком скоро' : 'Занято'
+}
+
 /** Притягивает к краям соседей, а если они дальше `tolerance` секунд — к ровному времени. */
 export function snapStart(
     wanted: number,
@@ -361,11 +394,28 @@ export function isLocked(clip: Segment, position: number, running: boolean) {
     return running ? position >= clip.start : position >= end(clip)
 }
 
+/** Что пойдёт в эфир вместо убранного ролика и до какого времени. `position` — место без сдвига расписания. */
+export function afterRemoval(
+    { clips, fillers }: Pick<HistoryStep, 'clips' | 'fillers'>,
+    id: string,
+    { position, days = {}, length = DAY_SECONDS }: { position: number; days?: AirDays; length?: number },
+) {
+    const rest = clips.filter((clip) => clip.id !== id)
+    const list = segments(rest, length, followGaps(fillers, gapsOf(rest, length)))
+
+    return {
+        segment: list[segmentIndexAt(list, position)],
+        end: airInterval(list, position, days, length)?.end ?? null,
+    }
+}
+
 /** Прежний список дня, к которому возвращает «Отменить». */
 export interface HistoryStep {
     date: string
     clips: Clip[]
     fillers: GapFiller[]
+    /** Этот ролик убрали прямо из эфира: пока его время не вышло, он может вернуться. */
+    aired?: string
 }
 
 export interface RevertOptions {
@@ -373,20 +423,41 @@ export interface RevertOptions {
     position: number
     /** Раньше этого времени ставить нельзя. */
     from: number
+    /** Ролик, который убрали из эфира, а его время ещё идёт: ему вернуться можно. */
+    resumed?: string
 }
 
 const clipKey = (clip: Clip) => JSON.stringify([clip.kind, clip.source, clip.start, clip.in, clip.out])
 
 /** Можно ли вернуть прежний список: уже вышедшее остаётся на месте, и ничего не появляется там, где поздно ставить. */
-export function canRevert(now: readonly Clip[], before: readonly Clip[], { position, from }: RevertOptions) {
+export function canRevert(now: readonly Clip[], before: readonly Clip[], options: RevertOptions) {
+    const { position, from, resumed } = options
     const keys = (clips: readonly Clip[], until: number) =>
         clips.filter((clip) => clip.start < until - EPSILON).map(clipKey)
     const current = new Set(now.map(clipKey))
     const restored = new Set(before.map(clipKey))
 
+    const kept = before.filter(({ id }) => id !== resumed)
+
     return (
-        keys(now, position).every((item) => restored.has(item)) && keys(before, from).every((item) => current.has(item))
+        keys(now, position).every((item) => restored.has(item)) && keys(kept, from).every((item) => current.has(item))
     )
+}
+
+/** Начало первого места, которое в двух списках дня разное. */
+export function firstChange(
+    now: Pick<HistoryStep, 'clips' | 'fillers'>,
+    before: Pick<HistoryStep, 'clips' | 'fillers'>,
+) {
+    const items = ({ clips, fillers }: typeof now) =>
+        new Map([
+            ...clips.map((clip) => [clipKey(clip), clip.start] as const),
+            ...fillers.map(({ start, end: until, source }) => [JSON.stringify([start, until, source]), start] as const),
+        ])
+    const [a, b] = [items(now), items(before)]
+    const only = (one: typeof a, other: typeof a) => [...one].flatMap(([key, start]) => (other.has(key) ? [] : [start]))
+
+    return Math.min(...only(a, b), ...only(b, a), DAY_SECONDS)
 }
 
 /**
@@ -425,6 +496,41 @@ function isFiller(source: string, filler: string, root: string) {
     return filler !== '' && isInside(source, relativeSource(filler, root))
 }
 
+/** Отрезки завтрашнего дня. `null` — он ещё не загружен. */
+export interface AirDays {
+    next?: readonly Segment[] | null
+}
+
+/** Заставка с другим файлом — это уже смена в эфире. */
+export const isSameFiller = (one: Segment | undefined, other: Segment | undefined) =>
+    one?.kind === 'filler' && other?.kind === 'filler' && one.source === other.source
+
+/**
+ * Отрезок расписания до смены в эфире: заставка через полночь продолжается. Секунды от начала сегодняшнего дня, завтра —
+ * больше `length`. `end: null` — когда смена, неизвестно.
+ */
+export function airInterval(
+    today: readonly Segment[],
+    position: number,
+    { next = null }: AirDays,
+    length = DAY_SECONDS,
+): { start: number; end: number | null } | null {
+    const index = segmentIndexAt(today, position)
+    const slot = today[index]
+    if (!slot) return null
+    const { start } = slot
+    let until: number | null = Math.min(end(slot), today[index + 1]?.start ?? length)
+
+    if (slot.kind !== 'filler') return { start, end: until }
+    if (until >= length - EPSILON) {
+        const first = next?.[0]
+
+        if (!first) until = null
+        else if (isSameFiller(first, slot)) until = end(first) < length - EPSILON ? length + end(first) : null
+    }
+    return { start, end: until }
+}
+
 export interface OnAirContext {
     clips: readonly Clip[]
     fillers?: readonly GapFiller[]
@@ -433,6 +539,9 @@ export interface OnAirContext {
     filler: string
     root: string
     length?: number
+    days?: AirDays
+    /** С какого места в эфире то, что идёт сейчас, вчера — с минусом. `null` — смену не видели. */
+    since: number | null
 }
 
 /**
@@ -440,7 +549,7 @@ export interface OnAirContext {
  * после её повтора. Из расписания берутся начало и длина слота, которых в статусе нет.
  */
 export function onAirNow(status: OnAirStatus, context: OnAirContext): OnAir {
-    const { clips, fillers, position, filler, root, length = DAY_SECONDS } = context
+    const { clips, fillers, position, filler, root, length = DAY_SECONDS, days = {}, since } = context
     const list = segments(clips, length, fillers)
     const slot = list[segmentIndexAt(list, position)]
     const source = relativeSource(status.media.source, root)
@@ -450,13 +559,42 @@ export function onAirNow(status: OnAirStatus, context: OnAirContext): OnAir {
 
         return { kind: 'live', name, source: '', start: position, duration: 0, elapsed: 0, remaining: null }
     }
+    /** Время считаем до смены в эфире, а не по длине файла. Без конца длина нулевая. */
+    const timing = (place: number) => {
+        const { start = place, end: until = null } = airInterval(list, place, days, length) ?? {}
+
+        return {
+            start,
+            duration: until === null ? 0 : until - start,
+            elapsed: position - start,
+            remaining: until === null ? null : until - position,
+        }
+    }
+
+    /**
+     * Заставка могла начаться посреди своего места в расписании: ролик убрали из эфира. Поэтому её начало — то, что видел
+     * пульт, а не расписание. Не видел — начало берётся из расписания, а у заставки со вчера его нет.
+     */
+    const fillerTiming = () => {
+        const planned = timing(position)
+        if (since === null)
+            return planned.start > 0 ? planned : { ...planned, start: position, duration: 0, elapsed: 0 }
+        const start = planned.start > 0 ? Math.max(planned.start, since) : since
+        const { remaining } = planned
+
+        return {
+            start,
+            duration: remaining === null ? 0 : position + remaining - start,
+            elapsed: position - start,
+            remaining,
+        }
+    }
+
     // Тот же файл может стоять и роликом, и заставкой перед ним.
     if (slot?.source && slot.source === source && (slot.kind === 'filler') === isFillerItem(status.media)) {
-        const elapsed = position - slot.start
-
         const name = slot.kind === 'filler' ? fillerTitle(slot) : slot.name
 
-        return { ...slot, name, elapsed, remaining: slot.duration - elapsed }
+        return { ...slot, name, ...(slot.kind === 'filler' ? fillerTiming() : timing(position)) }
     }
 
     const elapsed = Math.max(0, status.elapsed < -1 ? status.elapsed + DAY_SECONDS : status.elapsed)
@@ -468,24 +606,21 @@ export function onAirNow(status: OnAirStatus, context: OnAirContext): OnAir {
 
     // Бронь прямого эфира, к которой никто не подключился, — тоже заставка.
     if (slot && fillerOnAir && (slot.kind === 'filler' || isReservation(slot))) {
-        const { start, duration: slotDuration } = slot
-        const played = position - start
+        return { kind: 'filler', name: fillerName, source, ...fillerTiming() }
+    }
+    if (fillerOnAir) {
+        // Ролик по расписанию уже должен идти, но сервер доигрывает заставку: сколько ещё, он не сообщает.
+        const start = since ?? position
 
         return {
             kind: 'filler',
             name: fillerName,
             source,
             start,
-            duration: slotDuration,
-            elapsed: played,
-            remaining: slotDuration - played,
+            duration: 0,
+            elapsed: position - start,
+            remaining: null,
         }
-    }
-    if (fillerOnAir) {
-        // Ролик по расписанию уже должен идти, но сервер доигрывает заставку: сколько ещё, он не сообщает.
-        const start = position - elapsed
-
-        return { kind: 'filler', name: fillerName, source, start, duration, elapsed, remaining: null }
     }
     return {
         kind: isLive(source) ? 'live' : 'clip',

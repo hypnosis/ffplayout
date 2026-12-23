@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createClip, segments } from '../schedule.ts'
-import { inRange, scaleToSlider, sliderToScale, ticks, toBlocks } from '../timeline.ts'
+import {
+    daysInView,
+    inRange,
+    markerTime,
+    pointToX,
+    type Ribbon,
+    scaleToSlider,
+    shiftPoint,
+    sliderToScale,
+    ticks,
+    toBlocks,
+    xToPoint,
+} from '../timeline.ts'
 
 const HOUR = 3600
 const clip = (start: number, duration: number) =>
@@ -66,4 +78,65 @@ test('ticks stand on round clock time and get denser with zoom', () => {
 test('the zoom slider converts there and back', () => {
     assert.equal(Math.round(sliderToScale(scaleToSlider(88))), 88)
     assert.deepEqual([sliderToScale(0), sliderToScale(100)], [40, 7200])
+})
+
+const ribbon: Ribbon = { first: '2026-12-30', count: 4, dayLength: 20 * HOUR, pixels: 0.05 }
+
+test('a place on the ribbon converts to pixels and back across a month and a year', () => {
+    const point = { date: '2027-01-01', seconds: 3 * HOUR }
+
+    assert.equal(pointToX(point, ribbon), (2 * 20 + 3) * HOUR * 0.05)
+    assert.deepEqual(xToPoint(pointToX(point, ribbon), ribbon), point)
+    assert.equal(pointToX({ date: '2026-12-29', seconds: 0 }, ribbon), -20 * HOUR * 0.05)
+})
+
+test('the day border belongs to the next day, and the ribbon has ends', () => {
+    const width = 20 * HOUR * 0.05
+
+    assert.deepEqual(xToPoint(width, ribbon), { date: '2026-12-31', seconds: 0 })
+    assert.equal(xToPoint(width - 1, ribbon).date, '2026-12-30')
+    assert.deepEqual(xToPoint(-50, ribbon), { date: '2026-12-30', seconds: 0 })
+    assert.deepEqual(xToPoint(99 * width, ribbon), { date: '2027-01-02', seconds: 20 * HOUR })
+})
+
+test('zoom keeps the day and the second under the same place', () => {
+    const point = { date: '2026-12-31', seconds: HOUR }
+
+    for (const pixels of [0.01, 0.0244, 2]) {
+        const back = xToPoint(pointToX(point, { ...ribbon, pixels }), { ...ribbon, pixels })
+
+        assert.equal(back.date, point.date)
+        assert.ok(Math.abs(back.seconds - HOUR) < 0.001)
+    }
+})
+
+test('only the days on screen are taken, with neighbours on request', () => {
+    const width = 20 * HOUR * 0.05
+
+    assert.deepEqual(daysInView(width + 5, width + 50, ribbon), ['2026-12-31'])
+    assert.deepEqual(daysInView(width - 5, width + 5, ribbon), ['2026-12-30', '2026-12-31'])
+    assert.deepEqual(daysInView(5, 50, ribbon, 1), ['2026-12-30', '2026-12-31'])
+    assert.deepEqual(daysInView(0, 50, { ...ribbon, count: 0 }, 1), [])
+})
+
+test('the marker takes even time on a small scale and a second on a large one', () => {
+    const at = (wanted: number, pixels: number) => markerTime(wanted, [], pixels, 24 * HOUR)
+
+    assert.equal(at(HOUR + 44, 0.0244), HOUR + 60)
+    assert.equal(at(HOUR + 44.4, 2), HOUR + 44)
+    assert.equal(at(24 * HOUR - 1, 0.0244), 24 * HOUR - 60)
+})
+
+test('the marker sticks to the edge of a clip next to it', () => {
+    const day = [createClip({ source: 'a.mp4', name: 'a', duration: 95, kind: 'clip' }, HOUR)]
+
+    assert.equal(markerTime(HOUR + 100, day, 1, 24 * HOUR), HOUR + 95)
+    assert.equal(markerTime(HOUR + 50, day, 1, 24 * HOUR), HOUR + 50)
+})
+
+test('the marker steps over midnight', () => {
+    const point = { date: '2026-12-31', seconds: 19 * HOUR + 3570 }
+
+    assert.deepEqual(shiftPoint(point, 60, 20 * HOUR), { date: '2027-01-01', seconds: 30 })
+    assert.deepEqual(shiftPoint({ date: '2027-01-01', seconds: 30 }, -60, 20 * HOUR), point)
 })

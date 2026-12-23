@@ -1,6 +1,7 @@
 use std::{
     env,
     net::SocketAddr,
+    path::Path,
     sync::{Arc, LazyLock, atomic::AtomicBool},
 };
 
@@ -25,8 +26,9 @@ use ffplayout::{
     ARGS,
     api::file_access::FileAccessState,
     api::{self, state::AppState},
-    db::{db_drop, db_pool, handles, init_globales},
+    db::{DB_PATH, db_drop, db_pool, handles, init_globales},
     extract,
+    file::strip::FrameStrips,
     middleware::{client_ip::client_ip, governor::rate_limit},
     player::{
         controller::{ChannelController, ChannelManager},
@@ -203,11 +205,18 @@ async fn async_main() -> Result<(), ProcessError> {
     let system = SystemStat::new();
     let shutdown = CancellationToken::new();
 
+    let data_folder = DB_PATH
+        .as_deref()
+        .ok()
+        .and_then(Path::parent)
+        .unwrap_or(Path::new(""));
+
     let app_state = AppState {
         auth_state: Arc::new(SseAuthState::default()),
         broadcaster: Broadcaster::create(system.clone()),
         controller: Arc::new(RwLock::new(ChannelController::new())),
         file_access: Arc::new(FileAccessState::default()),
+        frame_strips: Arc::new(FrameStrips::new(data_folder)),
         mail_queues: Arc::new(Mutex::new(vec![])),
         pool: pool.clone(),
         shutdown: shutdown.clone(),

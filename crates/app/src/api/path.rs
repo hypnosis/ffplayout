@@ -74,6 +74,11 @@ pub fn server_routes() -> Router<AppState> {
                 )
                 .route("/file/{id}/import", put(import_playlist))
                 .route("/file/{id}/access-token", post(create_file_access_token))
+                .route("/file/{id}/strip/{*filename}", get(get_strip))
+                .route(
+                    "/file/{id}/strip-picture/{*filename}",
+                    get(get_strip_picture),
+                )
                 .route("/log/{id}", get(get_log))
                 .route("/playlist/{id}", get(get_playlist))
                 .route("/playlist/{id}", post(save_playlist))

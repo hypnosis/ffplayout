@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+    afterRemoval,
+    airInterval,
     canRevert,
     clipsToProgram,
     createClip,
     earliestStart,
     findSlot,
+    firstChange,
     forgetInHistory,
     gapsOf,
     isInside,
@@ -17,6 +20,8 @@ import {
     renameSources,
     resizeLive,
     segments,
+    slotAfter,
+    whyMoved,
     snapEdge,
     snapStart,
     trimClip,
@@ -234,7 +239,7 @@ const status = (source: string, elapsed: number, patch: Partial<OnAirStatus> = {
     media: { source, in: 0, out: 30, duration: 30 },
     ...patch,
 })
-const context = { clips: [clip('a', HOUR)], filler: 'filler/ny.mp4', root: '/data/media' }
+const context = { clips: [clip('a', HOUR)], filler: 'filler/ny.mp4', root: '/data/media', since: 0 }
 
 test('remaining time of the filler runs to the next clip, not to the end of its loop', () => {
     const now = onAirNow(status('/data/media/filler/ny.mp4', 12), { ...context, position: HOUR - 100 })
@@ -386,4 +391,155 @@ test('undo tells apart the same slot with another part of the file', () => {
     assert.equal(canRevert([second], [first], { position: 0, from: 0 }), true)
     assert.equal(canRevert([second], [first], { position: HOUR + 10, from: 2 * HOUR }), false)
     assert.equal(forgetInHistory([step], 'x.mp4', () => ({ clips: [second], fillers: [] })).length, 1)
+})
+
+test('the first changed place is found for clips and fillers', () => {
+    const [a, b] = [clip('a', HOUR, 600), clip('b', 5 * HOUR, 600)]
+    const filler = { start: 0, end: HOUR, source: 'f.mp4', name: 'f', loop: 30, raw: {} }
+
+    assert.equal(firstChange({ clips: [a, b], fillers: [] }, { clips: [a], fillers: [] }), 5 * HOUR)
+    assert.equal(
+        firstChange({ clips: [a, { ...b, start: 4 * HOUR }], fillers: [] }, { clips: [a, b], fillers: [] }),
+        4 * HOUR,
+    )
+    assert.equal(firstChange({ clips: [a], fillers: [filler] }, { clips: [a], fillers: [] }), 0)
+})
+
+test('plus puts a clip on the marker, or on the first free place after it', () => {
+    const day = [clip('b', 3 * HOUR), clip('a', HOUR)]
+    const from = (seconds: number) => ({ from: seconds })
+
+    assert.equal(slotAfter(2 * HOUR, HOUR, day, from(0)), 2 * HOUR)
+    assert.equal(slotAfter(2 * HOUR + 60, HOUR, day, from(0)), 4 * HOUR)
+    // Перед занятым местом свободно, но ставим только после маркера.
+    assert.equal(slotAfter(1.5 * HOUR, 600, day, from(0)), 2 * HOUR)
+    assert.equal(slotAfter(HOUR, 600, day, from(2 * HOUR + 300)), 2 * HOUR + 300)
+    assert.equal(slotAfter(23.5 * HOUR, HOUR, day, from(0)), null)
+    assert.equal(slotAfter(0, 600, day, from(24 * HOUR)), null)
+    assert.equal(slotAfter(4 * HOUR, HOUR, day, { from: 0, length: 5 * HOUR }), 4 * HOUR)
+})
+
+const wholeDay = segments([])
+const ownFiller = { start: 0, end: 10 * HOUR, source: 'own.mp4', name: 'own', loop: 30, raw: {} }
+
+test('a filler on air is counted across midnight', () => {
+    const today = segments([clip('a', HOUR), clip('b', 20 * HOUR)])
+    const tomorrow = segments([clip('c', 10 * HOUR)])
+
+    assert.deepEqual(airInterval(today, 22 * HOUR, { next: tomorrow }), { start: 21 * HOUR, end: 34 * HOUR })
+
+    const now = onAirNow(status('/data/media/filler/ny.mp4', 12), {
+        ...context,
+        clips: [clip('b', 20 * HOUR)],
+        position: 22 * HOUR,
+        days: { next: tomorrow },
+    })
+
+    assert.deepEqual(
+        [now.start, now.duration, now.elapsed, now.remaining],
+        [21, 13, 1, 12].map((n) => n * HOUR),
+    )
+})
+
+test('a filler seen since yesterday keeps its real start', () => {
+    const now = onAirNow(status('/data/media/filler/ny.mp4', 12), { ...context, position: 60, since: -HOUR })
+
+    assert.deepEqual([now.start, now.elapsed, now.duration, now.remaining], [-HOUR, HOUR + 60, 2 * HOUR, HOUR - 60])
+})
+
+test('a filler that replaced a removed clip is counted from that moment, not from its place in the schedule', () => {
+    const air = { ...context, clips: [clip('c', 6 * HOUR)], position: 3 * HOUR + 601 }
+    const now = onAirNow(status('/data/media/filler/ny.mp4', 3 * HOUR), { ...air, since: 3 * HOUR + 600 })
+
+    assert.deepEqual([now.elapsed, now.duration, now.remaining], [1, 3 * HOUR - 600, 3 * HOUR - 601])
+
+    // Смену никто не видел: остаток известен, а сколько прошло — нет.
+    const unseen = onAirNow(status('/data/media/filler/ny.mp4', 3 * HOUR), { ...air, since: null })
+    assert.deepEqual([unseen.elapsed, unseen.duration, unseen.remaining], [0, 0, 3 * HOUR - 601])
+})
+
+test('a filler after a clip is counted from the schedule when nobody saw it start', () => {
+    const now = onAirNow(status('/data/media/filler/ny.mp4', 12), {
+        ...context,
+        clips: [clip('a', HOUR), clip('b', 5 * HOUR)],
+        position: 3 * HOUR,
+        since: null,
+    })
+
+    assert.deepEqual(
+        [now.start, now.duration, now.elapsed, now.remaining],
+        [2, 3, 1, 2].map((n) => n * HOUR),
+    )
+})
+
+test('another filler file at midnight is a change on air', () => {
+    const today = segments([clip('a', 20 * HOUR)])
+    const other = segments([clip('c', 10 * HOUR)], undefined, [ownFiller])
+
+    assert.deepEqual(airInterval(today, 22 * HOUR, { next: other }), { start: 21 * HOUR, end: 24 * HOUR })
+})
+
+test('the end is unknown when nothing is planned or tomorrow is not loaded', () => {
+    const played = [clip('a', HOUR)]
+
+    for (const next of [null, wholeDay]) {
+        const now = onAirNow(status('/data/media/filler/ny.mp4', 12), {
+            ...context,
+            clips: played,
+            position: 3 * HOUR,
+            days: { next },
+        })
+
+        assert.deepEqual([now.elapsed, now.duration, now.remaining], [HOUR, 0, null])
+    }
+})
+
+test('a trimmed clip and a clip that runs into the next one are timed by their place on air', () => {
+    const cut = { ...clip('a', HOUR), in: 600, out: 1200, duration: 600 }
+    const long = clip('b', 2 * HOUR)
+    const next = clip('c', 2.5 * HOUR)
+    const media = { source: '/data/media/a.mp4', in: 600, out: 1200, duration: HOUR }
+    const now = onAirNow(status('', 60, { media }), { ...context, clips: [cut], position: HOUR + 60 })
+
+    assert.deepEqual([now.duration, now.elapsed, now.remaining], [600, 60, 540])
+    assert.deepEqual(airInterval([long, next], 2 * HOUR + 60, {}), { start: 2 * HOUR, end: 2.5 * HOUR })
+})
+
+test('a clip removed from air gives way to the filler up to the next clip', () => {
+    const [before, aired, next] = [clip('a', HOUR), clip('b', 3 * HOUR), clip('c', 6 * HOUR)]
+    const day = { clips: [before, aired, next], fillers: [] }
+    const position = 3 * HOUR + 600
+    const after = afterRemoval(day, aired.id, { position })
+
+    assert.deepEqual([after.segment?.kind, after.segment?.start, after.end], ['filler', 2 * HOUR, 6 * HOUR])
+    const now = onAirNow(status('/data/media/filler/ny.mp4', 1), { ...context, clips: [before, next], position })
+
+    // Экран и вопрос «Вы уверены?» называют одно и то же время.
+    assert.equal(position + now.remaining!, after.end)
+
+    const late = afterRemoval({ clips: [before, aired], fillers: [] }, aired.id, {
+        position,
+        days: { next: segments([clip('d', HOUR)]) },
+    })
+    assert.equal(late.end, 25 * HOUR)
+    assert.equal(afterRemoval({ clips: [aired], fillers: [] }, aired.id, { position }).end, null)
+})
+
+test('a clip removed from air can come back while its time is running', () => {
+    const [aired, next] = [clip('b', 3 * HOUR), clip('c', 6 * HOUR)]
+    const edge = { position: 3 * HOUR + 600, from: 3 * HOUR + 660 }
+
+    assert.equal(canRevert([next], [aired, next], edge), false)
+    assert.equal(canRevert([next], [aired, next], { ...edge, resumed: aired.id }), true)
+})
+
+test('plus says why the clip does not land on the marker', () => {
+    const day = [clip('a', HOUR)]
+    const now = { position: 600 }
+
+    assert.equal(whyMoved(300, 60, day, now), 'Это время прошло')
+    assert.equal(whyMoved(660, 60, day, now), 'Слишком скоро')
+    assert.equal(whyMoved(HOUR + 60, 60, day, now), 'Занято')
+    // До занятого места ролик не помещается.
+    assert.equal(whyMoved(HOUR - 30, 60, day, now), 'Занято')
 })

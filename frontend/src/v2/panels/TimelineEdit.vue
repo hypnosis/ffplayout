@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { useConfig } from '@/stores/config'
 import { parseTimer, timer } from '../format'
+import PultIcon from '../PultIcon.vue'
 import { type ClipEdge, DAY_SECONDS, isReservation } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
 import { useSchedule } from '../stores/schedule'
@@ -24,7 +25,9 @@ const typedEdge = ref<Record<ClipEdge, string | null>>({ start: null, end: null 
 /** Куда встал ролик, когда набранное время было занято. Пояснение живёт до следующей правки. */
 const movedTo = ref<number | null>(null)
 
-const disabled = computed(() => !schedule.canEdit || schedule.isLocked(props.clip))
+const disabled = computed(() => !schedule.canEdit || schedule.isLocked(props.clip, date))
+const removeHint = computed(() => schedule.removeHint(props.clip, date))
+const lockReason = computed(() => schedule.lockReason(props.clip, date))
 const time = computed(() => schedule.timeText(props.clip.start))
 const minutes = computed(() => String(Math.round(props.clip.duration / 60)))
 
@@ -150,9 +153,19 @@ onBeforeUnmount(apply)
             />
             мин
         </label>
-        <button type="button" class="pbtn" :disabled="disabled" :title="schedule.editHint" @click="schedule.remove(id)">
-            Убрать
-        </button>
+        <span class="del">
+            <button
+                type="button"
+                class="ic"
+                aria-label="Убрать ролик"
+                :title="removeHint ?? 'Убрать ролик'"
+                :disabled="removeHint !== undefined"
+                @click="schedule.remove(id)"
+            >
+                <PultIcon name="trash" />
+            </button>
+            <span v-if="lockReason">{{ lockReason }}</span>
+        </span>
     </div>
     <span v-if="movedTo !== null && typedTime === null" class="msg" role="status">
         Занято, поставлено на {{ schedule.timeText(movedTo) }}
@@ -183,8 +196,18 @@ onBeforeUnmount(apply)
             width: 78px;
         }
         label,
-        .pbtn {
+        .del {
             flex: none;
+        }
+        .del {
+            display: flex;
+            gap: 6px;
+            align-items: center;
+            color: var(--muted);
+            font-size: 14px;
+        }
+        .del .ic {
+            color: var(--ink);
         }
     }
     .edit + .msg a {
@@ -231,8 +254,7 @@ onBeforeUnmount(apply)
                 flex: 1 0 40%;
             }
         }
-        .edit input,
-        .edit .pbtn {
+        .edit input {
             min-height: 40px;
         }
         .edit label {

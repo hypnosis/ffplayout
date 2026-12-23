@@ -516,3 +516,90 @@ async fn file_and_public_routes_reject_encoded_traversal_and_external_symlinks()
         }
     }
 }
+
+#[tokio::test]
+#[serial]
+async fn frame_strips_are_protected_like_the_files_they_show() {
+    let fixture = security_fixture().await;
+    let storage = fixture.root.join("storage");
+
+    for name in ["video.mp4", "other.mp4", "upload.mp4.uploading"] {
+        tokio::fs::write(storage.join(name), b"not a video")
+            .await
+            .unwrap();
+    }
+
+    let token = access_token(&fixture.state, 1).await;
+    let get = async |uri: String, token: Option<&str>| {
+        let mut request = Request::builder().uri(uri);
+
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+
+        (status, String::from_utf8_lossy(&body).into_owned())
+    };
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/file/1/access-token",
+            Some(&token),
+            json!({"filename":"video.mp4"}),
+        ))
+        .await
+        .unwrap();
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let access = value["access"].as_str().unwrap();
+
+    for (route, query) in [("strip", "?"), ("strip-picture", "?version=1-1&")] {
+        let uri = |id: i32, file: &str| format!("/api/file/{id}/{route}/{file}{query}");
+        let with_access =
+            |id: i32, file: &str| get(format!("{}access={access}", uri(id, file)), None);
+
+        for (response, expected) in [
+            (get(uri(1, "video.mp4"), None).await, 401),
+            (get(uri(2, "video.mp4"), Some(&token)).await, 403),
+            (get(uri(1, "..%2Fsecret.mp4"), Some(&token)).await, 403),
+            (get(uri(1, "missing.mp4"), Some(&token)).await, 404),
+            (with_access(1, "other.mp4").await, 403),
+            (with_access(2, "video.mp4").await, 403),
+        ] {
+            assert_eq!(response.0.as_u16(), expected, "{route}: {}", response.1);
+        }
+    }
+
+    let uploading = "/api/file/1/strip/upload.mp4.uploading".to_string();
+    let strip = format!("/api/file/1/strip/video.mp4?access={access}");
+
+    assert_eq!(get(uploading, Some(&token)).await.0, StatusCode::NOT_FOUND);
+
+    let (status, body) = get(strip.clone(), None).await;
+
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body, r#"{"state":"pending"}"#);
+
+    for _ in 0..100 {
+        if get(strip.clone(), None).await.0 != StatusCode::ACCEPTED {
+            break;
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let (status, body) = get(strip, None).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, r#"{"state":"failed"}"#);
+}

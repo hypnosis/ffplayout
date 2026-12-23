@@ -9,6 +9,7 @@ async fn test_login() {
         broadcaster: Broadcaster::create(manager.system.clone()),
         controller: Arc::new(RwLock::new(ChannelController::new())),
         file_access: Arc::new(FileAccessState::default()),
+        frame_strips: Arc::new(FrameStrips::new(&std::env::temp_dir())),
         mail_queues: Arc::new(Mutex::new(vec![])),
         pool: pool.clone(),
         shutdown: CancellationToken::new(),

@@ -6,16 +6,19 @@ import PultIcon from '../PultIcon.vue'
 import { useBroadcast } from '../stores/broadcast'
 import { usePultUi } from '../stores/ui'
 import { TEXTS } from '../texts'
+import type { OnAir } from '../types'
 import { MAX_VOLUME_PERCENT, snapVolume } from '../volume'
 import { askRestart } from './askRestart'
 import PreviewVideo from './PreviewVideo.vue'
 
 /** Тише этого уровня индикатор пустой. */
 const SILENCE_DB = -60
+/** Время ролика идёт плавно, пока шаг не больше стольких секунд. Больше — это скачок. */
+const SMOOTH_STEP_S = 2
 
 const broadcast = useBroadcast()
 const ui = usePultUi()
-const preview = ref<'loading' | 'playing' | 'error'>('loading')
+const preview = ref<'loading' | 'playing' | 'waiting' | 'error'>('loading')
 const muted = ref(true)
 
 const showsVideo = computed(() => broadcast.running === true && broadcast.previewUrl !== '')
@@ -26,6 +29,7 @@ const message = computed(() => {
     if (preview.value === 'error') return 'Превью недоступно'
     return preview.value === 'loading' ? 'Загрузка…' : ''
 })
+const live = computed(() => broadcast.online && showsVideo.value && preview.value === 'playing')
 const status = computed(() => {
     if (!broadcast.online) {
         return broadcast.lastMessageAt === null ? { text: 'Подключение…', dot: 'conn' } : { text: 'Нет связи', dot: '' }
@@ -33,16 +37,26 @@ const status = computed(() => {
     return broadcast.running ? { text: TEXTS.onAir, dot: 'live' } : { text: 'Остановлен', dot: '' }
 })
 
+/** Без связи время эфира стоит на последнем известном месте. */
+const current = computed<OnAir | null>((last) =>
+    broadcast.online || !broadcast.running ? broadcast.current : (last ?? broadcast.current),
+)
 const remaining = computed(() => {
-    const seconds = broadcast.current?.remaining
+    const seconds = current.value?.remaining
 
-    return typeof seconds === 'number' ? timer(seconds) : '—'
+    return typeof seconds === 'number' ? timer(seconds) : ''
 })
-const clock = computed(() => (broadcast.clockSeconds === null ? '—' : clockText(broadcast.clockSeconds)))
-/** У прямого эфира поверх расписания длины нет: ни полосы, ни времени. */
-const length = computed(() => broadcast.current?.duration ?? 0)
-const elapsed = computed(() => Math.min(length.value, Math.max(0, broadcast.current?.elapsed ?? 0)))
+const clock = computed(() => (broadcast.clockSeconds === null ? '' : clockText(broadcast.clockSeconds)))
+/** Время до следующей смены в эфире. Ноль — когда она будет, неизвестно, и полосы нет. */
+const length = computed(() => current.value?.duration ?? 0)
+const elapsed = computed(() => Math.min(length.value || Infinity, Math.max(0, current.value?.elapsed ?? 0)))
+const timing = computed(() => {
+    if (length.value) return `${timer(elapsed.value)} / ${timer(length.value)}`
+    return elapsed.value ? `Идёт ${timer(elapsed.value)}` : ''
+})
 const progress = computed(() => (length.value > 0 ? (elapsed.value / length.value) * 100 : 0))
+/** Новый ключ создаёт полосу заново: на другом ролике и при скачке времени она встаёт на место сразу. */
+const barKey = ref(0)
 
 const level = computed(() => {
     const peak = broadcast.online ? (broadcast.audio?.peak_db ?? SILENCE_DB) : SILENCE_DB
@@ -76,6 +90,9 @@ function changeVolume(event: Event) {
     broadcast.setVolume(percent / 100)
 }
 
+watch([() => current.value?.source, progress, elapsed], ([source, now, played], [lastSource, before, playedBefore]) => {
+    if (source !== lastSource || now < before || played - playedBefore > SMOOTH_STEP_S) barKey.value++
+})
 watch(showsVideo, () => {
     preview.value = 'loading'
     muted.value = true
@@ -86,9 +103,10 @@ watch(showsVideo, () => {
         <div class="scr">
             <div class="pic">
                 <PreviewVideo v-if="showsVideo" v-model:state="preview" :src="broadcast.previewUrl" :muted="muted" />
+                <div v-if="live" class="onair"><i />LIVE</div>
                 <span v-if="message" :class="{ veil: showsVideo }">{{ message }}</span>
                 <button
-                    v-if="showsVideo && preview === 'playing'"
+                    v-if="showsVideo && (preview === 'playing' || preview === 'waiting')"
                     type="button"
                     class="mute"
                     :aria-pressed="!muted"
@@ -101,17 +119,18 @@ watch(showsVideo, () => {
             </div>
             <div
                 class="pg"
+                :class="{ blank: !length }"
                 role="progressbar"
-                aria-label="Прошло от длительности ролика"
+                aria-label="Прошло до следующей смены в эфире"
                 aria-valuemin="0"
                 aria-valuemax="100"
                 :aria-valuenow="Math.round(progress)"
             >
-                <i v-if="length" :style="{ width: `${progress}%` }" />
+                <i v-if="length" :key="barKey" :style="{ width: `${progress}%` }" />
             </div>
             <div class="cap">
-                <b :title="broadcast.current?.name">{{ broadcast.current?.name }}</b>
-                <span v-if="length" class="num">{{ timer(elapsed) }} / {{ timer(length) }}</span>
+                <b :title="current?.name">{{ current?.name }}</b>
+                <span v-if="timing" class="num">{{ timing }}</span>
             </div>
             <p v-if="broadcast.airFiller" class="pend">
                 Заставка сменится на «{{ broadcast.fillerName }}» после перезапуска эфира.
@@ -129,11 +148,11 @@ watch(showsVideo, () => {
         <div class="info">
             <div class="st"><i class="dot" :class="status.dot" />{{ status.text }}</div>
             <dl>
-                <div>
+                <div v-if="remaining">
                     <dt>Осталось</dt>
                     <dd class="num">{{ remaining }}</dd>
                 </div>
-                <div>
+                <div v-if="clock">
                     <dt>Время сервера</dt>
                     <dd class="num">{{ clock }}</dd>
                 </div>
@@ -175,6 +194,10 @@ watch(showsVideo, () => {
     </section>
 </template>
 <style>
+/* Без длины полосы не видно, но место она держит: экран под ней не прыгает. */
+.pult .pg.blank {
+    visibility: hidden;
+}
 /* Имя пустеет, когда эфир остановлен: строка держит место. */
 .pult .cap {
     min-height: 1.45em;

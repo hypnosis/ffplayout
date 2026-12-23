@@ -4,10 +4,12 @@ import { hlsPreviewUrl } from '@/composables/hlsPreviewUrl'
 import { broadcastPosition } from '@/composables/livePlaylistSchedule'
 import { useAuth } from '@/stores/auth'
 import { useConfig } from '@/stores/config'
+import { type AirTrace, traceAir } from '../airTrace'
 import * as api from '../api'
 import { createServerClock } from '../clock'
 import { fillerOnAir, isFrom } from '../filler'
-import { DAY_SECONDS, displayName, neighboursAt, onAirNow, relativeSource, segments } from '../schedule'
+import { shiftDay } from '../format'
+import { DAY_SECONDS, displayName, type AirDays, neighboursAt, onAirNow, relativeSource, segments } from '../schedule'
 import type { AudioLevel, BroadcastStatus, OnAir, SystemStats } from '../types'
 import { useSchedule } from './schedule'
 import { usePultUi } from './ui'
@@ -36,11 +38,23 @@ let openedAt = 0
 let volumeTimer: ReturnType<typeof setTimeout> | undefined
 let volumeHeldUntil = 0
 let checkingFiller = false
+/** Когда последний раз сверяли, что в эфире. */
+let tracedAt = 0
 
 /** Сервер не сообщает, с какой заставкой запущен эфир, поэтому прежнюю помнит браузер. */
 const airFillerKey = (channel: number) => `pult-air-filler-${channel}`
+/** Момент последней смены в эфире: после перезагрузки страницы его больше взять неоткуда. */
+const traceKey = (channel: number) => `pult-air-trace-${channel}`
 /** Громкость до выключения звука, сервер её не хранит. */
 const loudKey = (channel: number) => `pult-volume-${channel}`
+
+function readTrace(channel: number): AirTrace | null {
+    try {
+        return JSON.parse(localStorage.getItem(traceKey(channel)) ?? 'null')
+    } catch {
+        return null
+    }
+}
 
 export const useBroadcast = defineStore('pult-broadcast', {
     state: () => ({
@@ -57,6 +71,7 @@ export const useBroadcast = defineStore('pult-broadcast', {
         volume: null as number | null,
         /** Прежняя заставка, с которой эфир идёт до перезапуска. Пусто — в эфире та же, что в настройках. */
         airFiller: '',
+        airTrace: null as AirTrace | null,
         /** Открыт выбор заставки. `needed` — без неё не запускается эфир. */
         fillerPicker: null as null | 'settings' | 'needed',
     }),
@@ -140,7 +155,25 @@ export const useBroadcast = defineStore('pult-broadcast', {
                 filler: this.airFiller || this.fillerSource,
                 root: this.storageRoot,
                 length: this.dayLength,
+                days: this.airDays,
+                since: this.airSince,
             })
+        },
+        /** Завтрашний день: заставка в эфире может тянуться через полночь. */
+        airDays(): AirDays {
+            const schedule = useSchedule()
+            const { today } = this
+            if (!today) return {}
+            const tomorrow = shiftDay(today, 1)
+
+            return { next: schedule.days[tomorrow] ? schedule.segmentsOf(tomorrow) : null }
+        },
+        /** Место, с которого в эфире то, что идёт сейчас. Вчера — с минусом. */
+        airSince(): number | null {
+            const since = this.airTrace?.since ?? null
+            if (since === null || this.serverTime === null || this.position === null) return null
+
+            return this.position - Math.max(0, this.serverTime - since) / 1000
         },
         /** Можно ли переключить эфир на отрезок до и после текущего. */
         neighbours(): { back: boolean; next: boolean } {
@@ -165,6 +198,7 @@ export const useBroadcast = defineStore('pult-broadcast', {
             this.disconnect()
             this.channel = channel
             this.airFiller = localStorage.getItem(airFillerKey(channel)) ?? ''
+            this.airTrace = readTrace(channel)
             timers = [setInterval(() => this.tick(), TICK_MS), setInterval(() => void this.refreshSystem(), SYSTEM_MS)]
             void this.refreshSystem()
             void this.openStream()
@@ -181,6 +215,7 @@ export const useBroadcast = defineStore('pult-broadcast', {
             volumeTimer = undefined
             volumeHeldUntil = 0
             checkingFiller = false
+            tracedAt = 0
             clock.reset()
             this.$reset()
         },
@@ -205,11 +240,32 @@ export const useBroadcast = defineStore('pult-broadcast', {
             this.status = status
             this.online = true
             this.lastMessageAt = this.now = Date.now()
+            this.noticeChange(status)
             if (status.running && status.volume !== undefined && Date.now() > volumeHeldUntil)
                 this.volume = status.volume
             this.volume ??= useConfig().playout.audio?.volume ?? null
             if (!status.running) this.setAirFiller('')
             else void this.noticeFiller(status)
+        },
+
+        /** Запоминает, когда в эфире сменилось то, что идёт. */
+        noticeChange(status: BroadcastStatus) {
+            const { channel, serverTime } = this
+            if (channel === null || serverTime === null || useConfig().playoutConfigChannel !== channel) return
+            const trace = traceAir(this.airTrace, status, {
+                time: serverTime,
+                watched: this.now - tracedAt < SILENCE_MS,
+                fillerOf: (source) => {
+                    const path = relativeSource(source, this.storageRoot)
+
+                    return this.fillersInUse.find((filler) => isFrom(path, filler)) ?? path
+                },
+            })
+
+            tracedAt = this.now
+            if (trace === this.airTrace) return
+            this.airTrace = trace
+            localStorage.setItem(traceKey(channel), JSON.stringify(trace))
         },
 
         setAirFiller(path: string) {

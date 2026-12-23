@@ -1,3 +1,4 @@
+import { daysBetween, shiftDay } from './format.ts'
 import type { Clip, Segment } from './types.ts'
 
 /** Масштаб в пикселях на час. На самом крупном 30-секундный ролик шириной с палец. */
@@ -10,6 +11,66 @@ export const MIN_CLIP_WIDTH = 8
 const HOUR = 3600
 const MIN_TICK_WIDTH = 58
 const TICK_STEPS = [60, 300, 600, 1800, HOUR, 2 * HOUR]
+
+/** Лента: дни подряд, начиная с `first`, каждый длиной `dayLength` секунд. */
+export interface Ribbon {
+    first: string
+    count: number
+    dayLength: number
+    /** Пикселей в секунде. */
+    pixels: number
+}
+
+/** Место на ленте: эфирный день и секунды от его начала. */
+export interface RibbonPoint {
+    date: string
+    seconds: number
+}
+
+export function pointToX({ date, seconds }: RibbonPoint, { first, dayLength, pixels }: Ribbon) {
+    return (daysBetween(first, date) * dayLength + seconds) * pixels
+}
+
+/** За краями ленты — её первая и последняя точки. */
+export function xToPoint(x: number, { first, count, dayLength, pixels }: Ribbon): RibbonPoint {
+    const time = Math.max(0, x / pixels)
+    const index = Math.min(Math.floor(time / dayLength), Math.max(0, count - 1))
+
+    return { date: shiftDay(first, index), seconds: Math.min(time - index * dayLength, dayLength) }
+}
+
+/** Сдвигает место на `delta` секунд, через границу дня тоже. */
+export function shiftPoint({ date, seconds }: RibbonPoint, delta: number, dayLength: number): RibbonPoint {
+    const time = seconds + delta
+    const days = Math.floor(time / dayLength)
+
+    return { date: shiftDay(date, days), seconds: time - days * dayLength }
+}
+
+/** Маркер встаёт на самый мелкий из этих шагов, который различим на экране. */
+const MARKER_STEPS = [1, 10, 60, 300]
+const MARKER_SNAP = 5
+
+/** Место маркера под указателем: край ролика, если он рядом, иначе ровное время. */
+export function markerTime(wanted: number, clips: readonly Clip[], pixels: number, dayLength: number) {
+    const step = MARKER_STEPS.find((seconds) => seconds * pixels >= 1) ?? MARKER_STEPS.at(-1)!
+    const [edge] = clips
+        .flatMap(({ start, duration }) => [start, start + duration])
+        .filter((time) => Math.abs(time - wanted) * pixels <= MARKER_SNAP && time < dayLength)
+        .sort((a, b) => Math.abs(a - wanted) - Math.abs(b - wanted))
+
+    return edge ?? Math.min(dayLength - step, Math.max(0, Math.round(wanted / step) * step))
+}
+
+/** Дни, которые попадают в полосу от `from` до `to` пикселей, и ещё `extra` дней с каждой стороны. */
+export function daysInView(from: number, to: number, ribbon: Ribbon, extra = 0): string[] {
+    const { first, count, dayLength, pixels } = ribbon
+    const width = dayLength * pixels
+    const start = Math.max(0, Math.floor(from / width) - extra)
+    const end = Math.min(count, Math.ceil(to / width) + extra)
+
+    return Array.from({ length: Math.max(0, end - start) }, (_, index) => shiftDay(first, start + index))
+}
 
 export type BlockState = 'past' | 'now' | 'future'
 

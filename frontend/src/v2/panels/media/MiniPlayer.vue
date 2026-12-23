@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, useTemplateRef, watch } from 'vue'
+import { computed, onMounted, ref, useTemplateRef, watch } from 'vue'
 
 import { durationText } from '../../media'
 import PultIcon from '../../PultIcon.vue'
 import type { MediaFile } from '../../types'
 import { useFrame } from '../../useFrame'
+import { useStrip } from '../../useStrip'
+import StripFrame from './StripFrame.vue'
 import { clipMuted, useClipVideo } from './useClipVideo'
 
 const props = defineProps<{
@@ -12,12 +14,27 @@ const props = defineProps<{
     /** Откуда открыть. Новый объект — новый выбор, даже если место то же. */
     start: { seconds: number }
 }>()
-const emit = defineEmits<{ enlarge: [seconds: number, playing: boolean] }>()
+const emit = defineEmits<{
+    enlarge: [seconds: number, playing: boolean]
+    /** Плеер стоит на другом месте. */
+    moved: [seconds: number]
+}>()
 
 const video = useTemplateRef('video')
 const frame = useFrame(() => props.file.path)
-const { loading, error, playing, time, open, seek, toggle, pause } = useClipVideo(video, () => props.file.path)
-const position = computed(() => `${durationText(time.value)} / ${durationText(props.file.duration)}`)
+const strip = useStrip(
+    () => props.file.path,
+    () => true,
+)
+const { loading, buffering, settled, error, playing, time, open, seek, toggle, pause } = useClipVideo(
+    video,
+    () => props.file.path,
+)
+/** Место, куда тянут полосу. До отпускания ролик не перематывается. */
+const dragged = ref<number | null>(null)
+const place = computed(() => dragged.value ?? time.value)
+const waiting = computed(() => !error.value && (loading.value || buffering.value))
+const position = computed(() => `${durationText(place.value)} / ${durationText(props.file.duration)}`)
 
 function enlarge() {
     const wasPlaying = playing.value
@@ -26,7 +43,21 @@ function enlarge() {
     emit('enlarge', time.value, wasPlaying)
 }
 
+function drag(event: Event) {
+    const seconds = Number((event.target as HTMLInputElement).value)
+
+    if (strip.value) dragged.value = seconds
+    else seek(seconds)
+}
+function drop() {
+    if (dragged.value === null) return
+    seek(dragged.value)
+    dragged.value = null
+}
+
+watch(place, (seconds) => emit('moved', seconds))
 watch([() => props.file.path, () => props.start], ([path], [previous]) => {
+    dragged.value = null
     if (path !== previous || error.value) return open(props.start.seconds)
     pause()
     seek(props.start.seconds)
@@ -45,18 +76,20 @@ defineExpose({ toggle })
                 :poster="frame || undefined"
                 @click="toggle"
             />
+            <StripFrame v-if="strip && (dragged !== null || !settled)" :strip="strip" :seconds="place" />
             <span class="num">{{ position }}</span>
             <p v-if="error" role="alert">
                 {{ error }}
                 <button type="button" @click="open(time)">Повторить</button>
             </p>
-            <p v-else-if="loading && !frame" class="wait">Открываем ролик…</p>
-            <slot v-if="!playing" />
+            <p v-else-if="loading && !frame && !strip" class="wait">Открываем ролик…</p>
         </div>
         <div class="ctl">
             <button
                 type="button"
                 class="ic"
+                :class="{ waiting }"
+                :aria-busy="waiting"
                 :aria-label="playing ? 'Пауза' : 'Играть'"
                 :title="playing ? 'Пауза (пробел)' : 'Играть (пробел)'"
                 @click="toggle"
@@ -69,10 +102,12 @@ defineExpose({ toggle })
                 step="0.1"
                 aria-label="Перемотка"
                 :max="file.duration"
-                :value="time"
+                :value="place"
                 :aria-valuetext="position"
                 :disabled="!file.duration"
-                @input="seek(Number(($event.target as HTMLInputElement).value))"
+                @input="drag"
+                @change="drop"
+                @pointercancel="drop"
             />
             <button
                 type="button"
@@ -121,6 +156,27 @@ defineExpose({ toggle })
     .ctl .ic:hover {
         background: var(--up);
     }
+    .strip {
+        background: #000;
+        object-fit: contain;
+        pointer-events: none;
+    }
+    .waiting {
+        position: relative;
+    }
+    /* Короткое ожидание не показываем, иначе кольцо мигало бы при каждой перемотке. */
+    .waiting::after {
+        content: '';
+        position: absolute;
+        inset: 2px;
+        border: 2px solid transparent;
+        border-top-color: var(--ink);
+        border-radius: 50%;
+        opacity: 0;
+        animation:
+            clip-wait 0.8s linear infinite,
+            clip-wait-show 0s 0.2s forwards;
+    }
     input {
         width: 100%;
         min-width: 0;
@@ -160,7 +216,16 @@ defineExpose({ toggle })
         }
     }
 }
-/* Кадр под курсором ложится на плеер, а без плеера — на низ панели, чтобы список не сдвигался. */
+@keyframes clip-wait {
+    to {
+        transform: rotate(1turn);
+    }
+}
+@keyframes clip-wait-show {
+    to {
+        opacity: 1;
+    }
+}
 .pult .skim {
     position: absolute;
     inset: 0;
@@ -170,12 +235,6 @@ defineExpose({ toggle })
 }
 .pult .skim.ready {
     opacity: 1;
-}
-.pult .lib > .skim {
-    inset: auto 8px 8px;
-    height: 137px;
-    border-radius: 6px;
-    overflow: hidden;
 }
 .pult .mini,
 .pult .skim {
@@ -194,13 +253,6 @@ defineExpose({ toggle })
         background: #000b;
         font-size: 12px;
         pointer-events: none;
-    }
-}
-@container (max-width: 960px) {
-    .pult .lib > .skim {
-        inset: auto 8px 8px auto;
-        width: 164px;
-        height: 92px;
     }
 }
 @container (min-width: 561px) and (max-width: 960px) {

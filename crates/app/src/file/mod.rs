@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod local;
 pub mod selection;
+pub mod strip;
 mod upload;
 mod watcher;
 

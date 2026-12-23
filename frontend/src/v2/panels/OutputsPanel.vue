@@ -126,6 +126,11 @@ async function toggle(item: OutputItem) {
     </section>
 </template>
 <style>
+/* Высота одного подключения: после загрузки таймлайн под колонкой не сдвигается. */
+.pult .outs-list > .stub[role='status'] {
+    min-height: 46px;
+    margin: 0;
+}
 .pult {
     /* Первая строка — название и переключатель, под ней во всю ширину состояние. */
     .outs-list .out {

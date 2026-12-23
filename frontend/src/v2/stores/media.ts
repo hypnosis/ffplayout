@@ -19,6 +19,7 @@ import {
 } from '../media'
 import { displayName, isInside, relativeSource } from '../schedule'
 import type { ClipSource, FolderContent, MediaFile, Permissions } from '../types'
+import { forgetStrips } from '../useStrip'
 import { useBroadcast } from './broadcast'
 import { useSchedule } from './schedule'
 import { usePultUi } from './ui'
@@ -419,6 +420,7 @@ export const useMedia = defineStore('pult-media', {
             }
             for (const key of Object.keys(this.sizes)) if (isInside(key, path)) delete this.sizes[key]
             this.saveSizes()
+            forgetStrips(this.channel!, path)
             this.opened = this.opened.filter((item) => !isInside(item, path))
             if (this.selection && isInside(this.selection.path, path)) this.selection = null
         },
@@ -499,6 +501,7 @@ export const useMedia = defineStore('pult-media', {
                 await upload.done
                 if (own !== session) return
                 delete this.sizes[api.joinPath(folder, file.name)]
+                forgetStrips(this.channel!, api.joinPath(folder, file.name))
                 await this.load(folder)
                 const seen = this.folders[folder]?.files.some((entry) => entry.fileName === file.name)
 

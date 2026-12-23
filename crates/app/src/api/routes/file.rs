@@ -1,9 +1,16 @@
-use std::{collections::HashSet, env, io, path::PathBuf};
+use std::{
+    collections::HashSet,
+    env, io,
+    path::{Path as FilePath, PathBuf},
+};
 
 use axum::{
     Extension, Json,
     extract::{Multipart, Path, Query, State},
-    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    http::{
+        HeaderMap, HeaderName, StatusCode,
+        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE},
+    },
     response::Response,
 };
 use log::warn;
@@ -24,8 +31,9 @@ use crate::{
     file::{
         MoveObject, PathObject, UploadStatus, UploadStatusQuery, norm_abs_path,
         selection::{BrowseRequest, Listing, SelectionMediaInfo, SelectionMediaRequest},
+        strip::StripStatus,
     },
-    player::utils::import::import_file,
+    player::utils::{import::import_file, include_file_extension},
     utils::{
         errors::ServiceError,
         host_config::{Permissions, playlist_io_error, require},
@@ -76,6 +84,13 @@ pub async fn get_permissions(
 
 #[derive(Debug, Deserialize)]
 pub struct FileQuery {
+    #[serde(default)]
+    access: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StripPictureQuery {
+    version: String,
     #[serde(default)]
     access: Option<String>,
 }
@@ -231,10 +246,11 @@ pub async fn move_rename(
     }
     .ok_or_else(|| ServiceError::BadRequest(format!("Channel {id} not found!")))?;
 
-    match manager.storage.rename(&data, &protected).await {
-        Ok(obj) => Ok(Json(obj)),
-        Err(e) => Err(e),
-    }
+    let moved = manager.storage.rename(&data, &protected).await?;
+
+    state.frame_strips.clean().await;
+
+    Ok(Json(moved))
 }
 
 /// **Remove File/Folder**
@@ -268,14 +284,13 @@ pub async fn remove(
 
     let recursive = data.recursive;
 
-    match manager
+    manager
         .storage
         .remove(&data.source, recursive, &protected)
-        .await
-    {
-        Ok(_) => Ok(StatusCode::OK),
-        Err(e) => Err(e),
-    }
+        .await?;
+    state.frame_strips.clean().await;
+
+    Ok(StatusCode::OK)
 }
 
 /// **Upload File**
@@ -394,20 +409,16 @@ pub async fn create_file_access_token(
     Ok(Json(response))
 }
 
-/// **Get File**
-///
-/// Can be used for preview video files
-///
-/// ```BASH
-/// curl -X GET http://127.0.0.1:8787/file/1/path/to/file.mp4
-/// ```
-pub async fn get_file(
-    real_ip: RealIp,
-    State(state): State<AppState>,
-    Path((id, filename)): Path<(i32, String)>,
-    Query(query): Query<FileQuery>,
-    headers: HeaderMap,
-) -> Result<Response, ServiceError> {
+/// Resolve a stored file and check that the request may read it, either with
+/// a login or with a temporary access token issued for exactly this file.
+async fn readable_file(
+    state: &AppState,
+    real_ip: &RealIp,
+    id: i32,
+    filename: &str,
+    access: Option<&str>,
+    headers: &HeaderMap,
+) -> Result<PathBuf, ServiceError> {
     let manager = {
         let guard = state.controller.read().await;
         guard.get(id)
@@ -416,7 +427,7 @@ pub async fn get_file(
 
     let config = manager.config.read().await;
     let storage = config.channel.storage.clone();
-    let (path, _, _) = norm_abs_path(&storage, &filename)?;
+    let (path, _, _) = norm_abs_path(&storage, filename)?;
     drop(config);
 
     if let Some(token) = headers
@@ -431,14 +442,97 @@ pub async fn get_file(
             role: claims.role,
         };
         auth.ensure_channel_or_admin(id)?;
-    } else if let Some(access) = query.access.as_deref() {
+    } else if let Some(access) = access {
         let mut tokens = state.file_access.tokens.lock().await;
         check_file_access(&mut tokens, access, &real_ip.ip().to_string(), id, &path)?;
     } else {
         return Err(ServiceError::Unauthorized("Missing token".to_string()));
     }
 
+    Ok(path)
+}
+
+/// **Get File**
+///
+/// Can be used for preview video files
+///
+/// ```BASH
+/// curl -X GET http://127.0.0.1:8787/file/1/path/to/file.mp4
+/// ```
+pub async fn get_file(
+    real_ip: RealIp,
+    State(state): State<AppState>,
+    Path((id, filename)): Path<(i32, String)>,
+    Query(query): Query<FileQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ServiceError> {
+    let access = query.access.as_deref();
+    let path = readable_file(&state, &real_ip, id, &filename, access, &headers).await?;
+
     stream_file(&path, &headers).await
+}
+
+/// **Get Frame Strip**
+///
+/// Describes the preview frames of a video. Responds with 202 while they are not ready yet.
+///
+/// ```BASH
+/// curl -X GET http://127.0.0.1:8787/api/file/1/strip/path/to/file.mp4 -H 'Authorization: Bearer <TOKEN>'
+/// ```
+pub async fn get_strip(
+    real_ip: RealIp,
+    State(state): State<AppState>,
+    Path((id, filename)): Path<(i32, String)>,
+    Query(query): Query<FileQuery>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<StripStatus>), ServiceError> {
+    let access = query.access.as_deref();
+    let path = readable_file(&state, &real_ip, id, &filename, access, &headers).await?;
+
+    // Unfinished uploads have an extension of their own and stop here as well.
+    if !is_channel_media(&state, id, &path).await {
+        return Err(ServiceError::NotFound("Media file not found".to_string()));
+    }
+
+    let status = state.frame_strips.status(&path).await?;
+    let code = match status {
+        StripStatus::Pending => StatusCode::ACCEPTED,
+        StripStatus::Ready(_) | StripStatus::Failed => StatusCode::OK,
+    };
+
+    Ok((code, Json(status)))
+}
+
+/// **Get Frame Strip Picture**
+///
+/// ```BASH
+/// curl -X GET 'http://127.0.0.1:8787/api/file/1/strip-picture/path/to/file.mp4?version=<VERSION>'
+/// -H 'Authorization: Bearer <TOKEN>'
+/// ```
+pub async fn get_strip_picture(
+    real_ip: RealIp,
+    State(state): State<AppState>,
+    Path((id, filename)): Path<(i32, String)>,
+    Query(query): Query<StripPictureQuery>,
+    headers: HeaderMap,
+) -> Result<([(HeaderName, &'static str); 2], Vec<u8>), ServiceError> {
+    let access = query.access.as_deref();
+    let path = readable_file(&state, &real_ip, id, &filename, access, &headers).await?;
+    let picture = state.frame_strips.picture(&path, &query.version).await?;
+
+    Ok((
+        [(CONTENT_TYPE, "image/jpeg"), (CACHE_CONTROL, "no-store")],
+        picture,
+    ))
+}
+
+async fn is_channel_media(state: &AppState, id: i32, path: &FilePath) -> bool {
+    let Some(manager) = state.controller.read().await.get(id) else {
+        return false;
+    };
+    let config = manager.config.read().await;
+
+    include_file_extension(&config, path)
 }
 
 /// **Import playlist**

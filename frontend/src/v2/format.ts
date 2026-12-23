@@ -53,6 +53,11 @@ export function shiftDay(date: string, days: number) {
     return dayjs(date).add(days, 'day').format('YYYY-MM-DD')
 }
 
+/** Сколько дней от `from` до `to`, назад — с минусом. */
+export function daysBetween(from: string, to: string) {
+    return Math.round((Date.parse(to) - Date.parse(from)) / (DAY * 1000))
+}
+
 /** «1 ролик», «3 ролика», «12 роликов». */
 export function clipCount(count: number) {
     const form = new Intl.PluralRules('ru').select(count)

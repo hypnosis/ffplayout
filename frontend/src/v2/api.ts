@@ -4,6 +4,7 @@ import { UploadError } from '@/composables/uploadRetry'
 import { useFileUpload } from '@/composables/useFileUpload'
 import { useConfig } from '@/stores/config'
 import { toConfigPath, toServerPath } from './paths'
+import type { StripInfo } from './strip'
 import type {
     BroadcastStatus,
     ChannelConfig,
@@ -225,12 +226,31 @@ export async function getPreviewUrl(channel: number, path: string) {
     return patiently(() => createFilePreviewUrl(channel, source))
 }
 
+/** Путь файла для адреса запроса. */
+function urlPath(channel: number, path: string) {
+    return filePath(channel, path).replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/')
+}
+
+/** `pending` — лента ещё собирается или ждёт очереди, `failed` — собрать её не вышло. */
+export type StripAnswer = ({ state: 'ready' } & StripInfo) | { state: 'pending' | 'failed' }
+
+/** Описание ленты кадров. Первый запрос заодно просит сервер её собрать. */
+export function getStrip(channel: number, path: string) {
+    return request<StripAnswer>(`/api/file/${channel}/strip/${urlPath(channel, path)}`)
+}
+
+export function getStripPicture(channel: number, path: string, version: string) {
+    const url = `/api/file/${channel}/strip-picture/${urlPath(channel, path)}?version=${encodeURIComponent(version)}`
+
+    return request<Blob>(url, { responseType: 'blob' })
+}
+
 /** Размер файла в байтах. Само содержимое не скачивается. */
 export function getFileSize(channel: number, path: string) {
-    const url = `/file/${channel}/${filePath(channel, path).replace(/^\/+/, '')}`
+    const url = `/file/${channel}/${urlPath(channel, path)}`
 
     return patiently(async () => {
-        const response = await authFetchRaw(url.split('/').map(encodeURIComponent).join('/'), { method: 'HEAD' })
+        const response = await authFetchRaw(url, { method: 'HEAD' })
         if (!response.ok) throw new AuthFetchError(response, '')
         const size = Number(response.headers.get('Content-Length') ?? NaN)
 

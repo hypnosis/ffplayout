@@ -5,6 +5,7 @@ export const TEXTS = {
     filler: 'Заставка',
     live: 'Прямой эфир',
     onAir: 'В эфире',
+    past: 'Уже прошло',
     stopped: 'Эфир остановлен',
     connected: 'Сервер на связи',
     disconnected: 'Нет связи с сервером',
