@@ -9,11 +9,11 @@ import { copiesOver, followClips, layersOver, slotsOf, spansOf, withTime } from 
 import {
     airAt,
     createCuts,
-    guessOut,
     jumpStart,
     nextClip,
     previousClip,
     replayOf,
+    splitBySwitch,
     switchFuture,
     type Whole,
 } from '../jump'
@@ -903,8 +903,8 @@ export const useSchedule = defineStore('pult-schedule', {
             return allowed && !!this.jumpClip(way) && !this.jumpHint(way)
         },
 
-        /** Каким ролик был, пока его не оборвали кнопкой. `guess` — если браузер не помнит, судит по расписанию. */
-        wholeOf(clip: Clip, date: string, guess: boolean): Whole {
+        /** Каким ролик был, пока его не оборвали кнопкой. Браузер не помнит — таким, какой он сейчас. */
+        wholeOf(clip: Clip, date: string): Whole {
             const known = cuts.find(this.channel!, date, clip)
             if (known) return known
             const { layers } = useLayers()
@@ -912,7 +912,7 @@ export const useSchedule = defineStore('pult-schedule', {
 
             return {
                 in: clip.in,
-                out: guess ? guessOut(clip, this.clipsOf(date)) : clip.out,
+                out: clip.out,
                 layers: layersOver(layers, slotsOf(this.days, useBroadcast().dayLength), clip.id).map((layer) => ({
                     ...layer,
                     start: layer.start - start,
@@ -935,7 +935,7 @@ export const useSchedule = defineStore('pult-schedule', {
             if (this.jumping || today !== date || !found || !this.canJump(way)) return
             const clips = this.clipsOf(date)
             const start = jumpStart(plannedPosition!)
-            const whole = way === 'back' ? this.wholeOf(found.clip, found.date, true) : null
+            const whole = way === 'back' ? this.wholeOf(found.clip, found.date) : null
             const placed = whole
                 ? replayOf(
                       { ...found.clip, in: whole.in, out: whole.out, duration: whole.out - whole.in },
@@ -959,7 +959,7 @@ export const useSchedule = defineStore('pult-schedule', {
                   ).map((layer) => ({ ...layer, name: names.get(layer.track)! }))
             const broken = clips.find((clip) => clip.start < start && clip.start + clip.duration > start)
             const rest = broken && next.find(({ id }) => id === broken.id)
-            const brokenWhole = broken && this.wholeOf(broken, date, false)
+            const brokenWhole = broken && this.wholeOf(broken, date)
             const air = { action: 'jump' as const, ids: changedIds(clips, next) }
 
             const own = session
@@ -1048,6 +1048,24 @@ export const useSchedule = defineStore('pult-schedule', {
             const { today, plannedPosition, dayLength } = useBroadcast()
 
             return date === today ? plannedPosition! : date < today! ? dayLength : 0
+        },
+        /**
+         * Отмена «Следующий» и «Предыдущий» делит ролики в эфире на куски. Запоминает, какими они были целиком. Звать,
+         * пока элементы ещё на местах.
+         */
+        rememberSplit({ date, clips: target }: HistoryStep) {
+            const now = this.clipsOf(date)
+            const known = (clip: Clip) => cuts.find(this.channel!, date, clip)
+
+            for (const { piece, origin, past } of splitBySwitch(now, target, this.clockIn(date))) {
+                // Начало этого ролика уже вышло и стоит в дне куском, который оборвала кнопка.
+                const begun = now.find(({ source, start }) => source === origin.source && start === origin.start)
+                const whole = past
+                    ? this.wholeOf(origin, date)
+                    : (known(origin) ?? (begun && known(begun)) ?? { in: origin.in, out: origin.out, layers: [] })
+
+                cuts.remember(this.channel!, date, piece, whole)
+            }
         },
         /** Возвращает будущее, каким оно было до «Следующий» или «Предыдущий». Показанное не меняется. */
         revertJump(step: HistoryStep, onAir: string[]) {

@@ -10,19 +10,11 @@ const KEEP_CUTS = 100
 
 const end = ({ start, duration }: Pick<Clip, 'start' | 'duration'>) => start + duration
 const roundMs = (seconds: number) => Math.round(seconds * 1000) / 1000
-const isRound = (seconds: number) => Math.abs(seconds - Math.round(seconds)) < EPSILON / 2
 
 // Какой ролик поставить
 
-/**
- * Начало ролика, который ставят под LIVE. Всегда с долями секунды: человек ставит ролики на целые, и по этому на другом
- * компьютере видно, что ролик перед ним оборвали кнопкой.
- */
-export function jumpStart(position: number) {
-    const start = roundMs(position)
-
-    return isRound(start) ? roundMs(start + EPSILON) : start
-}
+/** Начало ролика, который ставят под LIVE: сервер хранит время до миллисекунд. */
+export const jumpStart = roundMs
 
 /** Первый ролик после LIVE. */
 export const nextClip = (clips: readonly Clip[], position: number) =>
@@ -90,17 +82,10 @@ export function createCuts(open: () => Storage = () => localStorage) {
 
                 open().setItem(keyOf(channel), JSON.stringify(Object.fromEntries(kept)))
             } catch {
-                // Хранилище закрыто: обрыв узнаем по расписанию.
+                // Хранилище закрыто: ролик повторится до места, где его оборвали.
             }
         },
     }
-}
-
-/** Конец ролика до обрыва, если браузер его не помнит. Ролик после обрыва всегда начинается не с целой секунды. */
-export function guessOut(clip: Clip, clips: readonly Clip[]): number {
-    const broken = clips.some(({ start }) => Math.abs(start - end(clip)) <= 2 * EPSILON && !isRound(start))
-
-    return broken ? Math.max(clip.out, clip.raw.duration) : clip.out
 }
 
 // Отмена
@@ -140,6 +125,28 @@ export function switchFuture(now: readonly Clip[], target: readonly Clip[], at: 
     })
 
     return byStart([...past, ...future])
+}
+
+/**
+ * Какие ролики `switchFuture` разделил. `piece` — новый кусок. `origin` — ролик, от которого он остался: `past` — кусок
+ * уже вышел, иначе это продолжение ролика из `target`.
+ */
+export function splitBySwitch(now: readonly Clip[], target: readonly Clip[], at: number) {
+    const isSame = (one: Clip, other: Clip) => cutKey('', one) === cutKey('', other)
+    const pieces = switchFuture(now, target, at).filter(
+        (clip) => ![...now, ...target].some((other) => isSame(clip, other)),
+    )
+
+    return pieces.flatMap((piece) => {
+        const past = piece.start < at - EPSILON
+        const origin = (past ? now : target).find((clip) =>
+            past
+                ? clip.source === piece.source && clip.start === piece.start
+                : clip.start < at && end(clip) > at + EPSILON,
+        )
+
+        return origin ? [{ piece, origin, past }] : []
+    })
 }
 
 /** Что в эфире на этом месте: файл и секунда в нём. */

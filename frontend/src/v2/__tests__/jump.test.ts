@@ -4,16 +4,15 @@ import test from 'node:test'
 import {
     airAt,
     createCuts,
-    guessOut,
     jumpStart,
     nextClip,
     previousClip,
     replayOf,
+    splitBySwitch,
     switchFuture,
     type Whole,
 } from '../jump.ts'
 import { placeOnAir } from '../onAir.ts'
-import { programToClips } from '../schedule.ts'
 import type { Clip } from '../types.ts'
 
 const LENGTH = 86400
@@ -37,19 +36,14 @@ function next(clips: readonly Clip[], position: number) {
 
     return placeOnAir(clips, { ...nextClip(clips, position)!, start }, start)
 }
-/** Без памяти браузера: прежний конец узнаём по расписанию. */
-function back(clips: readonly Clip[], position: number) {
+/** `whole` — прежний конец ролика из памяти браузера. */
+function back(clips: readonly Clip[], position: number, whole?: number) {
     const start = jumpStart(position)
     const last = previousClip(clips, position)!
-    const out = guessOut(last, clips)
+    const out = whole ?? last.out
 
     return placeOnAir(clips, replayOf({ ...last, out, duration: out - last.in }, start, clips, LENGTH)!, start)
 }
-
-test('начало под LIVE всегда с долями секунды', () => {
-    assert.equal(jumpStart(10), 10.001)
-    assert.equal(jumpStart(10.25), 10.25)
-})
 
 test('«Следующий» обрывает ролик, остальные на месте', () => {
     assert.deepEqual(view(next([a, b, c], 150)), [
@@ -67,7 +61,7 @@ test('«Следующий» обрывает ролик, остальные н�
 })
 
 test('«Следующий», потом «Предыдущий»: ролик возвращается целиком, показанное на месте', () => {
-    assert.deepEqual(view(back(next([a, b, c], 150), 180)), [
+    assert.deepEqual(view(back(next([a, b, c], 150), 180, 100)), [
         ['a', 100, 50],
         ['b', 150, 30],
         ['a', 180, 100],
@@ -76,7 +70,7 @@ test('«Следующий», потом «Предыдущий»: ролик в
 })
 
 test('«Предыдущий» дважды возвращает ролик, который шёл до первого нажатия', () => {
-    assert.deepEqual(view(back(back([a, b, c], 350), 370)), [
+    assert.deepEqual(view(back(back([a, b, c], 350), 370, 100)), [
         ['a', 100, 100],
         ['b', 300, 50],
         ['a', 350, 20],
@@ -106,15 +100,10 @@ test('повтор обрывается следующим по расписан
     assert.equal(replayOf(b, 599.5, [c], LENGTH), null)
 })
 
-test('после перезагрузки страницы обрыв виден по расписанию', () => {
-    const program = next([a, b, c], 150).map(({ raw, in: from, out }) => ({ ...raw, in: from, out }))
-    const [first, second] = programToClips([{ source: '', in: 0, out: 100, duration: 100 }, ...program])
+test('браузер не помнит обрыв — ролик повторяется до нынешнего конца, обрезанное не выходит', () => {
     const trimmed = { ...a, out: 60, duration: 60 }
 
-    assert.equal(Math.round(first!.out), 50)
-    assert.equal(guessOut(first!, [first!, second!]), 100)
-    // Обрезку человека, после которой ролик стоит на целой секунде, не трогаем.
-    assert.equal(guessOut(trimmed, [trimmed, clip('b', 160, 100)]), 60)
+    assert.deepEqual(view(back([trimmed, { ...b, start: 160.4 }], 200)).at(-1), ['a', 200, 60])
 })
 
 test('браузер помнит, каким был ролик, и для другого окна', () => {
@@ -153,4 +142,21 @@ test('отмена возвращает будущее, показанное н�
     assert.notEqual(airAt(after, 170), airAt(undone, 170))
     // Повтор кончился, дальше всё как было: эфир не дёргаем.
     assert.deepEqual(view(switchFuture(after, before, 650)), view([...after.slice(0, 2), c]))
+})
+
+test('отмена делит ролики на куски и знает, от чего они остались', () => {
+    const before = [a, b, c]
+    const after = next(before, 150)
+    const parts = splitBySwitch(after, before, 170).map(({ piece, origin, past }) => [
+        piece.source,
+        piece.start,
+        origin.duration,
+        past,
+    ])
+
+    assert.deepEqual(parts, [
+        ['b.mp4', 150, 100, true],
+        ['a.mp4', 170, 100, false],
+    ])
+    assert.deepEqual(splitBySwitch(after, before, 650), [])
 })
