@@ -25,6 +25,7 @@ import {
     refusalText,
     renameCommand,
     renameInSteps,
+    returnLayers,
     reverseLayers,
     revertLayers,
     scheduleCommand,
@@ -359,6 +360,26 @@ test('отменить нельзя: место занято или слой у�
     assert.equal(typeof revertLayers([layer(1, 300), layer(2, 130)], moved, 129), 'object')
     // Удалённый слой вернуть можно, даже если его время кончилось, пока плашка была на экране.
     assert.deepEqual(revertLayers([], diffLayers([layer(1)], []), 500), [layer(1)])
+})
+
+test('День не записан: элементы возвращаются, а свои правки в них остаются', () => {
+    const before = [layer(1), layer(2, 200), layer(3, 300), layer(4, 400)]
+    const after = [layer(1, 150), layer(3, 350), layer(4, 450), layer(5, 500)]
+    const changes = diffLayers(before, after)
+    const look = { ...textLook(), text: 'Новый' }
+    const now = [layer(1, 150), layer(3, 350, { look }), layer(4, 700), layer(5, 500), layer(6, 600)]
+    const byId = (layers: Layer[]) => [...layers].sort((a, b) => a.id - b.id)
+
+    assert.deepEqual(byId(returnLayers(after, changes)), before)
+    assert.deepEqual(byId(returnLayers(now, changes)), [
+        layer(1),
+        layer(2, 200),
+        layer(3, 300, { look }),
+        layer(4, 700),
+        layer(6, 600),
+    ])
+    // Элемент успели удалить: он не воскресает.
+    assert.deepEqual(returnLayers([], diffLayers([layer(1)], [layer(1, 150)])), [])
 })
 
 test('после «Следующий» отмена возвращает будущее, показанный кусок остаётся', () => {

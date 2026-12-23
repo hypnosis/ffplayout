@@ -18,7 +18,7 @@ import {
     type Whole,
 } from '../jump'
 import { type Layer, layerPoint, layerTime, layerTitle, type TimeLimits } from '../layers'
-import { newLayerIds } from '../layerSync'
+import { joinChanges, type LayersStep, newLayerIds } from '../layerSync'
 import { airRange, changedIds, placeOnAir, type Range, seekStart, startOnAir } from '../onAir'
 import {
     afterRemoval,
@@ -87,6 +87,8 @@ export interface ScheduleDay extends SyncState {
     aged: boolean
     /** Правка меняет то, что в эфире: пока она свежая, это не берём с сервера. */
     touchesAir: boolean
+    /** Правки элементов, которые поехали за роликами. На сервер они уходят после дня. */
+    follows: LayersStep['layers']
     /** Правки лежат в браузере и переживут закрытие вкладки. */
     stored: boolean
 }
@@ -180,6 +182,9 @@ export const useSchedule = defineStore('pult-schedule', {
         spans(): TimeLimits[] {
             return spansOf(slotsOf(this.days, useBroadcast().dayLength))
         },
+        /** Элементы, которые ждут записи дня. */
+        held: (state): Set<number> =>
+            new Set(Object.values(state.days).flatMap(({ follows }) => follows.map(({ id }) => id))),
         /** Есть права на расписание, и время сервера известно. */
         canWrite(): boolean {
             const rights = useConfig().permissions?.playlists
@@ -320,6 +325,7 @@ export const useSchedule = defineStore('pult-schedule', {
                 problem: '',
                 aged: false,
                 touchesAir: false,
+                follows: [],
                 stored: false,
             }
             return this.days[date]
@@ -336,6 +342,8 @@ export const useSchedule = defineStore('pult-schedule', {
             const { channel } = this
             if (own !== session || channel === null || !online || !today || !this.canWrite) return
 
+            const taken: string[] = []
+
             for (const { owner, draft } of drafts.list(channel)) {
                 const { date } = draft
                 const day = this.days[date]
@@ -348,11 +356,20 @@ export const useSchedule = defineStore('pult-schedule', {
                 if (day?.dirty || day?.saving) continue
                 this.takeDraft(reviveDraft(draft))
                 if (this.days[date]!.stored && owner !== windowId) drafts.remove(channel, date, owner)
-                void this.save(date)
+                taken.push(date)
             }
+            // Элементы берём до записи дня: не примут его — вернём и их.
+            useLayers().takeDrafts(open)
+            taken.forEach((date) => void this.save(date))
+        },
+        /** Закрытые окна, правки дней которых ещё лежат в браузере: их элементы ждут этих дней. */
+        waitingOwners(): Set<string> {
+            const left = this.channel === null ? [] : drafts.list(this.channel)
+
+            return new Set(left.flatMap(({ owner, draft }) => (draft.follows?.length ? [owner] : [])))
         },
 
-        takeDraft({ date, clips, fillers, saved, sent, channelName }: Draft) {
+        takeDraft({ date, clips, fillers, saved, sent, channelName, follows = [] }: Draft) {
             this.days[date] = {
                 date,
                 clips,
@@ -365,6 +382,7 @@ export const useSchedule = defineStore('pult-schedule', {
                 problem: '',
                 aged: true,
                 touchesAir: false,
+                follows,
                 stored: false,
             }
             useHistory().forgetDay(date)
@@ -372,7 +390,7 @@ export const useSchedule = defineStore('pult-schedule', {
         },
 
         keepDraft(day: ScheduleDay) {
-            const { date, clips, fillers, saved, sent, channelName } = day
+            const { date, clips, fillers, saved, sent, channelName, follows } = day
 
             day.stored = drafts.write(this.channel!, {
                 date,
@@ -381,6 +399,7 @@ export const useSchedule = defineStore('pult-schedule', {
                 saved,
                 sent,
                 channelName,
+                follows,
                 savedAt: Date.now(),
             })
         },
@@ -412,10 +431,41 @@ export const useSchedule = defineStore('pult-schedule', {
             return this.days[date] ?? day
         },
 
+        /** Берёт день с сервера вместо своего. Элементы, которые поехали за своими роликами, возвращаются. */
         replaceDay(playlist: DayPlaylist) {
+            const follows = this.days[playlist.date]?.follows ?? []
+
             this.accept(playlist)
             // Шаги отмены описывают прежнюю версию дня.
             useHistory().forgetDay(playlist.date)
+            this.giveBack(follows)
+        },
+
+        /** Элементы поедут на сервер после этих дней. Каждый ждёт тот день, где стоит он или стоял. */
+        hold(dates: readonly string[], changes: LayersStep['layers']) {
+            const dayOf = (layer: Layer | null) => layer && layerPoint(layer.start).date
+            const own = changes.map((change) => {
+                const days = dates.filter((date) => [dayOf(change.before), dayOf(change.after)].includes(date))
+
+                return { change, days: days.length ? days : dates.slice(0, 1) }
+            })
+
+            for (const date of dates) {
+                const day = this.days[date]!
+
+                day.follows = joinChanges(
+                    day.follows,
+                    own.flatMap(({ change, days }) => (days.includes(date) ? [change] : [])),
+                )
+            }
+        },
+        /** Возвращает элементы: день, которого они ждали, не записан. */
+        giveBack(changes: LayersStep['layers']) {
+            if (!changes.length) return
+            const ids = new Set(changes.map(({ id }) => id))
+
+            for (const day of Object.values(this.days)) day.follows = day.follows.filter(({ id }) => !ids.has(id))
+            useLayers().giveBack(changes)
         },
 
         selectClip(id: string | null) {
@@ -1128,14 +1178,21 @@ export const useSchedule = defineStore('pult-schedule', {
             const moved = next.flatMap(({ date, clips }) => this.movedTimes(date, clips))
 
             useHistory().group(() => {
-                for (const { date, clips, fillers, air } of next) {
-                    const day = this.days[date]!
+                for (const { date, air } of next) {
+                    const { clips, fillers } = this.days[date]!
 
-                    useHistory().push({ day: { date, clips: day.clips, fillers: day.fillers, ...(air && { air }) } })
-                    this.store(day, clips, fillers ?? day.fillers, air !== undefined)
+                    useHistory().push({ day: { date, clips, fillers, ...(air && { air }) } })
                 }
-                above.follow(layers)
+                above.follow(
+                    layers,
+                    next.map(({ date }) => date),
+                )
             })
+            for (const { date, clips, fillers, air } of next) {
+                const day = this.days[date]!
+
+                this.store(day, clips, fillers ?? day.fillers, air !== undefined)
+            }
             this.remindTime(moved)
             return true
         },
@@ -1283,6 +1340,10 @@ export const useSchedule = defineStore('pult-schedule', {
                 }
                 day.aged = day.touchesAir = false
                 drafts.remove(channel, date)
+                if (day.follows.length) {
+                    day.follows = []
+                    useLayers().release()
+                }
                 if (wasDirty) this.savedAt = Date.now()
                 if (follow && broadcast.running) void broadcast.reset()
                 return true

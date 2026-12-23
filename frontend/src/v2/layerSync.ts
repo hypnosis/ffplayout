@@ -493,18 +493,44 @@ export function reverseLayers(
     }
 }
 
-function joinLayers(one: LayersStep | undefined, other: LayersStep | undefined): LayersStep | undefined {
-    if (!one || !other) return one ?? other
-    const layers = new Map(one.layers.map((change) => [change.id, change]))
+/** Две правки элементов подряд как одна. */
+export function joinChanges(one: LayersStep['layers'], other: LayersStep['layers']): LayersStep['layers'] {
+    const layers = new Map(one.map((change) => [change.id, change]))
 
-    for (const change of other.layers) {
+    for (const change of other) {
         layers.set(change.id, { ...change, before: (layers.get(change.id) ?? change).before })
     }
+    return [...layers.values()]
+}
+
+/**
+ * Элементы там, где они были до правки: день, за роликами которого они поехали, не записан. Что человек с тех пор
+ * поменял в них сам, остаётся.
+ */
+export function returnLayers(layers: readonly Layer[], changes: LayersStep['layers']): Layer[] {
+    const back = new Map(changes.map((change) => [change.id, change]))
+    const known = byId(layers)
+    const kept = layers.flatMap((layer): Layer[] => {
+        const change = back.get(layer.id)
+        if (!change) return [layer]
+        const { before, after } = change
+        if (isSame(layer, after)) return before ? [before] : []
+        const stands = layer.start === after?.start && layer.duration === after.duration
+
+        return [before && stands ? { ...layer, start: before.start, duration: before.duration } : layer]
+    })
+    const removed = changes.flatMap(({ id, before, after }) => (before && !after && !known.has(id) ? [before] : []))
+
+    return [...kept, ...removed]
+}
+
+function joinLayers(one: LayersStep | undefined, other: LayersStep | undefined): LayersStep | undefined {
+    if (!one || !other) return one ?? other
     const tracks = other.tracks && { before: (one.tracks ?? other.tracks).before, after: other.tracks.after }
     const mainName = other.mainName && { before: (one.mainName ?? other.mainName).before, after: other.mainName.after }
 
     return {
-        layers: [...layers.values()],
+        layers: joinChanges(one.layers, other.layers),
         ...((tracks ?? one.tracks) && { tracks: tracks ?? one.tracks }),
         ...((mainName ?? one.mainName) && { mainName: mainName ?? one.mainName }),
     }

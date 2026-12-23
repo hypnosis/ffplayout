@@ -154,8 +154,8 @@ export const useHistory = defineStore('pult-history', {
             this[from] = this[from].filter((item) => item !== step)
             ui.withdraw()
             this[to] = [...this[to], reverse].slice(-LIMIT)
+            if (above) layers.revert(above, mode, day?.date)
             if (day) schedule.revert(day, onAir)
-            if (above) layers.revert(above, mode)
             return true
         },
 

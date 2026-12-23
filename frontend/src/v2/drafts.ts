@@ -1,5 +1,5 @@
 import { followGaps } from './gapFiller.ts'
-import type { LayerChange } from './layerSync.ts'
+import type { LayerChange, LayersStep } from './layerSync.ts'
 import type { SyncState } from './playlistSync.ts'
 import { byStart, clipKey, gapsOf, isLocked, withNewIds } from './schedule.ts'
 import type { Clip, GapFiller } from './types.ts'
@@ -10,6 +10,8 @@ export interface Draft extends SyncState {
     clips: Clip[]
     fillers: GapFiller[]
     channelName: string
+    /** Правки элементов, которые поехали за роликами и ждут записи дня. */
+    follows?: LayersStep['layers']
     savedAt: number
 }
 

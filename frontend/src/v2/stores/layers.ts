@@ -59,6 +59,7 @@ import {
     refusalText,
     renameCommand,
     renamePicture,
+    returnLayers,
     reverseLayers,
     revertLayers,
     type RevertMode,
@@ -176,6 +177,8 @@ export const useLayers = defineStore('pult-layers', {
         offline: false,
         /** Правки лежат в браузере и переживут закрытие вкладки. */
         stored: false,
+        /** Взяты правки закрытого окна, и их ещё не отправляли. */
+        drafted: false,
         /** Дорожки, которые помнит браузер. */
         kept: [] as Track[],
         /** Своё название «Эфира». */
@@ -281,7 +284,7 @@ export const useLayers = defineStore('pult-layers', {
 
                 this.accept(status)
                 this.loadError = ''
-                if (taken) void this.save()
+                if (taken || this.drafted) void this.save()
                 else this.sweep(status)
             } catch (error) {
                 // О потере связи уже сообщает строка состояния.
@@ -296,8 +299,12 @@ export const useLayers = defineStore('pult-layers', {
         takeDrafts(open: Set<string>): boolean {
             const { online, today } = useBroadcast()
             const channel = this.channel!
-            if (!online || !today || !useSchedule().canWrite) return false
-            const left = drafts.list(channel).filter(({ owner }) => owner !== windowId && !open.has(owner))
+            if (!online || !today || !useSchedule().canWrite || useConfig().playoutConfigChannel !== channel)
+                return false
+            const waiting = useSchedule().waitingOwners()
+            const left = drafts
+                .list(channel)
+                .filter(({ owner }) => owner !== windowId && !open.has(owner) && !waiting.has(owner))
 
             if (!left.length) return false
             const drafted = left.map(({ draft }) => draft)
@@ -307,7 +314,7 @@ export const useLayers = defineStore('pult-layers', {
             Object.assign(this, takeChanges(this, taken))
             stamped = [...stamped.filter(({ id }) => !ids.includes(id)), ...taken]
             this.forget(ids)
-            if (taken.length) this.offline = true
+            if (taken.length) this.offline = this.drafted = true
             this.keepDraft()
             if (this.stored) left.forEach(({ owner }) => drafts.remove(channel, owner))
             return taken.length > 0
@@ -376,6 +383,7 @@ export const useLayers = defineStore('pult-layers', {
             let wrote = false
 
             this.saving = true
+            this.drafted = false
             this.failure = ''
             try {
                 await sweeping
@@ -395,7 +403,8 @@ export const useLayers = defineStore('pult-layers', {
                         this.settle(choice)
                         repeated.clear()
                     }
-                    const next = this.pending.find(({ id }) => !refused.has(id))
+                    const { held } = useSchedule()
+                    const next = this.pending.find(({ id }) => !refused.has(id) && !held.has(id))
                     if (!next) break
                     const { id } = next
 
@@ -429,7 +438,7 @@ export const useLayers = defineStore('pult-layers', {
                 if (wrote) this.savedAt = Date.now()
                 const [error] = refused.values()
                 if (!refused.size) {
-                    this.offline = false
+                    this.offline &&= this.pending.length > 0
                     return true
                 }
                 this.fail(error)
@@ -558,6 +567,7 @@ export const useLayers = defineStore('pult-layers', {
         },
         /** Дожидается записи всех правок. `false` — что-то записать не вышло. */
         async flush(): Promise<boolean> {
+            if (useSchedule().held.size) await useSchedule().flush()
             if (this.unsaved) await this.save()
             return !this.unsaved
         },
@@ -716,13 +726,17 @@ export const useLayers = defineStore('pult-layers', {
         reverse(step: LayersStep): LayersStep {
             return reverseLayers(step, this)
         },
-        /** Возвращает слои из шага истории. Если ролики при этом стоят, выбирает слои и показывает последний. */
-        revert({ layers, tracks, mainName }: LayersStep, mode: RevertMode) {
+        /**
+         * Возвращает слои из шага истории. Если ролики при этом стоят, выбирает слои и показывает последний. `date` —
+         * день, ролики которого вернутся вместе с ними.
+         */
+        revert({ layers, tracks, mainName }: LayersStep, mode: RevertMode, date?: string) {
             const next = this.reverted(layers, mode)
             if (typeof next === 'string') return
             const ids = layers.filter(({ before }) => before).map(({ id }) => id)
             const last = ids.at(-1)
 
+            if (date) useSchedule().hold([date], diffLayers(this.shown, next))
             this.put(next, tracks?.before, mainName?.before)
             if (mode !== 'layers') {
                 this.selected = this.selected.filter((id) => next.some((layer) => layer.id === id))
@@ -814,8 +828,24 @@ export const useLayers = defineStore('pult-layers', {
             }
             this.commit(this.layers.map((layer) => next.get(layer.id) ?? layer))
         },
-        /** Ставит элементы на места, куда их увезли ролики. Открытая карточка едет вместе со своим элементом. */
-        follow(next: Layer[]) {
+        /** Ставит элементы на места, куда их увезли ролики этих дней. На сервер они уйдут после дней. */
+        follow(next: Layer[], dates: readonly string[]) {
+            useSchedule().hold(dates, diffLayers(this.shown, next))
+            this.commit(this.carried(next))
+            this.selected = this.selected.filter((id) => this.shown.some((layer) => layer.id === id))
+        },
+        /** День записан: элементы, которые его ждали, можно отправлять. */
+        release() {
+            this.keepDraft()
+            this.retrySave()
+        },
+        /** Возвращает элементы, которые поехали за роликами: день на сервере не изменился. */
+        giveBack(changes: LayersStep['layers']) {
+            this.put(this.carried(returnLayers(this.shown, changes)))
+            this.forget(changes.map(({ id }) => id))
+        },
+        /** Элементы на новых местах без правок открытой карточки. Сама она едет вместе со своим элементом. */
+        carried(next: readonly Layer[]): Layer[] {
             const { card } = this
             const place = card && next.find(({ id }) => id === card.layer.id)
             const moved = <T extends Layer | null>(layer: T): T =>
@@ -823,15 +853,12 @@ export const useLayers = defineStore('pult-layers', {
 
             if (card && place) this.card = { ...card, layer: moved(card.layer), origin: moved(card.origin) }
             else if (card) this.card = this.picker = null
-            this.commit(
-                next.flatMap((layer) => {
-                    if (layer.id !== card?.layer.id) return [layer]
-                    const stored = this.layers.find(({ id }) => id === layer.id)
+            return next.flatMap((layer) => {
+                if (layer.id !== card?.layer.id) return [layer]
+                const stored = this.layers.find(({ id }) => id === layer.id)
 
-                    return stored ? [moved(stored)] : []
-                }),
-            )
-            this.selected = this.selected.filter((id) => this.shown.some((layer) => layer.id === id))
+                return stored ? [moved(stored)] : []
+            })
         },
         /** Дублирует элементы: каждая копия встаёт следом за своим на том же слое. */
         duplicate(ids: readonly number[]) {
