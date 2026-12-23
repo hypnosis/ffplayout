@@ -5,7 +5,7 @@ import * as api from '../api'
 import { clipCount, clockText, dayName, hoursMinutes, lengthText, shiftDay, timer } from '../format'
 import { createDrafts, type Draft, mergeDraft, missedClips, reviveDraft, type SaveProblem } from '../drafts'
 import { cardTime, createFiller, followGaps, shortestLoop, splitByRepeats } from '../gapFiller'
-import { copiesOver, followClips, layersOver, slotsOf, spansOf, withTime } from '../follow'
+import { changesOver, copiesOver, followClips, layersOver, slotsOf, spansOf, withTime } from '../follow'
 import {
     airAt,
     createCuts,
@@ -355,23 +355,27 @@ export const useSchedule = defineStore('pult-schedule', {
             if (own !== session || channel === null || !online || !today || !this.canWrite) return
 
             const taken: string[] = []
+            const late: LayersStep['layers'] = []
 
             for (const { owner, draft } of drafts.list(channel)) {
                 const { date } = draft
                 const day = this.days[date]
 
                 if (owner !== windowId && open.has(owner)) continue
+                if (day?.dirty || day?.saving) continue
                 if (date < today) {
+                    late.push(...(draft.follows ?? []))
                     drafts.remove(channel, date, owner)
                     continue
                 }
-                if (day?.dirty || day?.saving) continue
                 this.takeDraft(reviveDraft(draft))
                 if (this.days[date]!.stored && owner !== windowId) drafts.remove(channel, date, owner)
                 taken.push(date)
             }
             // Элементы берём до записи дня: не примут его — вернём и их.
             useLayers().takeDrafts(open)
+            // Прошедший день уже не записать: его ролики остались на месте.
+            this.giveBack(late)
             taken.forEach((date) => void this.save(date))
         },
         /** Закрытые окна, правки дней которых ещё лежат в браузере: их элементы ждут этих дней. */
@@ -811,12 +815,13 @@ export const useSchedule = defineStore('pult-schedule', {
          * возвращаются целиком. `false` — не переключилось, причину уже показали.
          */
         async switchAir(next: DayChange, layers: Layer[] | null): Promise<boolean> {
+            if (!this.fits(layers)) return false
             const own = session
             const day = this.days[next.date]!
 
             const { clips, fillers, saved } = day
 
-            if (layers) useLayers().keepDropped(layers)
+            useLayers().keepDropped(layers)
             day.trial = { clips, fillers, saved, history: useHistory().mark() }
             if (!this.changeDays([next], layers)) {
                 day.trial = null
@@ -1303,15 +1308,19 @@ export const useSchedule = defineStore('pult-schedule', {
 
             return this.days[date] !== undefined && this.changeDays(next, this.followed(next))
         },
+        /** Помещаются ли элементы на новых местах. Нет — сообщает. */
+        fits(layers: Layer[] | null): layers is Layer[] {
+            const above = useLayers()
+            if (layers) return above.hasRoom(layers.filter((layer) => !above.shown.includes(layer)))
+
+            usePultUi().say(TEXTS.layersMeet)
+            return false
+        },
         /** Правит дни и элементы над ними одним шагом отмены. `layers` — все элементы на новых местах. */
         changeDays(next: readonly DayChange[], layers: Layer[] | null): boolean {
             const above = useLayers()
 
-            if (!layers) {
-                usePultUi().say(TEXTS.layersMeet)
-                return false
-            }
-            if (!above.hasRoom(layers.filter((layer) => !above.shown.includes(layer)))) return false
+            if (!this.fits(layers)) return false
             const moved = next.flatMap(({ date, clips }) => this.movedTimes(date, clips))
 
             above.keepDropped(layers)
@@ -1427,6 +1436,7 @@ export const useSchedule = defineStore('pult-schedule', {
                     follow ||= merged.cut
                     day.clips = merged.clips
                     day.fillers = merged.fillers
+                    this.giveBack(merged.stayed)
                 }
                 day.dirty = false
                 return clipsToProgram(day.clips, day.fillers)
@@ -1530,6 +1540,7 @@ export const useSchedule = defineStore('pult-schedule', {
             )
 
             const missed = merged ? missedClips(server, day, { position: place, running: running === true }) : []
+            const ids = new Set(missed.map(({ id }) => id))
             if (missed.length) {
                 const names = missed.map(({ name }) => `«${name}»`).join(', ')
 
@@ -1538,6 +1549,8 @@ export const useSchedule = defineStore('pult-schedule', {
             return (
                 merged && {
                     ...merged,
+                    /** Элементы роликов, которые не поставлены. */
+                    stayed: changesOver(day.follows, slotsOf(this.days, length), ids),
                     cut: !!onAir && !merged.clips.some((clip) => clipKey(clip) === clipKey(onAir)),
                 }
             )

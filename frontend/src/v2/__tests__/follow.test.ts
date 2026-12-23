@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { copiesOver, fitInto, followClips, layersOver, slotOf, slotsOf, spansOf, withTime } from '../follow.ts'
+import {
+    changesOver,
+    copiesOver,
+    fitInto,
+    followClips,
+    layersOver,
+    slotOf,
+    slotsOf,
+    spansOf,
+    withTime,
+} from '../follow.ts'
 import { type Layer, layerTime, textLook } from '../layers.ts'
 import type { Clip } from '../types.ts'
 
@@ -171,6 +181,19 @@ test('дробный сдвиг: длина элементов прежняя', 
         // Перед ним вплотную другой элемент: встать раньше некуда.
         [4, 221, 29],
     ])
+})
+
+test('ролик не поставлен: находим правки его элементов, остальные не трогаем', () => {
+    const list = slots(clip('a', 100, 100), clip('b', 300, 100))
+    const change = (id: number, from: number, to: number) => ({
+        id,
+        before: layer(id, from, 20),
+        after: layer(id, to, 20),
+    })
+    const changes = [change(1, 700, 110), change(2, 800, 320), { ...change(3, 900, 0), after: null }]
+
+    assert.deepEqual(changesOver(changes, list, new Set(['a'])), [changes[0]])
+    assert.deepEqual(changesOver(changes, list, new Set()), [])
 })
 
 test('повтор: копии стоят от начала ролика, лишнее обрезается', () => {

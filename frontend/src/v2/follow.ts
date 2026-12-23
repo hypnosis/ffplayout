@@ -1,5 +1,6 @@
 import { end, isOver, type Layer, layerTime, MIN_LAYER_SECONDS, mostUnder, overlap, type TimeLimits } from './layers.ts'
 import { shiftDay } from './format.ts'
+import type { LayersStep } from './layerSync.ts'
 import { gapsOf } from './schedule.ts'
 import type { Clip } from './types.ts'
 
@@ -71,6 +72,10 @@ export const slotOf = (layer: Layer, slots: readonly Slot[]) => mostUnder(layer,
 /** Элементы ролика. */
 export const layersOver = (layers: readonly Layer[], slots: readonly Slot[], id: string) =>
     layers.filter((layer) => slotOf(layer, slots)?.id === id)
+
+/** Правки элементов, которые поехали за роликами с такими номерами. */
+export const changesOver = (changes: LayersStep['layers'], slots: readonly Slot[], ids: ReadonlySet<string>) =>
+    changes.filter(({ after }) => after && ids.has(slotOf(after, slots)?.id ?? ''))
 
 function crop(layer: Layer, { from, to }: TimeLimits, shortest: number): Layer | null {
     const start = Math.max(layer.start, from)

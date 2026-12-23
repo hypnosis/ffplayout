@@ -855,7 +855,18 @@ export const useLayers = defineStore('pult-layers', {
         },
         /** Возвращает элементы, которые поехали за роликами: день на сервере не изменился. */
         giveBack(changes: LayersStep['layers']) {
-            this.put(this.carried(returnLayers(this.shown, changes)))
+            const { card } = this
+
+            if (card) {
+                // Карточку могли двигать и дальше: её место само по себе, место элемента само по себе.
+                const own = changes.filter(({ id }) => id === card.layer.id)
+                const [layer] = returnLayers([card.layer], own)
+                const [origin = null] = card.origin ? returnLayers([card.origin], own) : []
+
+                this.card = layer ? { ...card, layer, origin } : null
+                if (!layer) this.picker = null
+            }
+            this.put(returnLayers(this.layers, changes))
             this.forget(changes.map(({ id }) => id))
         },
         /** Элементы на новых местах без правок открытой карточки. Сама она едет вместе со своим элементом. */
