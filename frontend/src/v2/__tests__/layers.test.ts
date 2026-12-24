@@ -16,8 +16,10 @@ import {
     newTrack,
     OVERLAY_FOLDER,
     overlayFolder,
+    pictureLook,
     placeSpan,
     plateOf,
+    replacePicture,
     resizeLayer,
     roomAt,
     shiftLayers,
@@ -172,6 +174,17 @@ test('после смены типа прежний текст возвраща�
     const look = { ...textLook(), text: 'Скидка' }
 
     assert.equal(withKind(withKind(look, 'shape'), 'text').text, 'Скидка')
+})
+
+test('замена картинки не двигает графику, а текст становится графикой внутри кадра', () => {
+    const picture = { path: 'b.png', name: 'b.png' }
+    const place = { x: 85, y: -20, w: 55 }
+    const graphic = { ...pictureLook({ path: 'a.png', name: 'a.png' }), ...place }
+
+    assert.deepEqual(replacePicture(graphic, picture), { ...graphic, picture })
+    const { kind, x, y, w } = replacePicture({ ...textLook(), ...place, y: 90 }, picture)
+
+    assert.deepEqual({ kind, x, y, w }, { kind: 'graphic', x: 60, y: 65, w: 30 })
 })
 
 test('фигура под текстом и сама фигура помнятся отдельно', () => {

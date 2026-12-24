@@ -190,3 +190,13 @@ test('высокая картинка уменьшается под высоту
     }
     assert.equal(fitHeight(picture, pictureBox(picture, canvas, { width: 400, height: 400 }), canvas), picture)
 })
+
+test('замена на картинку той же формы не двигает элемент за краем кадра, более высокая подгоняется', () => {
+    const look = { ...picture, y: 70, w: 90 }
+    const old = pictureBox(look, canvas, { width: 1000, height: 1000 })
+    const same = pictureBox(look, canvas, { width: 500, height: 500 })
+    const taller = pictureBox(look, canvas, { width: 500, height: 900 })
+
+    assert.equal(fitHeight(look, same, canvas, old.size[1]), look)
+    assert.notEqual(fitHeight(look, taller, canvas, old.size[1]), look)
+})

@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import { authFetchRaw } from '@/composables/authFetch'
 import { useHelper } from '@/composables/helper'
 import { randomId } from '@/composables/randomId'
-import { findBatch, forgetBatch, rememberBatch } from '@/composables/uploadBatches'
+import { batchKey, findBatch, forgetBatch, rememberBatch } from '@/composables/uploadBatches'
 import { isFinishedEarlier, sendWithRetry, UploadError } from '@/composables/uploadRetry'
 import { useAuth } from '@/stores/auth'
 
@@ -114,7 +114,7 @@ export const useFileUpload = () => {
         const currentIndex = request.currentIndex || 0
         const batchCount = request.batchCount || 1
         const fileSize = Number(file.size)
-        const uploadKey = `${request.url}\0${file.name}\0${fileSize}\0${file.lastModified}`
+        const uploadKey = batchKey(request.url, file)
         const batchId = request.batchId || findBatch(uploadKey) || randomId()
         rememberBatch(uploadKey, batchId)
         const status = await getUploadStatus(file, request, batchId)

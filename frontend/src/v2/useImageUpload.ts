@@ -97,7 +97,7 @@ export function useImageUpload({ format = 'jpg', folder = '', wrongType }: Image
 
     function cancel() {
         cancelled = true
-        active?.cancel()
+        void active?.cancel()
     }
 
     onBeforeUnmount(cancel)

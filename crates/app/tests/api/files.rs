@@ -603,3 +603,65 @@ async fn frame_strips_are_protected_like_the_files_they_show() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, r#"{"state":"failed"}"#);
 }
+
+#[tokio::test]
+#[serial]
+async fn only_the_uploader_can_cancel_an_unfinished_upload() {
+    let fixture = security_fixture().await;
+    let storage = fixture.root.join("storage");
+    let user = access_token(&fixture.state, 1).await;
+    let admin = access_token(&fixture.state, 2).await;
+    let fields = [
+        ("fileName", "clip.mp4"),
+        ("start", "0"),
+        ("end", "3"),
+        ("size", "6"),
+        ("batch_id", "one"),
+        ("chunk", "abc"),
+    ];
+    let form = fields.map(|(name, value)| {
+        format!("--example\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+    });
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::put("/api/file/1/upload?path=/")
+                .header("Authorization", format!("Bearer {user}"))
+                .header("Content-Type", "multipart/form-data; boundary=example")
+                .body(Body::from(format!("{}--example--\r\n", form.concat())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let partial = storage.join("clip.mp4.uploading");
+    let metadata = storage.join("clip.mp4.uploading.json");
+    let query = "path=/&file_name=clip.mp4&size=6&batch_id=one";
+
+    for (token, channel, expected, remains) in [
+        (None, 1, StatusCode::UNAUTHORIZED, true),
+        (Some(&user), 2, StatusCode::FORBIDDEN, true),
+        (Some(&admin), 1, StatusCode::NO_CONTENT, true),
+        (Some(&user), 1, StatusCode::NO_CONTENT, false),
+        (Some(&user), 1, StatusCode::NO_CONTENT, false),
+    ] {
+        let mut request = Request::delete(format!("/api/file/{channel}/upload?{query}"));
+
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), expected);
+        assert_eq!(partial.exists(), remains);
+        assert_eq!(metadata.exists(), remains);
+    }
+}

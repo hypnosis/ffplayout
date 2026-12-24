@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, mock, test } from 'node:test'
 
 /** The module as a freshly opened page sees it. */
 const openPage = (): Promise<typeof import('../uploadBatches.ts')> =>
@@ -61,4 +61,75 @@ test('records of abandoned uploads do not pile up', async () => {
 
     assert.equal(next.findBatch('old'), undefined)
     assert.equal(next.findBatch('file 59'), 'y')
+})
+
+const film = { target: 'target', uploadKey: 'film', batchId: 'a' }
+
+test('the next upload of a cancelled file waits for the server and gets a new id', async () => {
+    useStorage(memoryStorage())
+    const page = await openPage()
+    let answer!: (removed: boolean) => void
+    let free = false
+
+    page.rememberBatch('film', 'a')
+    void page.discardBatch({ ...film, remove: () => new Promise((resolve) => (answer = resolve)) })
+    const waiting = page.whenDiscarded('target').then(() => (free = true))
+
+    await page.whenDiscarded('another')
+    assert.equal(free, false)
+    answer(true)
+    await waiting
+    assert.equal(page.findBatch('film'), undefined)
+})
+
+test('a removal without an answer is repeated before the next upload', async () => {
+    useStorage(memoryStorage())
+    const page = await openPage()
+    let requests = 0
+    const remove = async () => {
+        if (++requests < 3) throw new TypeError('offline')
+        return true
+    }
+
+    page.rememberBatch('film', 'a')
+    await page.discardBatch({ ...film, remove })
+    await page.whenDiscarded('target')
+    assert.equal(page.findBatch('film'), 'a')
+    await page.whenDiscarded('target')
+    assert.equal(page.findBatch('film'), undefined)
+    await page.whenDiscarded('target')
+    assert.equal(requests, 3)
+})
+
+test('a server that cannot remove uploads is asked once, and the upload can be resumed', async () => {
+    useStorage(memoryStorage())
+    const page = await openPage()
+    let requests = 0
+
+    page.rememberBatch('film', 'a')
+    await page.discardBatch({ ...film, remove: async () => ++requests < 0 })
+    await page.whenDiscarded('target')
+    assert.equal(requests, 1)
+    assert.equal(page.findBatch('film'), 'a')
+})
+
+test('a late answer does not forget the id of a newer upload', async () => {
+    useStorage(memoryStorage())
+    const page = await openPage()
+
+    page.rememberBatch('film', 'b')
+    await page.discardBatch({ ...film, remove: async () => true })
+    assert.equal(page.findBatch('film'), 'b')
+})
+
+test('without a connection the next upload does not wait forever', async () => {
+    useStorage(memoryStorage())
+    const page = await openPage()
+
+    mock.timers.enable({ apis: ['setTimeout'] })
+    const waiting = page.discardBatch({ ...film, remove: () => new Promise(() => {}) })
+
+    mock.timers.tick(5000)
+    await waiting
+    mock.timers.reset()
 })

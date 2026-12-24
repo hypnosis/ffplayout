@@ -757,6 +757,12 @@ async fn host_permission_denials_apply_to_media_and_playlist_mutations_for_every
                 .header("Authorization", format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
+            Request::delete(
+                "/api/file/1/upload?path=/&file_name=media.mp4&size=1&batch_id=example",
+            )
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
         ];
 
         for request in requests {

@@ -70,6 +70,7 @@ pub fn server_routes() -> Router<AppState> {
                     "/file/{id}/upload",
                     get(upload_status)
                         .put(upload_file)
+                        .delete(cancel_upload)
                         .layer(DefaultBodyLimit::max(MAX_UPLOAD_REQUEST_SIZE)),
                 )
                 .route("/file/{id}/import", put(import_playlist))

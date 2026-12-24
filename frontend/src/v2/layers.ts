@@ -702,6 +702,13 @@ export function withKind(look: LayerLook, kind: LayerKind): LayerLook {
     return withShape(base, look.shape ?? 'rect')
 }
 
+/** Другая картинка: графика остаётся на своём месте, текст и фигура становятся графикой. */
+export function replacePicture(look: LayerLook, picture: NonNullable<LayerLook['picture']>): LayerLook {
+    const next = { ...look, picture }
+
+    return look.kind === 'graphic' && look.picture ? next : withKind(next, 'graphic')
+}
+
 /** Как слой назван на дорожке и в вопросе. */
 export function layerTitle({ kind, text, shape, picture }: LayerLook) {
     if (kind === 'text') return text?.trim() || 'Текст'

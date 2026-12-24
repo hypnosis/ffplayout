@@ -1,5 +1,7 @@
 import { authFetch, AuthFetchError, type AuthFetchOptions, authFetchRaw } from '@/composables/authFetch'
 import { createFilePreviewUrl } from '@/composables/fileAccess'
+import { randomId } from '@/composables/randomId'
+import { batchKey, discardBatch, findBatch, forgetBatch, whenDiscarded } from '@/composables/uploadBatches'
 import { UploadError } from '@/composables/uploadRetry'
 import { useFileUpload } from '@/composables/useFileUpload'
 import { useConfig } from '@/stores/config'
@@ -286,34 +288,78 @@ export interface Upload {
     /** Доля от 0 до 1. */
     progress: () => number
     done: Promise<void>
-    cancel: () => void
+    /** Останавливает отправку. Принятое остаётся на сервере, тот же файл потом догрузится. */
+    stop: () => void
+    /** Отмена человеком: останавливает отправку и удаляет принятое с сервера. Ждёт его ответа, но недолго. */
+    cancel: () => Promise<void>
 }
+
+/** Так сервер отвечает на куски отменённой загрузки. */
+const UPLOAD_CANCELLED = 'Upload was cancelled'
 
 export class UploadCancelled extends Error {}
 
 export function uploadFile(channel: number, folder: string, file: File): Upload {
     const { uploadFile: start, currentProgress } = useFileUpload()
-    let cancelled = false
-    let stop!: (reason: UploadCancelled) => void
+    const url = `/api/file/${channel}/upload?path=${encodeURIComponent(filePath(channel, folder))}`
+    const target = `${url}\0${file.name}`
+    const key = batchKey(url, file)
+    let batchId: string | undefined
+    let over = false
+    let reject!: (reason: UploadCancelled) => void
     // Между повторами проходит до 30 секунд, отмена столько ждать не должна.
-    const cancellation = new Promise<never>((_, reject) => (stop = reject))
-    const upload = async () =>
-        start(file, {
-            url: `/api/file/${channel}/upload?path=${encodeURIComponent(filePath(channel, folder))}`,
+    const cancellation = new Promise<never>((_, fail) => (reject = fail))
+    const send = () => {
+        batchId = findBatch(key) ?? randomId()
+        return start(file, {
+            url,
             method: 'PUT',
+            batchId,
             // Заголовки читаются перед каждым куском. Другого места остановить общую загрузку нет.
             get headers() {
-                if (cancelled) throw new UploadCancelled('Загрузка отменена')
+                if (over) throw new UploadCancelled('Загрузка отменена')
                 return undefined
             },
         })
-    const done = Promise.race([upload(), cancellation]).then(() => undefined)
-    const cancel = () => {
-        cancelled = true
-        stop(new UploadCancelled('Загрузка отменена'))
+    }
+    const upload = async () => {
+        // Прежнюю загрузку с этим именем отменили: пока сервер её не удалил, имя занято.
+        await whenDiscarded(target)
+        if (over) return
+        try {
+            await send()
+        } catch (error) {
+            // Отмена дошла до сервера, а его ответ — нет. Этот номер он больше не примет.
+            if (over || !isStatus(error, 409) || errorText(error) !== UPLOAD_CANCELLED) throw error
+            forgetBatch(key)
+            await send()
+        }
+    }
+    const done = Promise.race([upload(), cancellation]).then(() => void (over = true))
+    const stop = () => {
+        over = true
+        reject(new UploadCancelled('Загрузка отменена'))
+    }
+    const cancel = async () => {
+        if (over) return
+        stop()
+        if (!batchId) return
+        const query = new URLSearchParams({ file_name: file.name, size: String(file.size), batch_id: batchId })
+        const remove = async () => {
+            try {
+                await request(`${url}&${query}`, { method: 'DELETE' })
+                return true
+            } catch (error) {
+                // Старый сервер удалять загрузки не умеет.
+                if (isStatus(error, 404) || isStatus(error, 405)) return false
+                throw error
+            }
+        }
+
+        await discardBatch({ target, uploadKey: key, batchId, remove })
     }
 
-    return { progress: () => currentProgress.value / 100, done, cancel }
+    return { progress: () => currentProgress.value / 100, done, stop, cancel }
 }
 
 // Подключения и настройки канала

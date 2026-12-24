@@ -100,11 +100,14 @@ export function pictureBox(look: LayerLook, canvas: Size, { width, height }: Pic
 /** Поле сверху и снизу у картинки, которую подогнали под высоту кадра, проценты. */
 const FIT_MARGIN = 8
 
-/** Картинка, которая не помещается в кадр по высоте, становится меньше. `box` — где она сейчас. */
-export function fitHeight(look: LayerLook, { position, size }: LayerBox, canvas: Size): LayerLook {
+/**
+ * Картинка, которая не помещается в кадр по высоте, становится меньше. `box` — где она сейчас, `before` — высота
+ * прежней картинки на этом месте: если новая не выше, она остаётся как есть.
+ */
+export function fitHeight(look: LayerLook, { position, size }: LayerBox, canvas: Size, before = 0): LayerLook {
     const height = 100 - 2 * FIT_MARGIN
     const tall = (size[1] / canvas[1]) * 100
-    if (tall <= height || position[1] + size[1] <= canvas[1]) return look
+    if (size[1] <= before || tall <= height || position[1] + size[1] <= canvas[1]) return look
 
     return { ...look, y: FIT_MARGIN, w: ((size[0] / canvas[0]) * 100 * height) / tall }
 }

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -57,6 +57,9 @@ const SPACE_RESERVATION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const ACTIVE_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const UPLOAD_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_BATCH_ID_LENGTH: usize = 128;
+/// Chunks sent before a cancellation can still arrive during this time.
+const CANCELLED_UPLOAD_MEMORY: Duration = Duration::from_secs(10 * 60);
+const MAX_CANCELLED_UPLOADS: usize = 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct UploadStatusQuery {
@@ -75,6 +78,9 @@ pub struct UploadStatus {
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedUpload {
     user_id: i32,
+    /// Missing in files written by older versions.
+    #[serde(default)]
+    batch_id: Option<String>,
     total_size: u64,
     ranges: Vec<(u64, u64)>,
 }
@@ -86,6 +92,7 @@ struct UploadState {
     total_size: u64,
     ranges: Vec<Range<u64>>,
     finalizing: bool,
+    cancelled: bool,
     last_activity: Instant,
 }
 
@@ -113,10 +120,21 @@ pub(super) struct Upload {
     metadata_file: PathBuf,
 }
 
+#[derive(Debug)]
+struct CancelledUpload {
+    output_file: PathBuf,
+    user_id: i32,
+    batch_id: String,
+    cancelled_at: Instant,
+}
+
 type UploadMap = HashMap<PathBuf, Upload>;
 
 static UPLOADS: LazyLock<Mutex<UploadMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static UPLOAD_CREATION: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+/// Oldest first.
+static CANCELLED_UPLOADS: LazyLock<Mutex<VecDeque<CancelledUpload>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
 static LAST_UPLOAD_PRUNE: LazyLock<Mutex<Instant>> = LazyLock::new(|| Mutex::new(Instant::now()));
 
 pub(super) fn sanitize_upload_filename(filename: &str) -> Result<String, ServiceError> {
@@ -287,6 +305,7 @@ fn metadata_path(temp_file: &Path) -> PathBuf {
 async fn persist_upload(upload: &Upload, state: &UploadState) -> Result<(), ServiceError> {
     let persisted = PersistedUpload {
         user_id: state.user_id,
+        batch_id: Some(state.batch_id.clone()),
         total_size: state.total_size,
         ranges: state
             .ranges
@@ -315,12 +334,19 @@ async fn active_upload(
     };
 
     let mut state = upload.state.lock().await;
+    if state.cancelled {
+        return Ok(None);
+    }
     if state.user_id != user_id || state.total_size != total_size {
         return Err(ServiceError::Conflict(
             "Upload metadata does not match the existing upload".to_string(),
         ));
     }
     if state.batch_id != batch_id {
+        // A late chunk of a cancelled upload must not take over the one that follows it.
+        if is_cancelled(output_file, batch_id, user_id).await {
+            return Err(cancelled_error());
+        }
         if state.ranges.is_empty() && !state.finalizing {
             state.batch_id = batch_id.to_string();
         } else {
@@ -397,8 +423,107 @@ fn restored_state(
         total_size,
         ranges,
         finalizing: false,
+        cancelled: false,
         last_activity: Instant::now(),
     })
+}
+
+fn cancelled_error() -> ServiceError {
+    ServiceError::Conflict("Upload was cancelled".to_string())
+}
+
+fn remember_cancelled(cancelled: &mut VecDeque<CancelledUpload>, upload: CancelledUpload) {
+    let now = upload.cancelled_at;
+    cancelled.push_back(upload);
+
+    while cancelled.len() > MAX_CANCELLED_UPLOADS
+        || cancelled.front().is_some_and(|oldest| {
+            now.saturating_duration_since(oldest.cancelled_at) >= CANCELLED_UPLOAD_MEMORY
+        })
+    {
+        cancelled.pop_front();
+    }
+}
+
+async fn is_cancelled(output_file: &Path, batch_id: &str, user_id: i32) -> bool {
+    CANCELLED_UPLOADS.lock().await.iter().any(|upload| {
+        upload.output_file == output_file
+            && upload.user_id == user_id
+            && upload.batch_id == batch_id
+            && upload.cancelled_at.elapsed() < CANCELLED_UPLOAD_MEMORY
+    })
+}
+
+async fn remove_if_exists(path: &Path) -> Result<(), ServiceError> {
+    match fs::remove_file(path).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Tells whether files left by an earlier server run belong to this upload.
+async fn is_stored_upload(
+    metadata_file: &Path,
+    batch_id: &str,
+    user_id: i32,
+    total_size: u64,
+) -> bool {
+    let Ok(data) = fs::read(metadata_file).await else {
+        return false;
+    };
+
+    serde_json::from_slice::<PersistedUpload>(&data).is_ok_and(|stored| {
+        stored.user_id == user_id
+            && stored.total_size == total_size
+            && stored.batch_id.is_none_or(|stored| stored == batch_id)
+    })
+}
+
+/// Removes an unfinished upload of this user together with its files. Uploads of others, uploads under another
+/// batch id and files that are already complete stay untouched.
+pub(super) async fn cancel_upload(
+    total_size: u64,
+    output_file: &Path,
+    batch_id: &str,
+    user_id: i32,
+) -> Result<(), ServiceError> {
+    // Holding this until the files are gone keeps late chunks and the next upload from starting in between.
+    let _creation_guard = UPLOAD_CREATION.lock().await;
+    remember_cancelled(
+        &mut *CANCELLED_UPLOADS.lock().await,
+        CancelledUpload {
+            output_file: output_file.to_path_buf(),
+            user_id,
+            batch_id: batch_id.to_string(),
+            cancelled_at: Instant::now(),
+        },
+    );
+
+    let temp_file = uploading_path(output_file);
+    let metadata_file = metadata_path(&temp_file);
+    let upload = UPLOADS.lock().await.get(output_file).cloned();
+    if let Some(upload) = upload {
+        let mut state = upload.state.lock().await;
+        if state.user_id != user_id
+            || state.batch_id != batch_id
+            || state.total_size != total_size
+            || state.finalizing
+        {
+            return Ok(());
+        }
+        state.cancelled = true;
+        drop(state);
+        remove_tracked_upload(output_file, &upload).await;
+    } else if !is_stored_upload(&metadata_file, batch_id, user_id, total_size).await {
+        return Ok(());
+    }
+
+    // The metadata goes last: with it a failed removal can be repeated.
+    remove_if_exists(&temp_file).await?;
+    remove_if_exists(&metadata_file).await?;
+    info!("Upload cancelled: {output_file:?}");
+
+    Ok(())
 }
 
 pub(super) async fn get_or_create_upload(
@@ -415,6 +540,9 @@ pub(super) async fn get_or_create_upload(
     let _creation_guard = UPLOAD_CREATION.lock().await;
     if let Some(upload) = active_upload(output_file, batch_id, user_id, total_size).await? {
         return Ok(upload);
+    }
+    if is_cancelled(output_file, batch_id, user_id).await {
+        return Err(cancelled_error());
     }
     if fs::try_exists(output_file).await? {
         return Err(ServiceError::Conflict(format!(
@@ -458,6 +586,7 @@ pub(super) async fn get_or_create_upload(
             total_size,
             ranges: Vec::new(),
             finalizing: false,
+            cancelled: false,
             last_activity: Instant::now(),
         }
     };
@@ -483,6 +612,9 @@ pub(super) async fn write_upload_chunk(
     chunk_data: &[u8],
 ) -> Result<bool, ServiceError> {
     let mut state = upload.state.lock().await;
+    if state.cancelled {
+        return Err(cancelled_error());
+    }
     state.last_activity = Instant::now();
 
     if state.finalizing {
@@ -636,6 +768,7 @@ mod tests {
             total_size: 10,
             ranges: vec![0..3, 5..6],
             finalizing: false,
+            cancelled: false,
             last_activity: now,
         };
 
@@ -796,5 +929,178 @@ mod tests {
         fs::remove_file(&upload.temp_file).await.unwrap();
         fs::remove_file(&upload.metadata_file).await.unwrap();
         fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_removes_the_files_and_refuses_late_chunks() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).await.unwrap();
+        let output = directory.join("video.mp4");
+        let upload = get_or_create_upload(6, &output, "batch-a", 7)
+            .await
+            .unwrap();
+        write_upload_chunk(&upload, 0, 3, b"abc").await.unwrap();
+
+        // Twice, as a repeated request does.
+        for _ in 0..2 {
+            cancel_upload(6, &output, "batch-a", 7).await.unwrap();
+        }
+
+        // One chunk already held the upload, the other one arrives only now.
+        assert!(write_upload_chunk(&upload, 3, 6, b"def").await.is_err());
+        assert!(
+            get_or_create_upload(6, &output, "batch-a", 7)
+                .await
+                .is_err()
+        );
+        assert!(!UPLOADS.lock().await.contains_key(&output));
+        assert!(!fs::try_exists(&upload.temp_file).await.unwrap());
+        assert!(!fs::try_exists(&upload.metadata_file).await.unwrap());
+
+        let next = get_or_create_upload(3, &output, "batch-b", 8)
+            .await
+            .unwrap();
+        assert!(write_upload_chunk(&next, 0, 3, b"new").await.unwrap());
+        finalize_upload(&output, &next).await.unwrap();
+        cancel_upload(3, &output, "batch-b", 8).await.unwrap();
+        assert_eq!(fs::read(&output).await.unwrap(), b"new");
+
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_chunk_of_a_cancelled_upload_does_not_take_over_the_next_one() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).await.unwrap();
+        let output = directory.join("video.mp4");
+        get_or_create_upload(6, &output, "batch-a", 7)
+            .await
+            .unwrap();
+        cancel_upload(6, &output, "batch-a", 7).await.unwrap();
+        get_or_create_upload(6, &output, "batch-b", 7)
+            .await
+            .unwrap();
+
+        assert!(
+            get_or_create_upload(6, &output, "batch-a", 7)
+                .await
+                .is_err()
+        );
+        let next = get_or_create_upload(6, &output, "batch-b", 7)
+            .await
+            .unwrap();
+        assert!(write_upload_chunk(&next, 0, 6, b"abcdef").await.unwrap());
+        finalize_upload(&output, &next).await.unwrap();
+        assert_eq!(fs::read(&output).await.unwrap(), b"abcdef");
+
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chunks_waiting_during_a_cancellation_leave_nothing_behind() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).await.unwrap();
+        let output = directory.join("video.mp4");
+        let upload = get_or_create_upload(6, &output, "batch-a", 7)
+            .await
+            .unwrap();
+        write_upload_chunk(&upload, 0, 2, b"ab").await.unwrap();
+
+        // Both requests queue up behind a chunk that is being written, in either order.
+        let writing = upload.state.lock().await;
+        let mut cancelling = Box::pin(cancel_upload(6, &output, "batch-a", 7));
+        let mut chunk = Box::pin(write_upload_chunk(&upload, 2, 4, b"cd"));
+        while !is_cancelled(&output, "batch-a", 7).await {
+            assert!(futures_util::poll!(&mut cancelling).is_pending());
+        }
+        assert!(futures_util::poll!(&mut chunk).is_pending());
+        drop(writing);
+        let (cancelled, _) = tokio::join!(cancelling, chunk);
+
+        cancelled.unwrap();
+        assert!(!fs::try_exists(&upload.temp_file).await.unwrap());
+        assert!(!fs::try_exists(&upload.metadata_file).await.unwrap());
+
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_spares_other_uploads_and_a_file_being_finished() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).await.unwrap();
+        let output = directory.join("video.mp4");
+        let upload = get_or_create_upload(6, &output, "batch-a", 7)
+            .await
+            .unwrap();
+        write_upload_chunk(&upload, 0, 3, b"abc").await.unwrap();
+
+        cancel_upload(6, &output, "batch-a", 8).await.unwrap();
+        cancel_upload(6, &output, "batch-b", 7).await.unwrap();
+        assert!(write_upload_chunk(&upload, 3, 6, b"def").await.unwrap());
+
+        cancel_upload(6, &output, "batch-a", 7).await.unwrap();
+        finalize_upload(&output, &upload).await.unwrap();
+        assert_eq!(fs::read(&output).await.unwrap(), b"abcdef");
+
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_after_a_restart_removes_only_own_files() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).await.unwrap();
+        let output = directory.join("video.mp4");
+        let upload = get_or_create_upload(6, &output, "batch-a", 7)
+            .await
+            .unwrap();
+        write_upload_chunk(&upload, 0, 3, b"abc").await.unwrap();
+        remove_tracked_upload(&output, &upload).await;
+
+        cancel_upload(6, &output, "batch-a", 8).await.unwrap();
+        cancel_upload(5, &output, "batch-a", 7).await.unwrap();
+        cancel_upload(6, &output, "batch-b", 7).await.unwrap();
+        assert!(fs::try_exists(&upload.temp_file).await.unwrap());
+        assert!(fs::try_exists(&upload.metadata_file).await.unwrap());
+
+        cancel_upload(6, &output, "batch-a", 7).await.unwrap();
+        assert!(!fs::try_exists(&upload.temp_file).await.unwrap());
+        assert!(!fs::try_exists(&upload.metadata_file).await.unwrap());
+
+        // Metadata of an older version has no batch id.
+        fs::write(&upload.temp_file, b"abc").await.unwrap();
+        fs::write(
+            &upload.metadata_file,
+            br#"{"user_id":7,"total_size":6,"ranges":[[0,3]]}"#,
+        )
+        .await
+        .unwrap();
+        cancel_upload(6, &output, "batch-c", 7).await.unwrap();
+        assert!(!fs::try_exists(&upload.temp_file).await.unwrap());
+        assert!(!fs::try_exists(&upload.metadata_file).await.unwrap());
+
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[test]
+    fn memory_of_cancelled_uploads_is_limited() {
+        let now = Instant::now();
+        let mut cancelled = VecDeque::new();
+        let mut remember = |cancelled_at| {
+            let upload = CancelledUpload {
+                output_file: PathBuf::from("video.mp4"),
+                user_id: 1,
+                batch_id: "batch".to_string(),
+                cancelled_at,
+            };
+
+            remember_cancelled(&mut cancelled, upload);
+            cancelled.len()
+        };
+
+        for _ in 0..MAX_CANCELLED_UPLOADS + 5 {
+            remember(now);
+        }
+        assert_eq!(remember(now), MAX_CANCELLED_UPLOADS);
+        assert_eq!(remember(now + CANCELLED_UPLOAD_MEMORY), 1);
     }
 }

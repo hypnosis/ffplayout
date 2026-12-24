@@ -30,12 +30,12 @@ import {
     placeSpan,
     type PlacedPicture,
     present,
+    replacePicture,
     shiftLayers,
     showsPicture,
     type TimeLimits,
     type Track,
     tracksOf,
-    withKind,
     withChanges,
 } from '../layers'
 import {
@@ -111,6 +111,8 @@ export interface LayerCard {
     gone?: string
     /** Картинку только что выбрали, под высоту кадра её ещё не подгоняли. */
     picked?: boolean
+    /** Высота картинки на кадре в пикселях, когда она последний раз открылась. */
+    height?: number
 }
 
 export interface LayerUse {
@@ -1134,17 +1136,22 @@ export const useLayers = defineStore('pult-layers', {
             if (!card) return
             const { layer } = card
             const missing = layer.missing && look.kind === 'graphic' && look.picture?.path === layer.look.picture?.path
-            const picked = card.picked || (look.kind === 'graphic' && layer.look.kind !== 'graphic')
+            const turned = look.kind === 'graphic' && layer.look.kind !== 'graphic'
+            const picked = card.picked || turned
+            const height = turned ? undefined : card.height
 
-            this.card = { ...card, picked, layer: { ...(missing ? layer : present(layer)), look } }
+            this.card = { ...card, picked, height, layer: { ...(missing ? layer : present(layer)), look } }
         },
-        /** Выбранная картинка открылась и встала в `box`: слишком высокую уменьшает под кадр. */
+        /** Картинка открылась и встала в `box`: только что выбранную и слишком высокую уменьшает под кадр. */
         fitPicked(box: LayerBox) {
             const { card } = this
-            if (!card?.picked || card.layer.look.kind !== 'graphic') return
+            if (card?.layer.look.kind !== 'graphic') return
+            const { picked, height } = card
 
-            this.card = { ...card, picked: false }
-            const look = fitHeight(card.layer.look, box, this.canvas)
+            card.height = box.size[1]
+            if (!picked) return
+            card.picked = false
+            const look = fitHeight(card.layer.look, box, this.canvas, height)
             if (look !== card.layer.look) this.editCard(look)
         },
         /** «Готово». Без своих правок только закрывает: элемент мог измениться в другом окне. */
@@ -1223,9 +1230,10 @@ export const useLayers = defineStore('pult-layers', {
             this.picker = null
             if (picker === 'replace') {
                 if (!card) return
-                const look = withKind({ ...card.layer.look, picture }, 'graphic')
+                const look = replacePicture(card.layer.look, picture)
+                const height = card.layer.look.kind === 'graphic' ? card.height : undefined
 
-                this.card = { ...card, layer: { ...present(card.layer), look }, gone: undefined, picked: true }
+                this.card = { ...card, layer: { ...present(card.layer), look }, gone: undefined, picked: true, height }
             } else if (picker) {
                 const { limits } = this
 

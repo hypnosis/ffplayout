@@ -364,6 +364,45 @@ pub async fn upload_file(
     Ok(StatusCode::OK)
 }
 
+/// **Cancel an unfinished upload**
+///
+/// Takes the same parameters as the upload status. Succeeds as well when there is nothing to cancel.
+///
+/// ```BASH
+/// curl -X DELETE 'http://127.0.0.1:8787/api/file/1/upload?path=folder&file_name=file.mp4&size=1024&batch_id=<ID>' \
+/// -H 'Authorization: Bearer <TOKEN>'
+/// ```
+pub async fn cancel_upload(
+    Extension(permissions): Extension<Permissions>,
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+    user: AuthUser,
+    details: AuthDetails<Role>,
+    Query(query): Query<UploadStatusQuery>,
+) -> Result<StatusCode, ServiceError> {
+    ensure_any_authority(
+        &details,
+        &[&Role::GlobalAdmin, &Role::ChannelAdmin, &Role::User],
+    )?;
+    user.ensure_channel_or_admin(id)?;
+    require(permissions.media.upload, "Uploading media")?;
+
+    let protected = protected_playlist_paths(&state, permissions).await?;
+
+    let manager = {
+        let guard = state.controller.read().await;
+        guard.get(id)
+    }
+    .ok_or_else(|| ServiceError::BadRequest(format!("Channel {id} not found!")))?;
+
+    manager
+        .storage
+        .cancel_upload(&query, user.id, &protected)
+        .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn create_file_access_token(
     real_ip: RealIp,
     State(state): State<AppState>,

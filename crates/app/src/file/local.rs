@@ -22,9 +22,9 @@ use tokio_stream::StreamExt;
 use crate::file::{
     MoveObject, PathObject, VideoFile, norm_abs_path,
     upload::{
-        UploadStatus, UploadStatusQuery, check_free_space, finalize_upload, get_or_create_upload,
-        received_ranges, sanitize_upload_filename, validate_chunk, validate_upload_metadata,
-        write_upload_chunk,
+        UploadStatus, UploadStatusQuery, cancel_upload, check_free_space, finalize_upload,
+        get_or_create_upload, received_ranges, sanitize_upload_filename, validate_chunk,
+        validate_upload_metadata, write_upload_chunk,
     },
     watcher::watch,
 };
@@ -343,6 +343,20 @@ impl LocalStorage {
         Ok(UploadStatus {
             received_ranges: received_ranges(&upload).await,
         })
+    }
+
+    pub async fn cancel_upload(
+        &self,
+        query: &UploadStatusQuery,
+        user_id: i32,
+        protected: &[PathBuf],
+    ) -> Result<(), ServiceError> {
+        let file_name = sanitize_upload_filename(&query.file_name)?;
+        validate_upload_metadata(query.size, &query.batch_id)?;
+        let output_file = self.upload_output_file(&query.path, &file_name).await?;
+        protect_playlist_paths(&output_file, protected)?;
+
+        cancel_upload(query.size, &output_file, &query.batch_id, user_id).await
     }
 
     pub async fn upload(

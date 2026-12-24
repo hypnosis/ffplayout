@@ -111,7 +111,7 @@ export const useMedia = defineStore('pult-media', {
             if (this.channel !== channel) {
                 session++
                 walking = false
-                active?.upload.cancel()
+                active?.upload.stop()
                 waiting.clear()
                 measuring = false
                 clearTimeout(measureTimer)
@@ -590,7 +590,7 @@ export const useMedia = defineStore('pult-media', {
                 else ui.say(`«${label}» загружен, но сервер не смог его прочитать`, true)
             } catch (error) {
                 // Остальные потоки этого файла иначе продолжили бы отправку.
-                upload.cancel()
+                upload.stop()
                 if (!(error instanceof api.UploadCancelled)) ui.fail(`«${label}» не загружен`, error)
             } finally {
                 clearInterval(timer)
@@ -598,10 +598,17 @@ export const useMedia = defineStore('pult-media', {
                 this.uploads = this.uploads.filter((entry) => entry.id !== id)
             }
         },
-        cancelUpload(id: number) {
+        async cancelUpload(id: number) {
+            const own = session
+            const item = this.uploads.find((entry) => entry.id === id)
+            const cancelling = active?.id === id ? active.upload.cancel() : undefined
+
             waiting.delete(id)
-            if (active?.id === id) active.upload.cancel()
             this.uploads = this.uploads.filter((entry) => entry.id !== id)
+            if (!item || !cancelling) return
+            await cancelling
+            // Отмена могла опоздать: последний кусок уже дошёл, и файл готов.
+            if (own === session) await this.load(item.folder)
         },
     },
 })
