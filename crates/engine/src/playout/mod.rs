@@ -40,6 +40,7 @@ const LOGO_FADE_SECONDS: f64 = 1.0;
 const MEDIA_FADE_SECONDS: f64 = 1.0;
 const MEDIA_DURATION_TOLERANCE_US: i64 = 500_000;
 const MIN_LOOP_REMAINING_SECONDS: f64 = 3.0;
+const MIN_LOOP_TAIL_SECONDS: f64 = 0.5;
 
 #[derive(Debug)]
 pub(crate) struct PlaybackSkipped;
@@ -368,7 +369,10 @@ fn play_looped_clip<O: FrameOutput>(
         let before_video_pts = timeline.video_pts;
         let before_audio_pts = timeline.audio_pts;
         let ictx = input_options.open(path, Some(playback_control))?;
-        let seek = first_iteration.then_some(seek_seconds).flatten();
+        let seek = first_iteration
+            .then_some(seek_seconds)
+            .flatten()
+            .map(|seconds| loop_offset(seconds, ictx.duration()));
         let mut copy_audio = copy_audio_path
             .map(|audio_path| {
                 let origin = selected_video_stream(&ictx, true)
@@ -433,6 +437,24 @@ fn play_looped_clip<O: FrameOutput>(
     }
 
     Ok(())
+}
+
+/// Position inside a repeated file for a seek past its end. `duration_us` is not positive when the length is unknown.
+fn loop_offset(seek_seconds: f64, duration_us: i64) -> f64 {
+    let duration = duration_us as f64 / 1_000_000.0;
+
+    if duration <= 0.0 || seek_seconds < duration {
+        return seek_seconds;
+    }
+
+    let offset = seek_seconds % duration;
+
+    // The last frames may not decode after a seek, so the next repeat starts instead.
+    if duration - offset < MIN_LOOP_TAIL_SECONDS {
+        0.0
+    } else {
+        offset
+    }
 }
 
 fn should_play_loop_iteration(
@@ -3253,7 +3275,7 @@ mod tests {
         AudioDecoder, FrameRateConverter, InputPlaybackOptions, LogoFade, LogoFadePlan,
         MediaContinuation, MediaFadePlan, PlaybackControl, Rational, Timeline, VideoDecoder,
         apply_audio_fade, fallback_video_time_base, fit_dimensions, has_valid_time_base,
-        padding_to_sync, parse_duration_us, play_clip, play_clip_with_external_audio,
+        loop_offset, padding_to_sync, parse_duration_us, play_clip, play_clip_with_external_audio,
         play_opened_input, resample_audio_frame, should_loop_input, should_play_loop_iteration,
         single_frame_repeat_frames, synchronize_after_skip, synchronize_declared_stream_ends,
         video_frame_needs_write, write_padding_video_frames,
@@ -4047,6 +4069,39 @@ mod tests {
         assert!(should_play_loop_iteration(true, 0.5, 0.04));
         assert!(!should_play_loop_iteration(false, 2.999, 0.04));
         assert!(should_play_loop_iteration(false, 3.0, 0.04));
+    }
+
+    #[test]
+    fn loop_offset_wraps_only_past_the_end_of_the_file() {
+        assert_eq!(loop_offset(12.0, 30_000_000), 12.0);
+        assert_eq!(loop_offset(29.9, 30_000_000), 29.9);
+        assert_eq!(loop_offset(30.0, 30_000_000), 0.0);
+        assert_eq!(loop_offset(1_412.0, 30_000_000), 2.0);
+        assert_eq!(loop_offset(59.8, 30_000_000), 0.0);
+        assert_eq!(loop_offset(1_412.0, i64::MIN), 1_412.0);
+    }
+
+    #[test]
+    fn short_clip_resumed_past_its_end_keeps_repeating() {
+        let cfg = OutputConfig::new(320, 240, 25, 48_000);
+        let mut timeline = Timeline::new();
+        let mut output = RecordingOutput::default();
+
+        play_clip(
+            &media_mix_asset("short_video.mp4"),
+            &cfg,
+            &mut timeline,
+            &mut output,
+            Some(1_000.0),
+            Some(16.0),
+            None,
+            LogoFade::default(),
+            &PlaybackControl::default(),
+        )
+        .unwrap();
+
+        assert!((399..=402).contains(&timeline.video_pts));
+        assert!((399..=402).contains(&output.video_frames.len()));
     }
 
     #[test]
