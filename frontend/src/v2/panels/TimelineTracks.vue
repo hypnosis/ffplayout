@@ -736,33 +736,4 @@ watch(
         pointer-events: none;
     }
 }
-.pult .layer-menu {
-    position: fixed;
-    z-index: 50;
-    width: 236px;
-    padding: 6px;
-    border: 1px solid #5c5c5c;
-    border-radius: 10px;
-    background: #3a3a3a;
-    box-shadow: 0 10px 30px #000a;
-    button {
-        display: flex;
-        gap: 11px;
-        align-items: center;
-        width: 100%;
-        min-height: 44px;
-        padding: 0 10px;
-        border-radius: 7px;
-    }
-    button:hover,
-    button:focus-visible {
-        background: #1f66c1;
-    }
-    svg {
-        flex: none;
-        width: 22px;
-        height: 22px;
-        fill: currentColor;
-    }
-}
 </style>

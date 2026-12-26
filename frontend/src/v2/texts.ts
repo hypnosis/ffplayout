@@ -17,6 +17,7 @@ export const TEXTS = {
     cancel: 'Отмена',
     add: 'Добавить',
     remove: 'Удалить',
+    rename: 'Переименовать',
     retry: 'Повторить',
     lock: 'Закрыть замок',
     unlock: 'Открыть замок',

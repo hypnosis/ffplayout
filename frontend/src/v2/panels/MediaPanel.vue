@@ -4,7 +4,6 @@ import { computed, nextTick, ref, shallowRef, useTemplateRef, watch } from 'vue'
 
 import { baseName, countFiles, folderLoss, isClip, parentPath, PICTURE_EXTENSIONS } from '../media'
 import PultIcon from '../PultIcon.vue'
-import RemoveButton from '../RemoveButton.vue'
 import { isInside } from '../schedule'
 import { useBroadcast } from '../stores/broadcast'
 import { type LayerUse, useLayers } from '../stores/layers'
@@ -67,6 +66,7 @@ const targetFolder = computed(() => {
     return selection.value.type === 'folder' ? selection.value.path : parentPath(selection.value.path)
 })
 const target = computed(() => baseName(targetFolder.value))
+const newFolderHint = computed(() => (target.value ? `Новая папка в «${target.value}»` : 'Новая папка'))
 const accept = computed(() => {
     const videos = media.extensions.map((item) => `.${item}`)
 
@@ -111,17 +111,19 @@ watch(selectedFile, (file, before) => {
 async function createFolder() {
     const path = await media.createFolder(targetFolder.value)
     if (path === false) return
-    selection.value = { type: 'folder', path }
+    const folder: MediaSelection = { type: 'folder', path }
+
+    view.value = 'folders'
+    selection.value = folder
     await list.value?.show(path)
     list.value?.openFolder(path)
-    list.value?.startRename()
+    list.value?.startRename(folder)
 }
 
 async function moveTo(item: MediaSelection, folder: string) {
     const path = await media.moveTo(item, folder)
-    if (path === false) return
-    selection.value = { type: item.type, path }
-    list.value?.openFolder(folder)
+    // Не выбираем: выбранный ролик открылся бы в плеере.
+    if (path !== false) await list.value?.show(path)
 }
 
 /**
@@ -147,9 +149,8 @@ async function checkRemoval(item: MediaSelection): Promise<{ block: string; uses
     }
 }
 
-async function askRemoval() {
-    const item = selection.value
-    if (!item || !can('delete') || media.busy !== null) return
+async function askRemoval(item: MediaSelection) {
+    if (!can('delete') || media.busy !== null) return
     /** Причина отказа, `null` — ещё проверяем. */
     const block = ref<string | null>(null)
     const uses = ref<LayerUse[]>([])
@@ -293,7 +294,9 @@ watch(
             uploads
             :over="overFolder"
             :add="{ allowed: schedule.addHint === undefined, hint: addHint }"
+            menu
             :can-rename="canMove"
+            :can-remove="can('delete')"
             :drag-files="broadcast.online"
             :drag-folders="canMove"
             :playhead="playhead"
@@ -302,6 +305,19 @@ watch(
             @add="schedule.add($event)"
             @remove="askRemoval"
         >
+            <template #tools>
+                <button
+                    ref="newFolder"
+                    type="button"
+                    class="new-folder"
+                    :aria-label="newFolderHint"
+                    :title="newFolderHint"
+                    :disabled="!can('create_directory') || media.busy !== null"
+                    @click="createFolder"
+                >
+                    <PultIcon name="folderPlus" />
+                </button>
+            </template>
             <template #between>
                 <MiniPlayer
                     v-if="selectedFile"
@@ -332,51 +348,18 @@ watch(
             </template>
         </MediaList>
 
-        <button v-if="!compact" type="button" class="upl" :disabled="!canUpload" @click="picker?.click()">
+        <button
+            type="button"
+            class="upl"
+            :title="compact ? uploadHint : undefined"
+            :disabled="!canUpload"
+            @click="picker?.click()"
+        >
             <PultIcon name="plus" />
             <b>Загрузить</b>
-            <small>{{ uploadHint }}</small>
+            <small v-if="!compact">{{ uploadHint }}</small>
         </button>
         <input ref="picker" type="file" :accept="accept" multiple hidden @change="pickFiles" />
-        <div class="fb">
-            <button
-                v-if="compact"
-                type="button"
-                class="sq"
-                aria-label="Загрузить"
-                :title="`Загрузить. ${uploadHint}`"
-                :disabled="!canUpload"
-                @click="picker?.click()"
-            >
-                <PultIcon name="plus" />
-            </button>
-            <button
-                v-if="view === 'folders'"
-                ref="newFolder"
-                type="button"
-                :title="target ? `Новая папка в «${target}»` : 'Новая папка'"
-                :disabled="!can('create_directory') || media.busy !== null"
-                @click="createFolder"
-            >
-                <PultIcon name="folderPlus" />Папка
-            </button>
-            <span class="sp" />
-            <button
-                type="button"
-                class="sq"
-                aria-label="Переименовать"
-                title="Переименовать"
-                :disabled="!selection || !canMove || media.busy !== null"
-                @click="list?.startRename()"
-            >
-                <PultIcon name="pencil" />
-            </button>
-            <RemoveButton
-                class="sq"
-                :disabled="!selection || !can('delete') || media.busy !== null"
-                @click="askRemoval"
-            />
-        </div>
 
         <MediaPreview
             v-if="enlarged && selectedFile"
@@ -399,13 +382,34 @@ watch(
     &.compact .mlist {
         flex: 1 0 132px;
     }
-    @media (pointer: coarse), (max-width: 600px) {
-        .fb button {
-            min-height: 40px;
+    &.compact .upl {
+        flex: none;
+        flex-direction: row;
+        gap: 7px;
+        min-height: 40px;
+        svg {
+            width: 20px;
+            height: 20px;
         }
-        .fb .sq {
-            width: 40px;
-        }
+    }
+    .new-folder {
+        flex: none;
+        display: grid;
+        place-items: center;
+        width: 40px;
+        height: 40px;
+        border-radius: 6px;
+    }
+    .new-folder:hover:enabled {
+        background: var(--up);
+    }
+    .new-folder:disabled {
+        opacity: 0.35;
+    }
+    .new-folder svg {
+        width: 22px;
+        height: 22px;
+        fill: currentColor;
     }
 }
 </style>

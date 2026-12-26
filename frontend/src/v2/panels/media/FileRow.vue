@@ -6,6 +6,7 @@ import { baseName, durationText, isPicture, pictureFormat } from '../../media'
 import { toClipSource } from '../../stores/media'
 import type { ClipSource, MediaFile } from '../../types'
 import { nearestFrame } from '../../strip'
+import PultIcon from '../../PultIcon.vue'
 import { startDrag } from '../../useDrag'
 import { useFrame } from '../../useFrame'
 import { useStrip } from '../../useStrip'
@@ -20,11 +21,14 @@ const props = defineProps<{
     canDrag: boolean
     /** Кнопка «+». Без неё ролик на таймлайн отсюда не ставят. */
     add?: { allowed: boolean; hint: string }
+    /** Кнопка «⋯» с действиями над файлом. */
+    menu?: boolean
     /** Место плеера, если в нём открыт этот ролик. */
     playhead: number | null
 }>()
 const emit = defineEmits<{
     add: [clip: ClipSource]
+    menu: [button: HTMLElement]
     renamed: [name: string | null]
     /** Щелчок по миниатюре: выбрать с этого места. */
     pick: [seconds: number]
@@ -95,7 +99,7 @@ function onPointerdown(event: PointerEvent) {
     <div
         ref="root"
         class="li"
-        :class="{ wide: !hasAdd, img: picture }"
+        :class="{ wide: !hasAdd && !menu, img: picture }"
         role="option"
         tabindex="0"
         @pointerenter="near = $event.pointerType === 'mouse'"
@@ -125,15 +129,28 @@ function onPointerdown(event: PointerEvent) {
                 </small>
             </template>
         </span>
-        <button
-            v-if="add && hasAdd"
-            type="button"
-            :aria-label="`Поставить: ${file.name}. ${add.hint}`"
-            :title="add.hint"
-            :disabled="!add.allowed"
-            @click.stop="emit('add', toClipSource(file))"
-        >
-            +
-        </button>
+        <span v-if="menu || hasAdd" class="acts">
+            <button
+                v-if="menu"
+                type="button"
+                class="more"
+                aria-haspopup="menu"
+                :aria-label="`Действия: ${file.name}`"
+                title="Действия"
+                @click.stop="emit('menu', $event.currentTarget as HTMLElement)"
+            >
+                <PultIcon name="dots" />
+            </button>
+            <button
+                v-if="add && hasAdd"
+                type="button"
+                :aria-label="`Поставить: ${file.name}. ${add.hint}`"
+                :title="add.hint"
+                :disabled="!add.allowed"
+                @click.stop="emit('add', toClipSource(file))"
+            >
+                +
+            </button>
+        </span>
     </div>
 </template>

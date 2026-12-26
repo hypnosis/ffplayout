@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, ref, shallowRef, useTemplateRef, watch } from 'vue'
 
 import {
     extensionOf,
@@ -14,9 +14,10 @@ import {
     type TreeState,
     withoutExtension,
 } from '../../media'
+import PopMenu from '../../PopMenu.vue'
 import PultIcon from '../../PultIcon.vue'
 import { isInside } from '../../schedule'
-import { type MediaSelection, useMedia } from '../../stores/media'
+import { labelOf, type MediaSelection, useMedia } from '../../stores/media'
 import { TEXTS } from '../../texts'
 import type { ClipSource, MediaFile, MediaFolder } from '../../types'
 import { drag, startDrag } from '../../useDrag'
@@ -36,7 +37,10 @@ const props = defineProps<{
     picking?: boolean
     /** Кнопка «+» у роликов. */
     add?: { allowed: boolean; hint: (duration: number) => string }
+    /** Меню у папок и файлов: переименовать и удалить. */
+    menu?: boolean
     canRename?: boolean
+    canRemove?: boolean
     dragFiles?: boolean
     dragFolders?: boolean
     /** Показывать файлы, которые сейчас загружаются. */
@@ -57,7 +61,7 @@ const emit = defineEmits<{
     play: [file: MediaFile]
     add: [clip: ClipSource]
     /** Delete на выбранной строке. */
-    remove: []
+    remove: [item: MediaSelection]
 }>()
 const selection = defineModel<MediaSelection | null>('selection', { default: null })
 const view = defineModel<'folders' | 'all'>('view', { default: 'folders' })
@@ -67,6 +71,8 @@ const box = useTemplateRef('box')
 const opened = ref<string[]>([])
 const search = ref('')
 const renaming = ref<string | null>(null)
+/** Открытое меню. `trigger` есть, если открыли кнопкой, а не правым нажатием. */
+const menuOf = shallowRef<{ item: MediaSelection; anchor: DOMRect; trigger?: HTMLElement } | null>(null)
 
 const searching = computed(() => search.value.trim() !== '')
 /** На экране файлы без папок. */
@@ -158,18 +164,48 @@ async function focusRow(path: string | undefined) {
 
 // Имя
 
-function startRename() {
-    if (selection.value && props.canRename && media.busy === null) renaming.value = selection.value.path
+function startRename({ path }: MediaSelection) {
+    if (props.canRename && media.busy === null) renaming.value = path
 }
 
 async function finishRename(item: MediaSelection, name: string | null) {
+    let { path } = item
+
     renaming.value = null
-    if (name !== null) {
-        const path = await media.rename(item, item.type === 'file' ? name + extensionOf(item.path) : name)
-        if (path !== false) selection.value = { type: item.type, path }
-    }
+    if (name !== null) path = (await media.rename(item, item.type === 'file' ? name + extensionOf(path) : name)) || path
     // Пока имя сохранялось, могли начать другое дело.
-    if (document.activeElement === document.body) await focusRow(selection.value?.path)
+    if (document.activeElement === document.body) await focusRow(path)
+}
+
+// Меню
+
+function openMenu(item: MediaSelection, trigger: HTMLElement) {
+    if (menuOf.value?.trigger === trigger) menuOf.value = null
+    else menuOf.value = { item, anchor: trigger.getBoundingClientRect(), trigger }
+}
+
+/** Правое нажатие открывает меню у курсора, клавиша меню — у строки. */
+function openContextMenu(event: MouseEvent, item: MediaSelection) {
+    if (!props.menu || (event.target as HTMLElement).closest('input')) return
+    event.preventDefault()
+    const { left, bottom } = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    const byKey = event.button !== 2 && !event.ctrlKey
+
+    menuOf.value = { item, anchor: byKey ? new DOMRect(left, bottom) : new DOMRect(event.clientX, event.clientY) }
+}
+
+function closeMenu(byKey: boolean) {
+    const path = menuOf.value?.item.path
+
+    menuOf.value = null
+    if (byKey) void focusRow(path)
+}
+
+function runMenu(action: (item: MediaSelection) => void) {
+    const item = menuOf.value?.item
+
+    menuOf.value = null
+    if (item) action(item)
 }
 
 // Клавиши
@@ -196,9 +232,10 @@ function onKeydown(event: KeyboardEvent) {
         // Delete и Backspace на таймлайне убирают ролик, сюда это относиться не должно.
         event.stopPropagation()
         if (path === undefined || props.picking) return
-        selection.value = { type: type as MediaSelection['type'], path }
-        if (event.key === 'F2') startRename()
-        else emit('remove')
+        const item = { type: type as MediaSelection['type'], path }
+
+        if (event.key === 'F2') startRename(item)
+        else emit('remove', item)
     } else return
     event.preventDefault()
 }
@@ -215,7 +252,7 @@ function onSearchKeydown(event: KeyboardEvent) {
 }
 
 function dragFolder(event: PointerEvent, { path, name }: MediaFolder) {
-    if (props.dragFolders && !(event.target as HTMLElement).closest('input')) {
+    if (props.dragFolders && !(event.target as HTMLElement).closest('button, input')) {
         startDrag(event, { type: 'folder', path, name })
     }
 }
@@ -229,7 +266,7 @@ watch(
     () => {
         opened.value = []
         search.value = ''
-        selection.value = renaming.value = null
+        selection.value = renaming.value = menuOf.value = null
     },
 )
 watch(
@@ -278,15 +315,19 @@ function noteText({ note, folder }: MediaRow & { type: 'note' }) {
 defineExpose({ box, files, flat, openFolder, show, scrollToRow, focusRow, startRename })
 </script>
 <template>
-    <input
-        v-model="search"
-        type="search"
-        class="lq"
-        placeholder="Поиск по имени"
-        aria-label="Поиск по имени файла"
-        autocomplete="off"
-        @keydown="onSearchKeydown"
-    />
+    <div class="lqr">
+        <input
+            v-model="search"
+            type="search"
+            class="lq"
+            placeholder="Поиск по имени"
+            aria-label="Поиск по имени файла"
+            autocomplete="off"
+            @keydown="onSearchKeydown"
+        />
+        <!-- Кнопки справа от поиска. -->
+        <slot name="tools" />
+    </div>
     <div class="vw" role="group" aria-label="Вид списка">
         <button type="button" :aria-pressed="view === 'folders'" @click="setView('folders')">
             <PultIcon name="folders" />Папки
@@ -320,6 +361,7 @@ defineExpose({ box, files, flat, openFolder, show, scrollToRow, focusRow, startR
                     op: row.opened,
                     over: over === row.folder.path,
                     gone: media.busy === row.folder.path,
+                    menued: menuOf?.item.path === row.folder.path,
                 }"
                 :style="{ '--lv': row.level }"
                 role="option"
@@ -331,6 +373,7 @@ defineExpose({ box, files, flat, openFolder, show, scrollToRow, focusRow, startR
                 :aria-expanded="row.opened"
                 @click="clickFolder(row.folder)"
                 @pointerdown="dragFolder($event, row.folder)"
+                @contextmenu="openContextMenu($event, { type: 'folder', path: row.folder.path })"
             >
                 <PultIcon name="folder" />
                 <NameInput
@@ -340,13 +383,28 @@ defineExpose({ box, files, flat, openFolder, show, scrollToRow, focusRow, startR
                     @done="finishRename({ type: 'folder', path: row.folder.path }, $event)"
                 />
                 <b v-else :title="row.folder.name">{{ row.folder.name }}</b>
-                <small class="num">{{ row.count }}</small>
+                <span class="acts">
+                    <button
+                        v-if="menu"
+                        type="button"
+                        class="more"
+                        aria-haspopup="menu"
+                        :aria-label="`Действия: ${row.folder.name}`"
+                        title="Действия"
+                        @click.stop="
+                            openMenu({ type: 'folder', path: row.folder.path }, $event.currentTarget as HTMLElement)
+                        "
+                    >
+                        <PultIcon name="dots" />
+                    </button>
+                    <small class="num">{{ row.count }}</small>
+                </span>
                 <PultIcon name="caretRight" />
             </div>
 
             <FileRow
                 v-else-if="row.type === 'file'"
-                :class="{ gone: media.busy === row.file.path }"
+                :class="{ gone: media.busy === row.file.path, menued: menuOf?.item.path === row.file.path }"
                 :style="{ '--lv': row.level }"
                 data-type="file"
                 :data-path="row.file.path"
@@ -358,6 +416,9 @@ defineExpose({ box, files, flat, openFolder, show, scrollToRow, focusRow, startR
                 :can-drag="dragFiles"
                 :add="add && { allowed: add.allowed, hint: add.hint(row.file.duration) }"
                 :playhead="isSelected('file', row.file.path) ? (playhead ?? null) : null"
+                :menu="menu"
+                @contextmenu="openContextMenu($event, { type: 'file', path: row.file.path })"
+                @menu="openMenu({ type: 'file', path: row.file.path }, $event)"
                 @pick="pick(row.file, $event)"
                 @click="clickFile(row.file)"
                 @add="emit('add', $event)"
@@ -397,9 +458,77 @@ defineExpose({ box, files, flat, openFolder, show, scrollToRow, focusRow, startR
             </div>
         </template>
     </div>
+
+    <PopMenu
+        v-if="menuOf"
+        :key="menuOf.item.path"
+        :anchor="menuOf.anchor"
+        :trigger="menuOf.trigger"
+        below
+        :label="`Действия: ${labelOf(menuOf.item)}`"
+        @close="closeMenu"
+    >
+        <button
+            type="button"
+            role="menuitem"
+            :disabled="!canRename || media.busy !== null"
+            @click="runMenu(startRename)"
+        >
+            <PultIcon name="pencil" />{{ TEXTS.rename }}
+        </button>
+        <button
+            type="button"
+            role="menuitem"
+            class="danger"
+            :disabled="!canRemove || media.busy !== null"
+            @click="runMenu((item) => emit('remove', item))"
+        >
+            <PultIcon name="trash" />{{ TEXTS.remove }}
+        </button>
+    </PopMenu>
 </template>
 <style>
+.pult .lqr {
+    display: flex;
+    gap: 8px;
+    flex: none;
+    .lq {
+        flex: 1;
+        min-width: 0;
+    }
+}
 .pult .mlist {
+    .acts {
+        display: flex;
+        align-items: center;
+        justify-content: end;
+        gap: 2px;
+    }
+    .li:has(> .acts):not(.dir) {
+        grid-template-columns: 54px 1fr auto;
+    }
+    .li.menued {
+        background: var(--up);
+    }
+    .more svg {
+        display: block;
+        width: 20px;
+        height: 20px;
+        margin: auto;
+        fill: currentColor;
+    }
+    .dir .more {
+        color: var(--muted);
+    }
+    .dir:hover .more {
+        color: var(--ink);
+    }
+    /* У файла место нужнее имени: кнопка появляется, когда со строкой работают. */
+    @media (hover: hover) {
+        .li:not(.dir, .menued, :hover, :focus-within, [aria-selected='true']) .more {
+            display: none;
+        }
+    }
     .li .th:not(.live) {
         background-color: #1a1a1a;
     }

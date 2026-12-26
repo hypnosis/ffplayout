@@ -1,7 +1,7 @@
 /*
  * Стили пульта. Всё вложено в .pult: старые экраны не задеты, а правила без слоя сильнее слоёв Tailwind и daisyUI.
  * Имена классов как в макете. Отличаются занятые daisyUI: .btn → .pbtn, .menu → .pmenu. Идентификаторы макета стали
- * классами: #vw → .vw, #list → .mlist, #up → .upl, #fb → .fb, #nx → .nxl, #now → .nowb.
+ * классами: #vw → .vw, #list → .mlist, #up → .upl, #nx → .nxl, #now → .nowb.
  */
 .pult {
     color-scheme: dark;
@@ -721,42 +721,6 @@
     .li.ld {
         cursor: default;
     }
-    .fb {
-        display: flex;
-        gap: 4px;
-        align-items: center;
-    }
-    .fb .sp {
-        flex: 1;
-    }
-    .fb button {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 7px;
-        height: 36px;
-        padding: 0 10px;
-        border-radius: 6px;
-        font-size: 14px;
-    }
-    .fb .sq {
-        width: 36px;
-        padding: 0;
-    }
-    .fb button:hover:not(:disabled) {
-        background: var(--up);
-    }
-    .fb [hidden] {
-        display: none;
-    }
-    .fb button:disabled {
-        opacity: 0.35;
-    }
-    .fb svg {
-        width: 20px;
-        height: 20px;
-        fill: currentColor;
-    }
     .li.dir {
         grid-template-columns: 22px 1fr auto 14px;
         gap: 8px;
@@ -924,7 +888,7 @@
     .tk > .over {
         margin-left: var(--names);
     }
-    .over {
+    .tk > .over {
         position: sticky;
         top: 0;
         z-index: 12;
@@ -932,7 +896,7 @@
         margin-bottom: calc(-1 * var(--view));
         pointer-events: none;
     }
-    .many .over::before {
+    .many .tk > .over::before {
         content: '';
         position: absolute;
         inset: auto 0 0;
