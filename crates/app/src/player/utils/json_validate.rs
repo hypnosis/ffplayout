@@ -295,6 +295,12 @@ pub async fn validate_playlist(
             continue;
         }
 
+        // A planned gap has no file to check.
+        if item.source.is_empty() {
+            begin += item.out - item.seek;
+            continue;
+        }
+
         checked += 1;
 
         if let Err(error) = item.resolve_input_options(&config.source) {

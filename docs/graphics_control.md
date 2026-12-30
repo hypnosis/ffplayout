@@ -71,6 +71,10 @@ An end time earlier than the start falls on the following day. During a daylight
 saving change, an appointment with a nonexistent start or end time is skipped.
 An ambiguous local time uses its first occurrence.
 
+Appointments follow the channel's clock. Layers of the control panel (with
+`pult` in their settings) are tied to clips instead: when Next or Back shifts a
+playlist, their appointments shift with it until Reset.
+
 Saving a schedule takes effect during playback without restarting the channel.
 Schedules run over playlists and live inputs. Sources are prepared shortly
 before the scheduled start. When the channel starts during an appointment,

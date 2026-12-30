@@ -44,20 +44,9 @@ function createPreview(sample: OutputConfig): OutputConfig {
     }
 }
 
-/** Первый выход сервер включает сам, даже если его выключили. Поэтому первым ставим включённый, а без него — превью. */
-function enabledFirst(outputs: OutputConfig[]): OutputConfig[] {
-    const first = outputs.find((output) => output.enabled) ?? outputs.find((output) => output.mode === 'hls')
-    if (first) return [{ ...first, enabled: true }, ...outputs.filter((output) => output !== first)]
-
-    const sample = outputs[0]!
-    return [{ ...createPreview(sample), ...sharedEncoding(sample) }, ...outputs]
-}
-
+/** Первым нужен хоть какой-то выход: без него настройки не записать. Выключенный первый сервер переставляет сам. */
 function withOutputs(config: ChannelConfig, outputs: OutputConfig[]): ChannelConfig {
-    const list = enabledFirst(outputs).map((output) => ({
-        ...output,
-        share_encoding: output.encoding_source_id !== null,
-    }))
+    const list = outputs.map((output) => ({ ...output, share_encoding: output.encoding_source_id !== null }))
     const [output, ...rest] = list
 
     return { ...config, output: output!, outputs: rest, recording: recordingForOutputs(config.recording, list) }
@@ -198,86 +187,9 @@ export function failureText(error: string, url: string) {
     return FAILURES.find(([pattern]) => pattern.test(error))?.[1] ?? 'Проверьте адрес и ключ'
 }
 
-/** Сервер пробует три минуты и только потом признаёт подключение сломанным. */
-const SERVER_TRIES_MS = 180_000
-/** Пауза после неудачной записи. */
-const SWITCH_OFF_RETRY_MS = 30_000
-
-/**
- * Попытки подключиться закончились неудачей. Без `runtime_retryable` это сбой самого эфира: его сервер
- * отмечает сразу у всех выходов, и выключать их нельзя.
- */
+/** Первые попытки не удались. Сервер пробует дальше сам, но реже, и его можно поторопить. */
 export function gaveUp(row: OutputRow) {
-    return (
-        row.configured &&
-        row.active &&
-        row.name === 'stream' &&
-        row.runtime_status === 'failed' &&
-        row.runtime_retryable === true
-    )
-}
-
-/** Остальные подключения тоже не работают: похоже на обрыв интернета у сервера, он пройдёт сам. */
-export function othersDown(rows: readonly OutputRow[], id: number) {
-    const others = rows.filter((row) => row.configured && row.active && row.name === 'stream' && row.id !== id)
-
-    return others.length > 0 && !others.some((row) => row.runtime_status === 'running')
-}
-
-/** Подключение включили или сменили ему адрес: прежние неудачи к нему больше не относятся. */
-function startedOver(before: OutputRow | undefined, after: OutputRow) {
-    return !before || before.stream_url !== after.stream_url || (after.active && !before.active)
-}
-
-/** До какого времени не выключать подключения. Номер выхода → время в миллисекундах. */
-export type Holds = Record<number, number>
-
-export function holdStartedOver(holds: Holds, before: readonly OutputRow[], after: readonly OutputRow[], now: number) {
-    const fresh = after.filter((row) =>
-        startedOver(
-            before.find(({ id }) => id === row.id),
-            row,
-        ),
-    )
-
-    return { ...holds, ...Object.fromEntries(fresh.map(({ id }) => [id, now + SERVER_TRIES_MS])) }
-}
-
-export function holdAfterAttempt(holds: Holds, id: number, now: number): Holds {
-    return { ...holds, [id]: now + SWITCH_OFF_RETRY_MS }
-}
-
-export function brokenOutputs(rows: readonly OutputRow[], holds: Holds, now: number) {
-    return rows.filter((row) => gaveUp(row) && !othersDown(rows, row.id) && now >= (holds[row.id] ?? 0))
-}
-
-/** Выключает сломанное подключение. Если его успели удалить, выключить или исправить — бросает ошибку. */
-export function switchOffBroken(config: ChannelConfig, row: OutputRow): ChannelConfig {
-    const output = allOutputs(config).find(({ id }) => id === row.id)
-
-    if (!output?.enabled || output.mode !== 'stream' || output.stream_url !== row.stream_url) {
-        throw new Error('Подключение уже изменили')
-    }
-    return editOutput(config, row.id, { enabled: false })
-}
-
-/** Почему подключения выключились сами. Номер выхода → причина. */
-export type OffReasons = Record<string, string>
-
-/** Причина живёт, пока подключение не включили, не исправили и не удалили. `before` — `null` при первой загрузке. */
-export function keepReasons(reasons: OffReasons, before: readonly OutputRow[] | null, after: readonly OutputRow[]) {
-    return Object.fromEntries(
-        Object.entries(reasons).filter(([id]) => {
-            const row = after.find((item) => item.id === Number(id))
-            if (!row?.configured) return false
-            return before
-                ? !startedOver(
-                      before.find((item) => item.id === row.id),
-                      row,
-                  )
-                : !row.active
-        }),
-    )
+    return row.runtime_status === 'failed' && row.runtime_retryable === true
 }
 
 /** Подключения для экрана: без заготовок сервера и без служебного выхода для превью. */

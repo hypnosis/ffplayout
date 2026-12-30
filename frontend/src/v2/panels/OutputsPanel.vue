@@ -34,10 +34,9 @@ function isBusy(item: OutputItem) {
 function stateText(item: OutputItem) {
     if (offline.value) return 'Неизвестно'
     if (item.state === 'connecting' && !item.enabled) return 'Отключаемся…'
-    if (item.state === 'error') return `${item.trying ? 'Подключаемся…' : 'Нет соединения.'} ${outputs.failureOf(item)}`
-    const reason = outputs.offReasons[item.id]
-    if (item.state === 'off' && reason) return `Не удалось подключиться. ${reason}`
-    return STATE_TEXTS[item.state]
+    if (item.state !== 'error') return STATE_TEXTS[item.state]
+    if (outputs.canRetry(item)) return `Не удалось, пробует снова. ${outputs.failureOf(item)}`
+    return `${item.trying ? 'Подключаемся…' : 'Нет соединения.'} ${outputs.failureOf(item)}`
 }
 
 watch(
@@ -114,6 +113,16 @@ async function toggle(item: OutputItem) {
                     :class="{ err: !offline && item.state === 'error' }"
                     >{{ stateText(item) }}</small
                 >
+                <button
+                    v-if="!offline && !noRights && outputs.canRetry(item)"
+                    type="button"
+                    class="pbtn out-retry"
+                    :aria-label="`${TEXTS.retry}: «${item.label}»`"
+                    :disabled="isBusy(item)"
+                    @click="outputs.retry(item.id)"
+                >
+                    {{ TEXTS.retry }}
+                </button>
             </div>
             <p v-if="outputs.restartNeeded && broadcast.running" class="stub outs-warn" role="status">
                 Нужен перезапуск эфира
@@ -140,6 +149,11 @@ async function toggle(item: OutputItem) {
     .out-state {
         grid-column: 2 / -1;
         overflow-wrap: anywhere;
+    }
+    .out-retry {
+        grid-column: 2 / -1;
+        justify-self: start;
+        margin-top: 4px;
     }
     /* Отрицательные поля: увеличенная кнопка не раздвигает строки. */
     .outs-list .out-del {
@@ -195,7 +209,8 @@ async function toggle(item: OutputItem) {
     }
     @media (max-width: 720px), (pointer: coarse) {
         .side section .h .outs-add,
-        .pbtn.outs-reload {
+        .pbtn.outs-reload,
+        .pbtn.out-retry {
             min-height: 40px;
         }
         .outs-list .out-del {

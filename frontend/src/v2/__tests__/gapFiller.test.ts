@@ -1,16 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { fillerOnAir } from '../filler.ts'
-import {
-    cardFolder,
-    cardPath,
-    cardTime,
-    createFiller,
-    fillerItems,
-    followGaps,
-    shortestLoop,
-    splitByRepeats,
-} from '../gapFiller.ts'
+import { airGapChanged, cardFolder, cardPath, cardTime, createFiller, fillerItem, followGaps } from '../gapFiller.ts'
 import {
     clipsToProgram,
     createClip,
@@ -33,18 +24,24 @@ const total = (items: { in: number; out: number }[]) => items.reduce((sum, item)
 const places = (fillers: GapFiller[]) => fillers.map(({ source, start, end }) => [source, start, end])
 const follow = (fillers: GapFiller[], clips: Clip[]) => places(followGaps(fillers, gapsOf(clips)))
 
-test('a filler is written as repeats no longer than the file and fills the gap exactly', () => {
-    for (const length of [2, 29, 30, 60, 87.5, 1000.123, DAY]) {
-        const items = fillerItems(crane(0, length))
+test('a filler is one item whose in and out span the whole gap', () => {
+    for (const length of [2, 29, 1000.123, DAY]) {
+        const { title, in: from, out, duration } = fillerItem(crane(0, length))
 
-        assert.ok(Math.abs(total(items) - length) < 0.001, `${length}`)
-        assert.ok(items.every((item) => item.out <= 29 && item.duration === 29 && item.title === 'Заставка'))
-        assert.ok(items.length === 1 || items.every((item) => item.out >= 1), `${length}`)
+        assert.deepEqual([title, from, out, duration], ['Заставка', 0, length, 29])
+        assert.equal(fillerItem(crane(0, length)).role, 'filler')
     }
-    const image = fillerItems(createFiller(file('a.jpg', 0), { start: 0, end: 70 }))
+    const image = fillerItem(createFiller(file('a.jpg', 0), { start: 0, end: 70 }))
 
-    assert.ok(image.every((item) => item.out === item.duration))
-    assert.equal(total(image), 70)
+    assert.deepEqual([image.out, image.duration], [70, 70])
+})
+
+test('a chain of repeats saved earlier becomes one item', () => {
+    const repeat = { ...fillerItem(crane(0, 29)), out: 29 }
+    const clips = [clip('a', 58)]
+    const fillers = programToFillers([repeat, repeat, ...clipsToProgram(clips).slice(1)], '', clips)
+
+    assert.equal(clipsToProgram(clips, fillers).length, 2)
 })
 
 test('a saved day with own fillers is read back the same', () => {
@@ -115,17 +112,17 @@ const status = (source: string, title?: string) => ({
 })
 
 test('an own filler on air is a filler counted to the next clip, even when it is late', () => {
-    const context = { clips: [clip('a', HOUR)], fillers: [crane(0, HOUR)], filler: 'ny.mp4', root: '', since: 0 }
+    const context = { clips: [clip('a', HOUR)], fillers: [crane(0, HOUR)], root: '', since: 0 }
     const now = onAirNow(status('crane.mp4', 'Заставка'), { ...context, position: HOUR - 100 })
     const late = onAirNow(status('crane.mp4', 'Заставка'), { ...context, position: HOUR + 5 })
 
     assert.deepEqual([now.kind, now.name, now.remaining], ['filler', 'Заставка «crane.mp4»', 100])
     assert.deepEqual([late.kind, late.name, late.remaining], ['filler', 'Заставка «crane»', null])
-    assert.equal(fillerOnAir(status('crane.mp4', 'Заставка'), context.clips, 1000, ''), '')
+    assert.equal(fillerOnAir(status('crane.mp4', 'Заставка'), ''), '')
 })
 
 test('the same file as a filler and as the next clip is told apart', () => {
-    const context = { clips: [clip('crane', HOUR)], fillers: [crane(0, HOUR)], filler: 'ny.mp4', root: '', since: 0 }
+    const context = { clips: [clip('crane', HOUR)], fillers: [crane(0, HOUR)], root: '', since: 0 }
 
     assert.equal(onAirNow(status('crane.mp4', 'Заставка'), { ...context, position: HOUR + 5 }).kind, 'filler')
     assert.equal(onAirNow(status('crane.mp4'), { ...context, position: HOUR + 5 }).kind, 'clip')
@@ -143,7 +140,7 @@ test('undo keeps steps that changed only a filler and forgets a deleted file', (
 test('a renamed file is renamed in fillers too', () => {
     const [filler] = renameFillers([crane(0, 29)], 'crane.mp4', 'birds/crane.mp4')
 
-    assert.equal(fillerItems(filler!)[0]!.source, 'birds/crane.mp4')
+    assert.equal(fillerItem(filler!).source, 'birds/crane.mp4')
 })
 
 test('a start card remembers its time and differs for another look', () => {
@@ -159,14 +156,20 @@ test('every channel keeps start cards in its own folder, cards from the shared o
     assert.equal(cardTime('.pult/films/start-2205-a.jpg'), '')
 })
 
-test('a day never gets more repeats than the server can save', () => {
-    const whole = { start: 0, end: DAY }
-    const short = createFiller(file('ten.mp4', 10), { start: 0, end: 20 * HOUR })
-    const image = createFiller(file('a.jpg', 0), { start: 20 * HOUR, end: DAY })
+test('only a change of the running own filler needs a command', () => {
+    const next = [clip('a', HOUR)]
+    const program = clipsToProgram(next, [crane(0, HOUR)])
+    const other = clipsToProgram(next, [createFiller(file('ny.mp4'), { start: 0, end: HOUR })])
+    const later = clipsToProgram([clip('a', 2 * HOUR)], [crane(0, 2 * HOUR)])
+    const common = clipsToProgram(next)
 
-    assert.ok(shortestLoop(whole, []) <= 29)
-    assert.equal(shortestLoop({ start: 0, end: HOUR }, []), 5)
-    assert.equal(shortestLoop({ start: 0, end: HOUR }, [short]), Infinity)
-    assert.deepEqual(splitByRepeats([short, image]), { kept: [image], extra: [short] })
-    assert.equal(splitByRepeats([crane(0, DAY)]).extra.length, 0)
+    assert.equal(airGapChanged(program, program, 600), false)
+    assert.equal(airGapChanged(program, other, 600), true)
+    assert.equal(airGapChanged(program, later, 600), true)
+    assert.equal(airGapChanged(program, common, 600), true)
+    assert.equal(airGapChanged(common, program, 600), true)
+    assert.equal(airGapChanged(common, clipsToProgram([clip('a', 2 * HOUR)]), 600), false)
+    // Поправили то, что впереди, или эфир занят роликом.
+    assert.equal(airGapChanged(program, other, HOUR + 5), false)
+    assert.equal(airGapChanged(clipsToProgram([clip('b', 0)]), program, 600), false)
 })

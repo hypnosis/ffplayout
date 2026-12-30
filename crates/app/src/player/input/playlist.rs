@@ -806,6 +806,8 @@ impl CurrentProgram {
     async fn gen_source(&mut self, mut node: Media, last_index: usize) {
         let node_index = node.index.unwrap_or_default();
         let duration = node.out - node.seek;
+        // An item without a source is a planned gap, played with the filler.
+        let planned_gap = node.source.is_empty();
 
         // A scheduled Infinite slot may have less than a second left after a seek.
         let resumed_infinite_slot = self.config.playlist.infinit && node.graphics_elapsed > 0.0;
@@ -860,7 +862,7 @@ impl CurrentProgram {
             node.continuation = Default::default();
             trace!("clip index: {node_index} | last index: {last_index}");
 
-            if node_index < last_index {
+            if node_index < last_index && !planned_gap {
                 error!(
                     channel = self.channel_id;
                     "Source not found: <span class=\"log-addr\">{}</span>", node.source
@@ -914,6 +916,7 @@ impl CurrentProgram {
                 node.seek = 0.0;
                 node.out = dummy_duration;
                 node.duration = dummy_duration;
+                node.is_placeholder = true;
             } else {
                 match probe_media(&self.config.storage.filler_path).await {
                     Ok(probe) => {
@@ -958,6 +961,7 @@ impl CurrentProgram {
                         node.seek = 0.0;
                         node.out = dummy_duration;
                         node.duration = dummy_duration;
+                        node.is_placeholder = true;
                     }
                 }
             }
@@ -969,7 +973,13 @@ impl CurrentProgram {
                     node.out
                 );
             } else {
-                warn!(
+                let level = if planned_gap {
+                    Level::Info
+                } else {
+                    Level::Warn
+                };
+                log!(
+                    level,
                     channel = self.channel_id;
                     "Generate filler with <span class=\"log-number\">{:.2}</span> seconds length!",
                     node.out
@@ -1630,6 +1640,39 @@ mod tests {
         assert_eq!(first.seek, 0.0);
         assert_eq!(first.out, 15.04);
         assert!(first.fallback_deadline.is_none());
+    }
+
+    #[tokio::test]
+    async fn item_without_source_is_a_gap_reported_as_placeholder() {
+        use std::path::Path;
+
+        use super::CurrentProgram;
+        use crate::{player::utils::get_media_map, test_support::channel_manager};
+
+        let (manager, _pool) = channel_manager().await;
+        manager.config.write().await.playlist.start_sec = Some(0.0);
+        let mut program = CurrentProgram::new(manager.clone()).await;
+        let storage = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests_assets/storage");
+        let file = storage.join("media_mix/with_audio.mp4");
+        let empty = program.config.channel.storage.join("empty-fillers");
+        std::fs::create_dir_all(&empty).unwrap();
+
+        // The common filler, and the built-in dummy when there is none.
+        for (filler_path, source) in [
+            (file.clone(), file.to_string_lossy().into_owned()),
+            (empty.clone(), String::new()),
+        ] {
+            program.config.storage.filler_path = filler_path;
+            let mut gap = media(0.0, 30.0, 30.0);
+            gap.role = Some("live".into());
+
+            program.gen_source(gap, 2).await;
+            let map = get_media_map(program.current_node.clone());
+
+            assert_eq!(map["source"], source);
+            assert_eq!(map["is_placeholder"], true);
+            assert_eq!(map["role"], "live");
+        }
     }
 
     #[test]

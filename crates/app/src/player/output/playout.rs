@@ -350,7 +350,7 @@ async fn play_stream_copy(
         };
         retry = false;
 
-        let Some(node) = candidate else {
+        let Some(mut node) = candidate else {
             if folder
                 && !copy.stopping()
                 && !manager.shutdown.is_cancelled()
@@ -379,6 +379,7 @@ async fn play_stream_copy(
         let unavailable = node.source.is_empty()
             || (!crate::player::utils::is_remote(&node.source)
                 && !Path::new(&node.source).is_file());
+        node.is_placeholder |= unavailable;
         let use_filler = unavailable && config.storage.filler_path.is_file();
         let seek = if use_filler { 0.0 } else { node.seek };
         let duration = node.out - node.seek;

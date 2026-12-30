@@ -12,6 +12,8 @@ export interface FolderListing extends FolderContent {
     images?: MediaFile[]
     /** Имена всех файлов папки в том порядке, в каком их даёт сервер. */
     names?: string[]
+    /** Размер файла в байтах по его имени. */
+    sizes?: Record<string, number>
 }
 
 export type Folders = Readonly<Record<string, FolderListing | undefined>>
@@ -277,24 +279,17 @@ export function durationText(seconds: number) {
     return timer(Math.round(seconds)).replace(/^0:0?/, '')
 }
 
-/** Размер файла и длина ролика, при которой его измерили. Длина сменилась — под тем же именем лежит другой файл. */
-export type Sizes = Record<string, { duration: number; bytes: number } | undefined>
-
-export function sizeOf(sizes: Sizes, { path, duration }: MediaFile) {
-    const known = sizes[path]
-
-    return known?.duration === duration ? known.bytes : null
-}
-
 /** Сколько места занимают ролики. `null` — известны ещё не все папки или размеры. */
-export function totalBytes(folders: Folders, sizes: Sizes): number | null {
+export function totalBytes(folders: Folders): number | null {
     if (countFiles(folders, '') === null) return null
     let total = 0
 
     for (const path of subtree(folders, '')) {
-        for (const file of folders[path]!.files) {
-            const bytes = sizeOf(sizes, file)
-            if (bytes === null) return null
+        const { files, sizes } = folders[path]!
+
+        for (const { fileName } of files) {
+            const bytes = sizes?.[fileName]
+            if (bytes === undefined) return null
             total += bytes
         }
     }

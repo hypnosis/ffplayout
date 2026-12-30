@@ -18,6 +18,8 @@ interface UploadRequestOptions {
     currentIndex?: number
     batchCount?: number
     batchId?: string
+    /** Stops the whole upload: requests in flight and pauses between attempts. */
+    signal?: AbortSignal
 }
 
 interface UploadFilesOptions<T = unknown> {
@@ -92,7 +94,8 @@ export const useFileUpload = () => {
         url.searchParams.set('size', file.size.toString())
         url.searchParams.set('batch_id', batchId)
 
-        const { response } = await sendWithRetry(() => authFetchRaw(url, { headers: request.headers }), { isLoggedIn })
+        const { headers, signal } = request
+        const { response } = await sendWithRetry(() => authFetchRaw(url, { headers, signal }), { isLoggedIn, signal })
         if (!response.ok) {
             throw new UploadError(await errMsg(response), response.status)
         }
@@ -168,8 +171,9 @@ export const useFileUpload = () => {
                             method: request.method || 'PUT',
                             headers: request.headers,
                             body: form,
+                            signal: request.signal,
                         }),
-                    { isLoggedIn, isStopped: () => stopped },
+                    { isLoggedIn, isStopped: () => stopped, signal: request.signal },
                 )
 
                 if (!resp.ok) {

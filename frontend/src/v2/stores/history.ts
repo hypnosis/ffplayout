@@ -118,7 +118,6 @@ export const useHistory = defineStore('pult-history', {
         /** Как возвращать элементы, которые изменились вместе с днём. */
         modeOf(day: HistoryStep | undefined): RevertMode {
             if (!day) return 'layers'
-            if (day.air?.action === 'jump') return 'jump'
             return useSchedule().changedOnAir(day).length ? 'air' : 'day'
         },
         /** Почему шаг нельзя выполнить, пустая строка — можно. */
@@ -169,7 +168,7 @@ export const useHistory = defineStore('pult-history', {
                 if (!this.canTurn(step)) return false
                 if (schedule.airHint) return stop(schedule.airHint)
                 onAir = airOf()
-                reason = onAir.length || day.air?.action === 'jump' ? this.problemOf(step) : AIRED
+                reason = onAir.length ? this.problemOf(step) : AIRED
                 if (reason) return refuse(reason)
             }
             const reverse: PultStep = {
@@ -186,13 +185,12 @@ export const useHistory = defineStore('pult-history', {
             this[from] = this[from].filter((item) => item !== step)
             ui.withdraw()
             this[to] = lastSteps([...this[to], reverse], LIMIT)
-            if (day && mode === 'jump') schedule.rememberSplit(day, days)
             schedule.linkDays(days.map(({ date }) => date))
             const { shown } = layers
 
             if (above) layers.revert(above, mode, day?.date)
             if (day && group) schedule.linkLayers(day.date, diffLayers(shown, layers.shown))
-            if (day) schedule.revert(day, onAir, days, group !== undefined)
+            if (day) schedule.revert(day, onAir, group !== undefined)
             return true
         },
 

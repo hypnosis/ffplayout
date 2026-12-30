@@ -38,12 +38,13 @@ pub(crate) async fn status(manager: &ChannelManager) -> Result<Value, ServiceErr
     let (revision, rows, mut schedules) =
         handles::select_graphics(&manager.db_pool, manager.id).await?;
     let now = time_now(&manager.config.read().await.channel.timezone);
+    let shift = schedule::playlist_shift(manager).await;
     let (_, live) = manager.manual_graphics.status();
     let layers: Vec<_> = rows
         .into_iter()
         .map(|row| {
             let appointments = schedules.remove(&row.layer_id).unwrap_or_default();
-            let timing = schedule::timing(&appointments, &now);
+            let timing = schedule::layer_timing(&row, &appointments, &now, shift);
             let active = live
                 .iter()
                 .any(|layer| layer.id == row.layer_id as u64 && layer.active);

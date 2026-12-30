@@ -14,7 +14,10 @@ const playing = (source: string, patch: Partial<OnAirStatus> = {}): BroadcastSta
     ...patch,
 })
 const see = (last: AirTrace | null, status: BroadcastStatus, time: number, watched = true) =>
-    traceAir(last, status, { time, watched, fillerOf: (source) => (source.startsWith('fill/') ? 'fill' : source) })
+    traceAir(last, status, { time, watched })
+/** Общая заставка: сервер помечает её сам. */
+const filler = (source: string, patch: Partial<OnAirStatus> = {}) =>
+    playing(source, { media: { source, in: 0, out: 30, duration: 30, is_placeholder: true }, ...patch })
 
 test('the moment of a change is kept while the same thing is on air', () => {
     const clip = see(null, playing('a.mp4'), 1000, false)
@@ -46,9 +49,9 @@ test('undo and next leave no old moment', () => {
 })
 
 test('stop, live ingest and own filler are changes, files of a filler folder are not', () => {
-    const folder = see({ key: 'a.mp4', shift: 0, since: 1000 }, playing('fill/1.mp4'), 5000)
+    const folder = see({ key: 'a.mp4', shift: 0, since: 1000 }, filler('fill/1.mp4'), 5000)
 
-    assert.equal(see(folder, playing('fill/2.mp4'), 6000), folder)
+    assert.equal(see(folder, filler('fill/2.mp4'), 6000), folder)
     assert.equal(see(folder, { running: false }, 6000)?.since, 6000)
     assert.equal(see(folder, playing('fill/1.mp4', { ingest: true }), 6000)?.since, 6000)
 })

@@ -148,21 +148,21 @@ test('exact length keeps seconds and shows hours only when there are any', () =>
     ])
 })
 
-test('used space is unknown until every file is measured', () => {
-    const size = (bytes: number, duration = 60) => ({ duration, bytes })
-    const sizes = {
-        'a.mp4': size(1),
-        'Спина/b.mp4': size(20),
-        'Спина/Декабрь/c.mp4': size(300),
-        'Спина/Декабрь/d.mp4': size(4000),
-        'removed.mp4': size(50000),
+test('used space is unknown until every file has a size', () => {
+    const sized = (path: string, sizes: Record<string, number>) => ({
+        [path]: { ...(folders as Record<string, FolderListing>)[path]!, sizes },
+    })
+    const all = {
+        ...folders,
+        ...sized('', { 'a.mp4': 1, 'removed.mp4': 50000 }),
+        ...sized('Спина', { 'b.mp4': 20 }),
+        ...sized('Спина/Декабрь', { 'c.mp4': 300, 'd.mp4': 4000 }),
     }
 
-    assert.equal(totalBytes(folders, sizes), 4321)
-    assert.equal(totalBytes(folders, { ...sizes, 'a.mp4': undefined }), null)
-    assert.equal(totalBytes(folders, { ...sizes, 'a.mp4': size(1, 61) }), null)
-    assert.equal(totalBytes({ ...folders, 'Спина/Декабрь': undefined }, sizes), null)
-    assert.equal(totalBytes({ '': content('', [], []) }, {}), 0)
+    assert.equal(totalBytes(all), 4321)
+    assert.equal(totalBytes({ ...all, ...sized('', {}) }), null)
+    assert.equal(totalBytes({ ...all, 'Спина/Декабрь': undefined }), null)
+    assert.equal(totalBytes({ '': content('', [], []) }), 0)
 })
 
 test('only pictures a browser and the server both open are uploaded as a filler', () => {

@@ -1,6 +1,5 @@
-import { isFillerItem } from './gapFiller.ts'
-import { isInside, isLive, relativeSource } from './schedule.ts'
-import type { BroadcastStatus, Clip } from './types.ts'
+import { isInside, relativeSource } from './schedule.ts'
+import type { BroadcastStatus } from './types.ts'
 
 /** Файл `source` — это заставка `filler` или лежит в ней: заставкой бывает и папка. */
 export function isFrom(source: string, filler: string) {
@@ -8,14 +7,11 @@ export function isFrom(source: string, filler: string) {
 }
 
 /**
- * Общая заставка, которую сервер играет прямо сейчас, или пустая строка. Сервер её не помечает: это файл, которого нет
- * в расписании дня и который не мог остаться со вчера.
+ * Общая заставка, которую сервер играет прямо сейчас, или пустая строка. Своя помечена не им, а `role` записи, поэтому
+ * сюда не попадает.
  */
-export function fillerOnAir(status: BroadcastStatus, clips: readonly Clip[], position: number, root: string) {
-    if (!status.running || status.ingest || status.mode !== 'playlist') return ''
-    const source = relativeSource(status.media.source, root)
+export function fillerOnAir(status: BroadcastStatus, root: string) {
+    if (!status.running || status.ingest || !status.media.is_placeholder) return ''
 
-    if (!source || isLive(source) || isFillerItem(status.media) || position <= status.media.out - status.media.in)
-        return ''
-    return clips.some((clip) => clip.source === source) ? '' : source
+    return relativeSource(status.media.source, root)
 }

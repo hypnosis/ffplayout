@@ -71,3 +71,13 @@ test('only an existing file after a lost answer counts as finished', () => {
     assert.equal(isFinishedEarlier(true, 409, 'No space left on device (os error 28)'), false)
     assert.equal(isFinishedEarlier(true, 409, 'An incompatible incomplete upload already exists'), false)
 })
+
+test('a cancelled upload leaves the pause at once', async () => {
+    const abort = new AbortController()
+    const { send, calls } = script([503])
+    const sending = sendWithRetry(send, { isLoggedIn: () => true, signal: abort.signal })
+
+    setTimeout(() => abort.abort(), 10)
+    await assert.rejects(sending, { name: 'AbortError' })
+    assert.equal(calls(), 1)
+})

@@ -125,31 +125,6 @@ pub async fn send_message(
     Ok(data_map)
 }
 
-/// A filler longer than its file is stored as a run of titled items with the
-/// same source, each playing from the start. Navigation treats a run as one clip.
-fn repeats_previous(list: &[Media], index: usize) -> bool {
-    let Some(previous) = index.checked_sub(1).and_then(|previous| list.get(previous)) else {
-        return false;
-    };
-
-    list.get(index).is_some_and(|media| {
-        !media.source.is_empty()
-            && media.source == previous.source
-            && media.title.as_ref().is_some_and(|title| !title.is_empty())
-            && media.title == previous.title
-            && media.seek == 0.0
-            && previous.seek == 0.0
-    })
-}
-
-fn run_start(list: &[Media], mut index: usize) -> usize {
-    while repeats_previous(list, index) {
-        index -= 1;
-    }
-
-    index
-}
-
 /// The day's program when its file was edited after the iterator read it. The
 /// iterator still reloads it for the next clip and starts the validation then.
 async fn edited_program(
@@ -334,9 +309,7 @@ pub async fn control_state(
                     .find(|(_, media)| !media.skip && media.is_infinite_slot_playable())
             } else {
                 index
-                    .checked_sub(1)
-                    .and_then(|current| run_start(&current_list, current).checked_sub(1))
-                    .map(|previous| run_start(&current_list, previous))
+                    .checked_sub(2)
                     .and_then(|previous| current_list.get(previous).map(|media| (previous, media)))
             };
 
@@ -361,9 +334,7 @@ pub async fn control_state(
                     .chain(rows.take(index))
                     .find(|(_, media)| !media.skip && media.is_infinite_slot_playable())
             } else {
-                (index..current_list.len())
-                    .find(|&next| !repeats_previous(&current_list, next))
-                    .map(|next| (next, &current_list[next]))
+                current_list.get(index).map(|media| (index, media))
             };
 
             if let Some((next, media)) = next {
@@ -385,15 +356,7 @@ pub async fn control_state(
         }
     }
 
-    // Only repeats of the running clip are left in this direction. Interrupting
-    // it would just start the next repeat.
-    let only_repeats = match command {
-        PlayerCtl::Back => index >= 2 && index <= current_list.len(),
-        PlayerCtl::Next => index < current_list.len(),
-        PlayerCtl::Reset => false,
-    };
-
-    if target.is_none() && (only_repeats || (infinite && *command != PlayerCtl::Reset)) {
+    if infinite && target.is_none() && *command != PlayerCtl::Reset {
         return Ok(Map::from_iter([
             ("operation".to_string(), json!("ignored")),
             ("reason".to_string(), json!("no_playable_clip")),
@@ -476,127 +439,7 @@ mod tests {
         manager
     }
 
-    /// One day: clip, filler repeated three times, clip, a single filler, two
-    /// repeats of another file. Every item is ten seconds long.
-    fn day() -> Vec<Media> {
-        [
-            ("a.mp4", None),
-            ("crane.mp4", Some("Filler")),
-            ("crane.mp4", Some("Filler")),
-            ("crane.mp4", Some("Filler")),
-            ("b.mp4", None),
-            ("crane.mp4", Some("Filler")),
-            ("card.jpg", Some("Filler")),
-            ("card.jpg", Some("Filler")),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, (source, title))| Media {
-            index: Some(index),
-            begin: Some(index as f64 * 10.0),
-            source: source.into(),
-            title: title.map(Into::into),
-            out: 10.0,
-            duration: 10.0,
-            ..Media::default()
-        })
-        .collect()
-    }
-
-    /// Navigates while the item `playing` is on air and returns the target.
-    async fn navigate(list: Vec<Media>, playing: usize, command: PlayerCtl) -> Option<usize> {
-        let manager = manager().await;
-        sqlx::query("DROP TRIGGER reject_stat_update")
-            .execute(&manager.db_pool)
-            .await
-            .unwrap();
-        *manager.current_list.lock().await = list.clone();
-        manager.current_index.store(playing + 1, Ordering::SeqCst);
-
-        let response = control_state(&manager.db_pool, &manager, &command)
-            .await
-            .unwrap();
-        let index = manager.current_index.load(Ordering::SeqCst);
-        let shift = manager.channel.lock().await.time_shift;
-
-        if response["operation"] == "ignored" {
-            assert_eq!(response["reason"], "no_playable_clip");
-            assert_eq!((index, shift), (playing + 1, 42.0), "nothing may change");
-            return None;
-        }
-
-        // The shift must lead to the same item as the index: the iterator uses
-        // the shift when it has to reload the playlist.
-        let config = manager.config.read().await.clone();
-        let (expected, _) = get_delta(&config, &list[index].begin.unwrap());
-        assert!((shift - expected).abs() < 1.0, "{shift} != {expected}");
-
-        Some(index)
-    }
-
-    #[tokio::test]
-    async fn navigation_treats_repeats_as_one_clip() {
-        use PlayerCtl::{Back, Next};
-
-        for (playing, command, expected) in [
-            // Into the run, always to its beginning.
-            (0, Next, Some(1)),
-            (4, Back, Some(1)),
-            // Out of the run from any repeat.
-            (1, Next, Some(4)),
-            (2, Next, Some(4)),
-            (3, Next, Some(4)),
-            (1, Back, Some(0)),
-            (3, Back, Some(0)),
-            // A run of one, next to a run of another file with the same title.
-            (4, Next, Some(5)),
-            (5, Next, Some(6)),
-            (5, Back, Some(4)),
-            (7, Back, Some(5)),
-            // The run at the end of the day has nothing after it.
-            (6, Next, None),
-        ] {
-            assert_eq!(
-                navigate(day(), playing, command.clone()).await,
-                expected,
-                "{command} from {playing}"
-            );
-        }
-        // The run at the beginning of the day has nothing before it.
-        assert_eq!(navigate(day().split_off(1), 2, Back).await, None);
-    }
-
-    #[tokio::test]
-    async fn only_titled_full_repeats_are_one_clip() {
-        let untitled = || {
-            let mut list = day();
-            list.iter_mut().for_each(|media| media.title = None);
-            list
-        };
-        let empty_title = || {
-            let mut list = day();
-            list.iter_mut()
-                .for_each(|media| media.title = Some(String::new()));
-            list
-        };
-        let continued = || {
-            let mut list = day();
-            list[2].seek = 5.0;
-            list
-        };
-        let gaps = || {
-            let mut list = day();
-            list.iter_mut().for_each(|media| media.source.clear());
-            list
-        };
-
-        for list in [untitled(), empty_title(), continued(), gaps()] {
-            assert_eq!(navigate(list.clone(), 1, PlayerCtl::Next).await, Some(2));
-            assert_eq!(navigate(list, 3, PlayerCtl::Back).await, Some(2));
-        }
-    }
-
-    const CRANE: (&str, u32) = ("crane", 60);
+    const CRANE: (&str, u32) = ("crane", 180);
 
     /// A day file: named items follow each other, an empty name is a gap.
     fn save_day(manager: &ChannelManager, date: &str, items: &[(&str, u32)]) {
@@ -741,15 +584,15 @@ mod tests {
 
     #[test]
     fn next_after_moving_a_clip_starts_at_its_beginning() {
-        let before = [CRANE, CRANE, CRANE, ("b", 60), ("c", 60)];
-        let after = [CRANE, CRANE, CRANE, CRANE, CRANE, ("b", 60), ("c", 60)];
+        let before = [CRANE, ("b", 60), ("c", 60)];
+        let after = [("crane", 300), ("b", 60), ("c", 60)];
         let mut air = OnAir::start(&before, 0.0, 0.0, "2026-12-20T00:01:10Z");
 
-        assert_eq!(air.playing(), 1);
+        assert_eq!(air.playing(), 0);
         save_day(&air.manager, DATE, &after);
         assert_eq!(
             air.navigate(&PlayerCtl::Next, "2026-12-20T00:01:15Z"),
-            ("b".into(), 5)
+            ("b".into(), 1)
         );
         // The iterator has read and published the new file itself, so its
         // validation has started and the next jump is a plain one.
@@ -758,20 +601,20 @@ mod tests {
         assert_eq!(*air.manager.playlist_modified.lock().unwrap(), modified);
         assert_eq!(
             air.navigate(&PlayerCtl::Next, "2026-12-20T00:01:20Z"),
-            ("c".into(), 6)
+            ("c".into(), 2)
         );
     }
 
     #[test]
     fn back_after_an_edit_starts_at_the_beginning() {
-        let before = [("a", 60), CRANE, CRANE, ("b", 60), ("c", 60)];
-        let after = [("a", 60), ("x", 60), CRANE, ("b", 60), ("c", 60)];
-        let mut air = OnAir::start(&before, 0.0, 0.0, "2026-12-20T00:03:10Z");
+        let before = [("a", 60), CRANE, ("b", 60), ("c", 60)];
+        let after = [("a", 60), ("x", 60), ("crane", 120), ("b", 60), ("c", 60)];
+        let mut air = OnAir::start(&before, 0.0, 0.0, "2026-12-20T00:04:10Z");
 
-        assert_eq!(air.playing(), 3);
+        assert_eq!(air.playing(), 2);
         save_day(&air.manager, DATE, &after);
         assert_eq!(
-            air.navigate(&PlayerCtl::Back, "2026-12-20T00:03:20Z"),
+            air.navigate(&PlayerCtl::Back, "2026-12-20T00:04:20Z"),
             ("crane".into(), 2)
         );
     }
@@ -783,8 +626,10 @@ mod tests {
         let abc = &[("a", 60), ("b", 60), ("c", 60)][..];
         let axbc = &[("a", 60), ("x", 60), ("b", 60), ("c", 60)][..];
         let abxc = &[("a", 60), ("b", 60), ("x", 60), ("c", 60)][..];
-        let cranes = &[("a", 60), CRANE, CRANE, CRANE, ("c", 60)][..];
-        let fewer = &[("a", 60), CRANE, CRANE, ("c", 60)][..];
+        // The same file in neighbouring rows: each row is a clip of its own.
+        let row = ("crane", 60);
+        let cranes = &[("a", 60), row, row, row, ("c", 60)][..];
+        let fewer = &[("a", 60), row, row, ("c", 60)][..];
 
         for (name, before, after, start, press, command, expected) in [
             (
@@ -825,8 +670,16 @@ mod tests {
             ),
             // The clip runs a little past its slot.
             ("late", abc, abxc, "01:10", "02:03", Next, ("x", 2)),
-            ("repeats", cranes, fewer, "02:10", "02:15", Next, ("c", 3)),
-            ("repeats", cranes, fewer, "02:10", "02:15", Back, ("a", 0)),
+            ("same file", cranes, fewer, "02:10", "02:15", Next, ("c", 3)),
+            (
+                "same file",
+                cranes,
+                fewer,
+                "02:10",
+                "02:15",
+                Back,
+                ("crane", 1),
+            ),
             // The clip itself is gone: go on from what is scheduled now.
             (
                 "removed, gap left",
@@ -861,26 +714,20 @@ mod tests {
     #[test]
     fn navigation_after_an_edit_keeps_the_shift_and_the_broadcast_day() {
         // Shifted by ten minutes: 00:00:10 on the clock is 00:10:10 of the day.
-        let before = [("a", 600), CRANE, CRANE, ("b", 60), ("c", 60)];
-        let after = [("a", 600), CRANE, CRANE, CRANE, ("b", 60), ("c", 60)];
+        let before = [("a", 600), CRANE, ("b", 60), ("c", 60)];
+        let after = [("a", 600), ("crane", 300), ("b", 60), ("c", 60)];
         let mut air = OnAir::start(&before, 0.0, 600.0, "2026-12-20T00:00:10Z");
 
         assert_eq!(air.playing(), 1);
         save_day(&air.manager, DATE, &after);
         assert_eq!(
             air.navigate(&PlayerCtl::Next, "2026-12-20T00:00:15Z"),
-            ("b".into(), 4)
+            ("b".into(), 2)
         );
 
         // The day starts at 06:00, so 02:05 still belongs to the day before.
         let before = [("a", 72_000), ("crane", 1800), ("b", 600), ("c", 600)];
-        let after = [
-            ("a", 72_000),
-            ("crane", 1800),
-            ("crane", 1800),
-            ("b", 600),
-            ("c", 600),
-        ];
+        let after = [("a", 72_000), ("crane", 3600), ("b", 600), ("c", 600)];
         let mut air = OnAir::start(&before, 21_600.0, 0.0, "2026-12-21T02:05:00Z");
 
         assert_eq!(air.playing(), 1);
@@ -888,7 +735,7 @@ mod tests {
         save_day(&air.manager, DATE, &after);
         assert_eq!(
             air.navigate(&PlayerCtl::Next, "2026-12-21T02:06:00Z"),
-            ("b".into(), 3)
+            ("b".into(), 2)
         );
     }
 

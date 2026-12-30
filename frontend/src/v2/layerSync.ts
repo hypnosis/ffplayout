@@ -1,9 +1,9 @@
 import {
     type Appointment,
-    end,
     isCrowded,
     isOver,
     isOwn,
+    isShown,
     type Layer,
     type LayerLook,
     type LayerRecord,
@@ -34,11 +34,20 @@ const ORPHAN_MS = 3600_000
 /** Эти поля сервер дописывает в настройки сам. */
 const SERVICE_FIELDS = ['action', 'at', 'layer']
 
-/** Слой, каким его последний раз видели на сервере. Пока у него нет показа, длина нулевая. */
+/**
+ * Элемент, каким его последний раз видели на сервере: один показ слоя сервера. Пока показа нет, длина нулевая.
+ * Одинаковые элементы лежат на одном слое сервера со списком показов.
+ */
 export interface SeenLayer {
     layer: Layer
     settings: Record<string, unknown>
+    /** Номер слоя сервера, если он не совпадает с номером элемента. */
+    record?: number
+    /** Показы этого слоя, которых пульт не понимает (по дням недели): при записи они сохраняются. */
+    extra?: Appointment[]
 }
+
+export const recordOf = ({ layer, record }: SeenLayer) => record ?? layer.id
 
 export interface LayersState {
     /** Слои, какими они должны быть. */
@@ -78,7 +87,7 @@ export interface LayersStep {
 /**
  * Как возвращать элементы: сами по себе, вместе с роликами дня, с роликом в эфире или после «Следующий» и «Предыдущий».
  */
-export type RevertMode = 'layers' | 'day' | 'air' | 'jump'
+export type RevertMode = 'layers' | 'day' | 'air'
 
 /** Одно действие человека: правка дня, слоёв или того и другого сразу. */
 export interface PultStep {
@@ -99,25 +108,75 @@ export function contentOf(value: unknown): string {
 
 const isSame = (one: unknown, other: unknown) => one === other || contentOf(one) === contentOf(other)
 
-/** Слои пульта из ответа сервера. Чужие и те, которым показ поменяли не здесь, пропускает. */
-export function readLayers(records: readonly LayerRecord[], dayStart: number): Record<number, SeenLayer> {
+/** Чужие показы того же слоя элемента не меняют. */
+const isSameSeen = (one: SeenLayer | null | undefined, other: SeenLayer | null | undefined) =>
+    one && other ? isSame({ ...one, extra: undefined }, { ...other, extra: undefined }) : isSame(one, other)
+
+type Known = Readonly<Record<number, SeenLayer | null>>
+
+const sameShow = (one: Layer, other: Layer) => one.start === other.start && one.duration === other.duration
+
+/** Номер для показа, о котором здесь не знают: во всех окнах один и тот же. */
+function showId(text: string): number {
+    let id = 0
+
+    for (const char of text) id = (id * 131 + char.charCodeAt(0)) % 9007199254740881
+    return id
+}
+
+/**
+ * Элементы пульта из ответа сервера, по одному на каждый показ. Чужие слои и те, где не понятен ни один показ,
+ * пропускает. `known` — что пульт знает о сервере: по нему элементы сохраняют свои номера.
+ */
+export function readLayers(
+    records: readonly LayerRecord[],
+    dayStart: number,
+    ...known: Known[]
+): Record<number, SeenLayer> {
+    const old = known.flatMap((list) => Object.entries(list)).flatMap(([id, seen]) => (seen ? [{ ...seen, id }] : []))
+    const taken = new Set(old.map(({ id }) => Number(id)))
+    const used = new Set<number>()
+    const shows = records.filter(isOwn).flatMap((record) => {
+        const { layer: id, name, settings, appointments = [] } = record
+        const read = appointments.map((item) => toLayer({ ...record, appointments: [item] }, dayStart))
+        const extra = appointments.filter((_, index) => !read[index])
+        const own = read.flatMap((layer) => layer ?? []).sort((a, b) => a.start - b.start)
+        if (!own.length && extra.length) return []
+        const empty = { id, track: Number(settings.z_index) || 0, name, start: 0, duration: 0 }
+        const stored = Object.fromEntries(Object.entries(settings).filter(([key]) => !SERVICE_FIELDS.includes(key)))
+
+        return (own.length ? own : [{ ...empty, look: settings.pult as LayerLook }]).map((layer, index) => ({
+            layer,
+            record: id,
+            index,
+            settings: stored,
+            extra,
+            id: undefined as number | undefined,
+        }))
+    })
+    // Сначала узнаём показы, оставшиеся на месте, потом те, что передвинули не здесь.
+    for (const isMatch of [sameShow, () => true]) {
+        for (const show of shows) {
+            if (show.id !== undefined) continue
+            const match = old.find(
+                (seen) =>
+                    recordOf(seen) === show.record && !used.has(Number(seen.id)) && isMatch(seen.layer, show.layer),
+            )
+            if (match) used.add((show.id = Number(match.id)))
+        }
+    }
     const seen: Record<number, SeenLayer> = {}
 
-    for (const record of records) {
-        const layer = toLayer(record, dayStart)
-        if (!isOwn(record) || (!layer && record.appointments?.length)) continue
-        const { layer: id, name, settings } = record
+    for (const { layer, record, index, settings, extra, id: found } of shows) {
+        const free = !taken.has(record) && !used.has(record)
+        const id = found ?? (free ? record : showId(`${record} ${layer.start} ${index}`))
 
+        used.add(id)
         seen[id] = {
-            layer: layer ?? {
-                id,
-                track: Number(settings.z_index) || 0,
-                name,
-                start: 0,
-                duration: 0,
-                look: settings.pult as LayerLook,
-            },
-            settings: Object.fromEntries(Object.entries(settings).filter(([key]) => !SERVICE_FIELDS.includes(key))),
+            layer: { ...layer, id },
+            settings,
+            ...(record !== id && { record }),
+            ...(extra.length && { extra }),
         }
     }
     return seen
@@ -154,33 +213,125 @@ export function taskFor(want: Layer | undefined, seen: SeenLayer | undefined): L
     return start !== want.start || duration !== want.duration || seen.layer.missing !== missing ? 'schedule' : null
 }
 
+/** Другие элементы с показами на том же слое сервера. */
+export function siblingsOf(base: Known, id: number, record: number): SeenLayer[] {
+    return Object.values(base).flatMap((seen) =>
+        seen && seen.layer.id !== id && recordOf(seen) === record && seen.layer.duration ? [seen] : [],
+    )
+}
+
+/** Что запомнить об элементе на слое сервера `record`. */
+function placed(layer: Layer, settings: Record<string, unknown>, record: number, extra?: Appointment[]): SeenLayer {
+    return { layer, settings, ...(record !== layer.id && { record }), ...(extra && { extra }) }
+}
+
+/** Все показы слоя сервера: команда заменяет список целиком. */
+function showsCommand(record: number, layers: readonly Layer[], extra: Appointment[] = [], dayStart: number) {
+    const appointments = [...layers.map((layer) => toAppointment(layer, dayStart)), ...extra]
+
+    return { action: 'schedule', layer: record, appointments } as LayerCommand
+}
+
 export function clearCommand(layer: number): { command: LayerCommand; after: null } {
     return { command: { action: 'clear', layer }, after: null }
 }
 
-/** Записывает слой с новой картинкой. Показ у него остаётся прежний, у нового его ещё нет. */
-export function drawCommand(want: Layer, seen: SeenLayer | undefined, picture: PlacedPicture) {
-    const settings = toSettings(want, picture)
-    const command: LayerCommand = { action: 'save', layer: want.id, name: want.name, settings }
-    const { start = 0, duration = 0, missing } = seen?.layer ?? {}
+/** Убирает элемент. Слой сервера стирается, только когда показов на нём не остаётся. */
+export function removeCommand(id: number, base: Known, dayStart: number): { command: LayerCommand; after: null } {
+    const seen = base[id]
+    if (!seen) return clearCommand(id)
+    const record = recordOf(seen)
+    const rest = siblingsOf(base, id, record).map(({ layer }) => layer)
+    if (!rest.length && !seen.extra) return clearCommand(record)
 
-    return { command, after: { layer: { ...present(want), start, duration, ...(missing && { missing }) }, settings } }
+    return { command: showsCommand(record, rest, seen.extra, dayStart), after: null }
+}
+
+/**
+ * Записывает слой сервера с новой картинкой. Показы у него остаются прежние, у нового их ещё нет. `record` — номер
+ * для элемента, которого на сервере нет.
+ */
+export function drawCommand(want: Layer, seen: SeenLayer | undefined, picture: PlacedPicture, record = want.id) {
+    const settings = toSettings(want, picture)
+    const own = seen ? recordOf(seen) : record
+    const command: LayerCommand = { action: 'save', layer: own, name: want.name, settings }
+    const { start = 0, duration = 0, missing } = seen?.layer ?? {}
+    const layer = { ...present(want), start, duration, ...(missing && { missing }) }
+
+    return { command, after: placed(layer, settings, own, seen?.extra) }
+}
+
+/** Новый элемент, такой же как уже записанный, становится ещё одним показом того же слоя. `null` — такого нет. */
+export function joinCommand(
+    want: Layer,
+    picture: PlacedPicture,
+    base: Known,
+    dayStart: number,
+): { command: LayerCommand; after: SeenLayer } | null {
+    const settings = toSettings(want, picture)
+    const same = Object.values(base).find(
+        (seen) => seen && seen.layer.duration && seen.layer.name === want.name && isSame(seen.settings, settings),
+    )
+    if (!same) return null
+    const record = recordOf(same)
+    const layers = [...siblingsOf(base, want.id, record).map(({ layer }) => layer), want]
+    const layer = { ...present(want), ...(want.missing && { missing: want.missing }) }
+
+    return {
+        command: showsCommand(record, layers, same.extra, dayStart),
+        after: placed(layer, settings, record, same.extra),
+    }
+}
+
+/**
+ * Кого снять со слоя сервера, прежде чем перерисовать его под `want`: картинка у показов общая. Идущий остаётся на
+ * своём слое, уходят остальные. `null` — слой можно перерисовать на месте.
+ */
+export function leaverOf(want: Layer, { layers, base }: Pick<LayersState, 'layers' | 'base'>, now: number) {
+    const seen = base[want.id]
+    if (!seen) return null
+    const wanted = byId(layers)
+    const other = siblingsOf(base, want.id, recordOf(seen)).find(({ layer }) => {
+        const next = wanted.get(layer.id)
+
+        return next && (next.track !== want.track || !next.missing !== !want.missing || !isSame(next.look, want.look))
+    })
+    if (!other) return null
+    return !seen.layer.missing && isShown(seen.layer, now) ? other.layer.id : want.id
+}
+
+/** Остальные показы перерисованного или переименованного слоя сервера: картинка и название у них общие. */
+export function alongWith(command: LayerCommand, base: Known, id: number): Record<number, SeenLayer> {
+    if (command.action !== 'save') return {}
+    const { layer: record, name, settings } = command
+    const look = settings.pult as LayerLook
+    const track = Number(settings.z_index) || 0
+
+    return Object.fromEntries(
+        siblingsOf(base, id, record).map((seen) => [
+            seen.layer.id,
+            { ...seen, settings, layer: { ...seen.layer, name, look, track } },
+        ]),
+    )
 }
 
 /** Меняет только название дорожки: с прежними настройками слой в эфире не загружается заново. */
-export function renameCommand({ id, name }: Layer, { layer, settings }: SeenLayer) {
-    const command: LayerCommand = { action: 'save', layer: id, name, settings }
+export function renameCommand({ name }: Layer, seen: SeenLayer) {
+    const { layer, settings } = seen
+    const command: LayerCommand = { action: 'save', layer: recordOf(seen), name, settings }
 
-    return { command, after: { layer: { ...layer, name }, settings } }
+    return { command, after: { ...seen, layer: { ...layer, name }, settings } }
 }
 
-export function scheduleCommand(want: Layer, { layer, settings }: SeenLayer, dayStart: number) {
+export function scheduleCommand(want: Layer, seen: SeenLayer, dayStart: number, base: Known = {}) {
     const { id, start, duration, missing } = want
-    const command: LayerCommand = { action: 'schedule', layer: id, appointments: [toAppointment(want, dayStart)] }
+    const record = recordOf(seen)
+    const layers = [...siblingsOf(base, id, record).map(({ layer }) => layer), want]
+    const layer = { ...present(seen.layer), start, duration, ...(missing && { missing }) }
 
     return {
-        command,
-        after: { layer: { ...present(layer), start, duration, ...(missing && { missing }) }, settings },
+        command: showsCommand(record, layers, seen.extra, dayStart),
+        after: placed(layer, seen.settings, record, seen.extra),
     }
 }
 
@@ -231,7 +382,7 @@ export function mergeServer({ layers, base, sent }: LayersState, server: Record<
         const seen = base[id]
         const now = server[id]
         const left = taskFor(want, now) !== null
-        const known = isSame(now, seen) || (id in sent && isSame(now, sent[id]))
+        const known = isSameSeen(now, seen) || (id in sent && isSameSeen(now, sent[id]))
 
         if (taskFor(want, seen) !== null && left) {
             if (want) result.layers.push(want)
@@ -339,6 +490,16 @@ export function takeChanges(state: LayersState, taken: readonly LayerChange[]): 
     const base = { ...state.base }
     const sent = { ...state.sent }
 
+    // Тот же показ здесь могли прочитать под другим номером: два номера записали бы его дважды.
+    for (const { seen } of taken) {
+        if (!seen?.layer.duration) continue
+        for (const [id, other] of Object.entries(base)) {
+            if (recordOf(other) !== recordOf(seen) || !sameShow(other.layer, seen.layer)) continue
+            ids.add(Number(id))
+            delete base[Number(id)]
+        }
+    }
+
     for (const change of taken) {
         delete base[change.id]
         delete sent[change.id]
@@ -385,6 +546,8 @@ export interface SweepOptions {
     dayStart: number
     /** Слои из черновиков, их не трогаем. */
     skip: ReadonlySet<number>
+    /** Что пульт знает о сервере, для номеров элементов. */
+    known?: Readonly<Record<number, SeenLayer>>
 }
 
 export const newLayerId = () => Date.now() * 1000 + Math.floor(Math.random() * 1000)
@@ -396,10 +559,13 @@ export function newLayerIds(): () => number {
 }
 
 /** Слои пульта, которые пора убрать: давно прошли или остались без показа после сбоя. */
-export function expiredLayers(records: readonly LayerRecord[], { now, clock, dayStart, skip }: SweepOptions): number[] {
-    return Object.values(readLayers(records, dayStart))
-        .filter(({ layer }) =>
-            layer.duration ? isOver(layer, now - KEEP_DAYS * DAY) : clock - layer.id / 1000 > ORPHAN_MS,
+export function expiredLayers(
+    records: readonly LayerRecord[],
+    { now, clock, dayStart, skip, known = {} }: SweepOptions,
+): number[] {
+    return Object.values(readLayers(records, dayStart, known))
+        .filter((seen) =>
+            seen.layer.duration ? isOver(seen.layer, now - KEEP_DAYS * DAY) : clock - recordOf(seen) / 1000 > ORPHAN_MS,
         )
         .map(({ layer }) => layer.id)
         .filter((id) => !skip.has(id))
@@ -478,50 +644,6 @@ export function revertLayers(
     const next = [...rest, ...returned]
 
     return isCrowded(next, layers, ids) ? 'crowded' : next
-}
-
-/**
- * То же для шага «поставили ролик под LIVE»: меняется только будущее. Что элемент уже показал к `at`, остаётся на слое
- * отдельным элементом с новым номером из `newId`.
- */
-export function switchLayers(
-    layers: readonly Layer[],
-    changes: LayersStep['layers'],
-    at: number,
-    newId: () => number,
-): Layer[] | 'busy' {
-    const time = Math.ceil(at)
-    const ids = new Set(changes.map(({ id }) => id))
-    const rest = layers.filter(({ id }) => !ids.has(id))
-    const current = byId(layers)
-    const shown: Layer[] = []
-    const future: Layer[] = []
-
-    for (const { id, before } of changes) {
-        const layer = current.get(id)
-        const returns = before && end(before) > time
-        const started = layer && layer.start < time
-
-        if (returns) {
-            const start = Math.max(before.start, time)
-
-            // Элемент шёл и продолжает идти: делить его не на что.
-            if (started && end(layer) >= time && layer.start === before.start) {
-                future.push({ ...before, name: layer.name })
-                continue
-            }
-            future.push({ ...before, start, duration: end(before) - start })
-        }
-        if (started) {
-            shown.push({ ...layer, id: returns ? newId() : id, duration: Math.min(end(layer), time) - layer.start })
-        }
-    }
-    const taken = [...rest, ...shown]
-    const busy = future.some((layer) =>
-        taken.some((item) => item.track === layer.track && item.start < end(layer) && end(item) > layer.start),
-    )
-
-    return busy ? 'busy' : [...taken, ...future]
 }
 
 /** Шаг, который вернёт слои из того, к чему ведёт `step`, обратно к тому, что есть сейчас. */

@@ -16,8 +16,6 @@ import {
     parentPath,
     picturesOf,
     serverFile,
-    sizeOf,
-    type Sizes,
     subtree,
     totalBytes,
     type UploadItem,
@@ -39,9 +37,6 @@ const PROGRESS_MS = 250
 const PAUSE_MS = 100
 /** На папку уходит два запроса. */
 const WALK_PAUSE_MS = 2 * PAUSE_MS
-/** Размеры собираются тихо, в стороне от остальных запросов: не чаще трёх в секунду. */
-const MEASURE_PAUSE_MS = 330
-const MEASURE_RETRY_MS = 60_000
 
 export interface MediaSelection {
     type: 'file' | 'folder'
@@ -54,21 +49,8 @@ let active: { id: number; upload: api.Upload } | undefined
 let lastUpload = 0
 let session = 0
 let walking = false
-let measuring = false
-let measureTimer: ReturnType<typeof setTimeout> | undefined
-/** Файлы, размер которых узнать не вышло. Следующая попытка — через минуту. */
-const unmeasured = new Set<string>()
 
 const pause = (delay = PAUSE_MS) => new Promise((resolve) => setTimeout(resolve, delay))
-const sizesKey = (channel: number) => `pult-media-sizes-${channel}`
-
-function readSizes(channel: number): Sizes {
-    try {
-        return JSON.parse(localStorage.getItem(sizesKey(channel)) ?? '{}')
-    } catch {
-        return {}
-    }
-}
 /** Как файл или папка названы на экране. */
 export const labelOf = ({ type, path }: MediaSelection) =>
     type === 'folder' ? baseName(path) : withoutExtension(baseName(path))
@@ -90,15 +72,13 @@ export const useMedia = defineStore('pult-media', {
         busy: null as string | null,
         /** Логотип, который сейчас накладывается на эфир. Пустая строка — логотип выключен. */
         logo: '',
-        sizes: {} as Sizes,
     }),
 
     getters: {
         /** Все ролики из загруженных папок, по имени. */
         allFiles: (state): MediaFile[] => listFiles(state.folders, isClip),
         /** Сколько байт занимают ролики. `null` — посчитано ещё не всё. */
-        usedBytes: (state): number | null =>
-            Object.keys(state.errors).length ? null : totalBytes(state.folders, state.sizes),
+        usedBytes: (state): number | null => (Object.keys(state.errors).length ? null : totalBytes(state.folders)),
         rights: (): Permissions['media'] | undefined => useConfig().permissions?.media,
         /** Расширения, которые сервер показывает в списке. */
         extensions: (): string[] => useConfig().playout.storage?.extensions ?? [],
@@ -113,12 +93,8 @@ export const useMedia = defineStore('pult-media', {
                 walking = false
                 active?.upload.stop()
                 waiting.clear()
-                measuring = false
-                clearTimeout(measureTimer)
-                unmeasured.clear()
                 this.$reset()
                 this.channel = channel
-                this.sizes = readSizes(channel)
             }
             void this.loadAll()
         },
@@ -130,8 +106,9 @@ export const useMedia = defineStore('pult-media', {
             try {
                 const content = await api.browse(this.channel!, path)
                 if (own !== session) return
-                const names = await api.listFileNames(this.channel!, path)
+                const entries = await api.listEntries(this.channel!, path)
                 if (own !== session) return
+                const names = entries.map(({ name }) => name)
                 const { extensions } = this
                 const shown = (file: MediaFile) =>
                     !isPicture(file) &&
@@ -147,54 +124,10 @@ export const useMedia = defineStore('pult-media', {
                     files: content.files.filter(shown),
                     images: picturesOf(path, names),
                     names,
+                    sizes: Object.fromEntries(entries.map(({ name, size }) => [name, size])),
                 }
-                void this.measure()
             } catch (error) {
                 if (own === session) this.errors[path] = api.errorText(error)
-            }
-        },
-
-        /** Узнаёт размеры роликов по одному, пока не узнает все. */
-        async measure() {
-            if (measuring) return
-            const own = session
-            const next = () =>
-                Object.values(this.folders)
-                    .flatMap((folder) => folder.files)
-                    .find((file) => !unmeasured.has(file.path) && sizeOf(this.sizes, file) === null)
-
-            measuring = true
-            for (let file = next(); file; file = next()) {
-                const { path, duration } = file
-
-                try {
-                    const bytes = await api.getFileSize(this.channel!, path)
-                    if (own !== session) return
-                    this.sizes[path] = { duration, bytes }
-                    this.saveSizes()
-                } catch (error) {
-                    if (own !== session) return
-                    unmeasured.add(path)
-                    clearTimeout(measureTimer)
-                    measureTimer = setTimeout(() => {
-                        unmeasured.clear()
-                        void this.measure()
-                    }, MEASURE_RETRY_MS)
-                    // Файл удалили в другом окне: список папки устарел.
-                    if (api.isStatus(error, 404)) void this.load(parentPath(path))
-                    // Сервер не отвечает: остальные файлы сейчас спрашивать незачем.
-                    if (error instanceof TypeError) break
-                }
-                await pause(MEASURE_PAUSE_MS)
-                if (own !== session) return
-            }
-            measuring = false
-        },
-        saveSizes() {
-            try {
-                localStorage.setItem(sizesKey(this.channel!), JSON.stringify(this.sizes))
-            } catch {
-                // Место в браузере кончилось: размеры просто посчитаются заново в другой раз.
             }
         },
 
@@ -495,10 +428,6 @@ export const useMedia = defineStore('pult-media', {
         },
         /** Файл или папку перенесли. */
         follow(from: string, to: string) {
-            // Размер от переноса не меняется, спрашивать его снова не нужно.
-            for (const [path, size] of Object.entries(this.sizes)) {
-                if (isInside(path, from)) this.sizes[to + path.slice(from.length)] = size
-            }
             this.dropKnown(from)
             this.relocation = { from, to }
         },
@@ -508,8 +437,6 @@ export const useMedia = defineStore('pult-media', {
                 delete this.folders[key]
                 delete this.errors[key]
             }
-            for (const key of Object.keys(this.sizes)) if (isInside(key, path)) delete this.sizes[key]
-            this.saveSizes()
             this.dropPictures(path)
         },
         /** Миниатюры и ленты кадров прежнего файла. */
@@ -580,7 +507,6 @@ export const useMedia = defineStore('pult-media', {
             try {
                 await upload.done
                 if (own !== session) return
-                delete this.sizes[api.joinPath(folder, file.name)]
                 this.dropPictures(api.joinPath(folder, file.name))
                 await this.load(folder)
                 const { files = [], images = [] } = this.folders[folder] ?? {}

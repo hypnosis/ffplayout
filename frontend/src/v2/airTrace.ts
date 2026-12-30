@@ -15,13 +15,12 @@ export interface AirTrace {
 
 /**
  * Прежний след, если в эфире то же самое, иначе новый. `watched` — пульт следил за эфиром без перерыва: только тогда он
- * знает, когда случилась смена. `fillerOf` сводит
- * файлы из папки-заставки к самой папке: их чередование — не смена.
+ * знает, когда случилась смена. Общая заставка — одно и то же, сколько бы файлов папки ни чередовалось.
  */
 export function traceAir(
     last: AirTrace | null,
     status: BroadcastStatus,
-    { time, watched, fillerOf }: { time: number; watched: boolean; fillerOf: (source: string) => string },
+    { time, watched }: { time: number; watched: boolean },
 ): AirTrace | null {
     let key = ''
     let shift = 0
@@ -30,7 +29,9 @@ export function traceAir(
         const { source } = status.media
         // Между показами заставки сервер на миг остаётся без файла.
         if (!source && !status.ingest) return last
-        key = status.ingest ? 'live' : isFillerItem(status.media) ? `own:${source}` : fillerOf(source)
+        if (status.ingest) key = 'live'
+        else if (isFillerItem(status.media)) key = `own:${source}`
+        else key = status.media.is_placeholder ? 'filler' : source
         shift = status.shift
     }
     if (last?.key === key && Math.abs(last.shift - shift) <= SHIFT_JUMP) return last

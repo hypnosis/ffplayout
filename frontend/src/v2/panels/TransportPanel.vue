@@ -29,6 +29,11 @@ const blocked = computed(
         schedule.jumping ||
         broadcast.running === null,
 )
+/** Почему эфир не переключить на другой ролик. */
+const skipHint = computed(() => hint.value ?? schedule.airHint)
+const skipBlocked = computed(() => blocked.value || !broadcast.running || schedule.airHint !== undefined)
+/** Сдвиг меньше секунды не показываем и возвращать нечего. */
+const shifted = computed(() => Math.round(broadcast.shift) !== 0)
 const hint = computed(() => {
     if (!broadcast.canControl) return TEXTS.noRights
     return ui.airLocked ? TEXTS.locked : undefined
@@ -90,9 +95,9 @@ watch(
             <button
                 type="button"
                 aria-label="Предыдущий ролик"
-                :title="hint ?? schedule.jumpHint('back') ?? 'Предыдущий'"
-                :disabled="blocked || !schedule.canJump('back')"
-                @click="schedule.jump('back')"
+                :title="skipHint ?? 'Предыдущий'"
+                :disabled="skipBlocked"
+                @click="broadcast.sendControl('back')"
             >
                 <PultIcon name="previous" />
             </button>
@@ -109,11 +114,21 @@ watch(
             <button
                 type="button"
                 aria-label="Следующий ролик"
-                :title="hint ?? schedule.jumpHint('next') ?? 'Следующий'"
-                :disabled="blocked || !schedule.canJump('next')"
-                @click="schedule.jump('next')"
+                :title="skipHint ?? 'Следующий'"
+                :disabled="skipBlocked"
+                @click="broadcast.sendControl('next')"
             >
                 <PultIcon name="next" />
+            </button>
+            <button
+                v-if="shifted"
+                type="button"
+                class="back"
+                :title="skipHint"
+                :disabled="skipBlocked"
+                @click="broadcast.reset()"
+            >
+                {{ TEXTS.backToSchedule }}
             </button>
         </template>
     </div>
@@ -126,6 +141,9 @@ watch(
         background: #55501f;
         box-shadow: inset 0 0 0 2px var(--sel);
         color: #ffe487;
+    }
+    .back {
+        grid-column: 1/-1;
     }
     .ask {
         grid-column: 2/-1;

@@ -30,6 +30,8 @@ interface RetryOptions {
     /** Returns true once the whole upload was given up. */
     isStopped?: () => boolean
     wait?: (ms: number) => Promise<unknown>
+    /** Ends a pause early and rejects with the abort reason. */
+    signal?: AbortSignal
 }
 
 /**
@@ -41,7 +43,12 @@ export async function sendWithRetry(
     {
         isLoggedIn,
         isStopped = () => false,
-        wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        signal,
+        wait = (ms) =>
+            new Promise((resolve) => {
+                setTimeout(resolve, ms)
+                signal?.addEventListener('abort', resolve, { once: true })
+            }),
     }: RetryOptions,
 ): Promise<{ response: Response; interrupted: boolean }> {
     let interrupted = false
@@ -62,5 +69,6 @@ export async function sendWithRetry(
         }
 
         await wait(delay)
+        signal?.throwIfAborted()
     }
 }

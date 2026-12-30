@@ -3,19 +3,15 @@ import { test } from 'node:test'
 import {
     addOutput,
     allOutputs,
-    brokenOutputs,
     editOutput,
     failureText,
     formProblems,
-    holdAfterAttempt,
-    holdStartedOver,
+    gaveUp,
     joinUrl,
-    keepReasons,
     outputItems,
     removeOutput,
     splitFullAddress,
     splitUrl,
-    switchOffBroken,
 } from '../outputs.ts'
 import type { ChannelConfig, OutputConfig, OutputRow } from '../types.ts'
 
@@ -44,12 +40,10 @@ test('a new connection reuses the picture that is already encoded', () => {
     )
 })
 
-test('switching off the first connection keeps an enabled one in front', () => {
+test('switching off the first connection leaves the order to the server', () => {
     const changed = editOutput(config(main, preview), 1, { enabled: false })
 
-    assert.equal(changed.output.id, 4)
-    assert.equal(changed.output.encoding_source_id, 1)
-    assert.equal(changed.outputs[0]!.enabled, false)
+    assert.deepEqual([changed.output.id, changed.output.enabled, changed.outputs[0]!.id], [1, false, 4])
 })
 
 test('removing the encoding connection hands encoding over to another stream', () => {
@@ -96,19 +90,13 @@ test('without a preview the last connection is replaced by one, so the next can 
     )
 })
 
-test('the server switches the first output on, so a switched off connection never stays first', () => {
-    const second = output({ id: 7, enabled: false, encoding_source_id: 1 })
-    const cases = [
-        editOutput(config(main), 1, { enabled: false }),
-        editOutput(config(main, { ...preview, enabled: false }), 1, { enabled: false }),
-        removeOutput(config(main, second), 1),
-    ]
+test('switching everything off adds no output of its own', () => {
+    const changed = editOutput(config(main), 1, { enabled: false })
 
-    for (const changed of cases) {
-        assert.deepEqual([changed.output.mode, changed.output.enabled], ['hls', true])
-        assert.ok(changed.outputs.every((item) => !item.enabled))
-    }
-    assert.equal(cases[2]!.output.encoding_source_id, 7)
+    assert.deepEqual(
+        allOutputs(changed).map(({ id, enabled }) => [id, enabled]),
+        [[1, false]],
+    )
 })
 
 test('a connection can be added switched off and does not come to the front', () => {
@@ -199,110 +187,11 @@ test('a rejected stream names VK only for a VK address', () => {
     assert.equal(failureText(error, 'rtmp://myvk.com.example/input/key'), `Сервер ${tail}`)
 })
 
-const failed = (patch: Partial<OutputRow> = {}) =>
-    ({
-        id: 7,
-        label: 'ВК',
-        active: true,
-        configured: true,
-        name: 'stream',
-        stream_url: 'rtmp://host/live/key',
-        runtime_status: 'failed',
-        runtime_retryable: true,
-        ...patch,
-    }) as OutputRow
-const ids = (rows: OutputRow[]) => rows.map(({ id }) => id)
+test('only a failed connection the server still tries can be hurried', () => {
+    const row = (runtime_status: OutputRow['runtime_status'], runtime_retryable: boolean) =>
+        ({ runtime_status, runtime_retryable }) as OutputRow
 
-test('only a connection the server gave up on is switched off, never the preview or a broadcast failure', () => {
-    const rows = [
-        failed(),
-        failed({ id: 1, runtime_status: 'retrying', runtime_retryable: false }),
-        failed({ id: 2, runtime_status: 'starting' }),
-        failed({ id: 3, active: false }),
-        failed({ id: 4, name: 'hls' }),
-        failed({ id: 5, configured: false }),
-        // Сбой общего кодировщика сервер отмечает сразу у всех выходов.
-        failed({ id: 6, runtime_retryable: false }),
-        failed({ id: 9, runtime_status: 'running' }),
-    ]
-
-    assert.deepEqual(ids(brokenOutputs(rows, {}, 0)), [7])
-})
-
-test('when every connection is down nothing is switched off: the server itself is offline', () => {
-    const second = (status: OutputRow['runtime_status']) => failed({ id: 8, runtime_status: status })
-
-    assert.deepEqual(ids(brokenOutputs([failed(), second('failed')], {}, 0)), [])
-    assert.deepEqual(ids(brokenOutputs([failed(), second('retrying')], {}, 0)), [])
-    assert.deepEqual(ids(brokenOutputs([failed(), second('running')], {}, 0)), [7])
-    assert.deepEqual(ids(brokenOutputs([failed(), failed({ id: 8, active: false })], {}, 0)), [7])
-})
-
-test('an old failure does not count after switching on or changing the address', () => {
-    const changes = [
-        [failed({ active: false }), failed()],
-        [failed({ stream_url: 'rtmp://host/live/old' }), failed()],
-    ]
-    for (const [before, after] of changes) {
-        const holds = holdStartedOver({}, [before!], [after!], 1000)
-
-        assert.deepEqual(ids(brokenOutputs([after!], holds, 180_999)), [])
-        assert.deepEqual(ids(brokenOutputs([after!], holds, 181_000)), [7])
-    }
-    assert.deepEqual(holdStartedOver({}, [failed({ runtime_status: 'retrying' })], [failed()], 1000), {})
-})
-
-test('a failed write is repeated only after a pause, other connections do not wait', () => {
-    const rows = [failed(), failed({ id: 8 }), failed({ id: 9, runtime_status: 'running' })]
-    const holds = holdAfterAttempt({}, 7, 0)
-
-    assert.deepEqual(ids(brokenOutputs(rows, holds, 29_999)), [8])
-    assert.deepEqual(ids(brokenOutputs(rows, holds, 30_000)), [7, 8])
-})
-
-test('a connection that was removed, switched off or corrected meanwhile is left alone', () => {
-    const broken = output({ id: 7, encoding_source_id: 1 })
-    const off = switchOffBroken(config(main, preview, broken), failed())
-
-    assert.deepEqual(
-        allOutputs(off).map(({ id, enabled }) => [id, enabled]),
-        [
-            [1, true],
-            [4, true],
-            [7, false],
-        ],
-    )
-    for (const now of [
-        config(main, preview),
-        config(main, { ...broken, enabled: false }),
-        config(main, { ...broken, stream_url: 'rtmp://host/live/new' }),
-        config(main, { ...broken, mode: 'hls' }),
-    ]) {
-        assert.throws(() => switchOffBroken(now, failed()))
-    }
-})
-
-test('the last enabled connection is switched off too and the preview goes on', () => {
-    const only = switchOffBroken(config(output({ id: 7 })), failed())
-
-    assert.deepEqual([only.output.mode, only.output.enabled, only.outputs[0]!.enabled], ['hls', true, false])
-})
-
-test('the reason stays until the connection is switched on, changed or removed', () => {
-    const reasons = { 7: 'Сервер не отвечает' }
-    const off = failed({ active: false })
-
-    assert.deepEqual(keepReasons(reasons, null, [off]), reasons)
-    assert.deepEqual(keepReasons(reasons, [failed()], [off]), reasons)
-    // Второе окно ещё видит подключение включённым, а причина уже записана.
-    assert.deepEqual(keepReasons(reasons, [failed()], [failed()]), reasons)
-    for (const [before, after] of [
-        [[off], [failed()]],
-        [null, [failed()]],
-        [[off], [failed({ active: false, stream_url: 'rtmp://host/live/new' })]],
-        [[off], [failed({ active: false, configured: false })]],
-        [[off], []],
-    ] as [OutputRow[] | null, OutputRow[]][]) {
-        assert.deepEqual(keepReasons(reasons, before, after), {})
-    }
+    assert.equal(gaveUp(row('failed', true)), true)
+    assert.equal(gaveUp(row('failed', false)), false)
+    assert.equal(gaveUp(row('retrying', true)), false)
 })

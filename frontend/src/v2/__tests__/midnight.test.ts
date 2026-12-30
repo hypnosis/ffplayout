@@ -3,9 +3,8 @@ import test from 'node:test'
 
 import { slotsOf } from '../follow.ts'
 import { layerTime } from '../layers.ts'
-import { nextClip, previousClip } from '../jump.ts'
 import { clipFrom, clipsOn, cutDays, type Days, homeOf, joinDays, missingDay } from '../midnight.ts'
-import { airRange, placeOnAir } from '../onAir.ts'
+import { airRange } from '../onAir.ts'
 import { cutByNext, findSlot, gapsOf, resizeLive, slotAfter, trimClip } from '../schedule.ts'
 import type { Clip } from '../types.ts'
 
@@ -184,25 +183,6 @@ test('соседние ролики обоих дней остаются на м
     assert.deepEqual(gapsOf(view(added, TOMORROW), LENGTH)[0], { start: HOUR, end: 5 * HOUR })
 })
 
-test('«Следующий» берёт ролик из завтра, только если тот вплотную за эфиром', () => {
-    const now = 23 * HOUR
-    const days = daysOf({ [TODAY]: [clip('a', 22 * HOUR, 2 * HOUR)], [TOMORROW]: [clip('b', 0, 2 * HOUR)] })
-    const next = nextClip(line(days, TODAY), now, LENGTH)!
-    const jumped = edit(days, TODAY, (clips) => placeOnAir(clips, { ...next, start: now }, now)).days
-    const source = (today: Clip[], tomorrow: Clip[], position: number) =>
-        nextClip(line(daysOf({ [TODAY]: today, [TOMORROW]: tomorrow }), TODAY), position, LENGTH)?.source
-
-    assert.equal(next.source, 'b.mp4')
-    assert.deepEqual(brief(jumped[TOMORROW]?.clips), [['b.mp4', 0, HOUR, HOUR]])
-    assert.deepEqual(brief(view(jumped, TODAY))?.at(-1), ['b.mp4', now, 2 * HOUR, 0])
-    // В эфире заставка, или она будет между роликами.
-    assert.equal(source([], [clip('b', 18 * HOUR, HOUR)], 10 * HOUR), undefined)
-    assert.equal(source([], [clip('b', 0, HOUR)], now), undefined)
-    assert.equal(source([clip('a', 22 * HOUR, 2 * HOUR)], [clip('b', 60, HOUR)], now), undefined)
-    // Сегодняшний берём и через заставку.
-    assert.equal(source([clip('a', 20 * HOUR, HOUR)], [clip('b', 0, HOUR)], 10 * HOUR), 'a.mp4')
-})
-
 test('без соседнего дня не меняем ролик, часть которого может быть в нём', () => {
     const part = clip('n', 23 * HOUR, HOUR)
     const whole = { ...part, raw: { ...part.raw, duration: HOUR } }
@@ -219,13 +199,6 @@ test('без соседнего дня не меняем ролик, часть 
     assert.equal(missing(TOMORROW, [tail], [], TOMORROW), null)
     // Сам день не загружен.
     assert.equal(missingDay({}, [{ date: LATER, clips: [] }], { length: LENGTH, today: TODAY }), LATER)
-})
-
-test('«Предыдущий» после полуночи берёт ролик целиком', () => {
-    const days = night()
-    const previous = previousClip(line(days, TOMORROW), 1.5 * HOUR)
-
-    assert.deepEqual(brief([previous!]), [['n.mp4', -HOUR, 2 * HOUR, 0]])
 })
 
 test('перемотка сразу после полуночи доходит до начала ролика', () => {

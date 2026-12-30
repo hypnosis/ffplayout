@@ -14,7 +14,7 @@ import {
     type SaveProblem,
     type StoredDraft,
 } from '../drafts'
-import { cardTime, createFiller, followGaps, shortestLoop, splitByRepeats } from '../gapFiller'
+import { airGapChanged, cardTime, createFiller, followGaps, isFillerItem } from '../gapFiller'
 import {
     changesOver,
     collides,
@@ -26,17 +26,7 @@ import {
     spansOf,
     withTime,
 } from '../follow'
-import {
-    airAt,
-    createCuts,
-    jumpStart,
-    nextClip,
-    previousClip,
-    replayOf,
-    splitBySwitch,
-    switchFuture,
-    type Whole,
-} from '../jump'
+import { createCuts, type Whole } from '../cuts'
 import { type Layer, layerPoint, layerTime, layerTitle, type TimeLimits } from '../layers'
 import { diffLayers, joinChanges, type LayersStep, newLayerIds, renamePicture } from '../layerSync'
 import { clipFrom, clipsOn, cutDays, homeOf, joinDays, type Joined, missingDay, startDay } from '../midnight'
@@ -790,9 +780,17 @@ export const useSchedule = defineStore('pult-schedule', {
 
         /** Раньше этого времени ставить нельзя. Секунды от начала дня `date`, вчера — с минусом. */
         earliest(date: string) {
-            const { today, position, running, dayLength, status, current } = useBroadcast()
+            const { today, position, running, dayLength, status, current, shift } = useBroadcast()
             if (!today || position === null) return Infinity
-            const loop = status?.running && current?.kind === 'filler' ? status.media.out - status.media.in : 0
+            let loop = 0
+
+            // Общую заставку сервер не прерывает до конца показа. Свою прерывает команда пульта, но не при сдвиге.
+            if (status?.running && current?.kind === 'filler') {
+                const length = status.media.out - status.media.in
+
+                if (!isFillerItem(status.media)) loop = length
+                else if (shift) loop = Math.max(0, length - status.elapsed)
+            }
 
             return (
                 earliestStart(this.clipsOf(today), position, running === true, loop) -
@@ -1488,40 +1486,7 @@ export const useSchedule = defineStore('pult-schedule', {
             useHistory().restore(history)
         },
 
-        // «Следующий» и «Предыдущий»
-
-        /** Ролики вчера, сегодня и завтра в секундах от начала сегодняшнего дня: кнопки действуют и у полуночи. */
-        clipsAround(today: string): Clip[] {
-            const { dayLength } = useBroadcast()
-            const [from, to] = [shiftDay(today, -1), shiftDay(today, 1)]
-
-            return this.joined
-                .filter(({ date }) => date >= from && date <= to)
-                .map((whole) => clipFrom(whole, today, dayLength))
-        },
-        /** Какой ролик кнопка поставит под LIVE, в секундах от начала сегодняшнего дня. `null` — такого нет. */
-        jumpClip(way: 'next' | 'back'): Clip | null {
-            const { today, plannedPosition } = useBroadcast()
-            if (!today || plannedPosition === null) return null
-            const clips = this.clipsAround(today)
-
-            return way === 'next'
-                ? nextClip(clips, plannedPosition, useBroadcast().dayLength)
-                : previousClip(clips, plannedPosition)
-        },
-        /** Почему кнопка не поставит ролик, хотя он есть. `undefined` — причины нет. */
-        jumpHint(way: 'next' | 'back'): string | undefined {
-            const { loadHint } = useLayers()
-            if (loadHint) return loadHint
-            // Бронь эфира держит своё время: ведущий выйдет к нему.
-            return way === 'next' && this.jumpClip(way)?.kind === 'live' ? TEXTS.nextIsLive : undefined
-        },
-        canJump(way: 'next' | 'back'): boolean {
-            const { today, running } = useBroadcast()
-            const allowed = running === true && !this.airHint && this.canWrite && !!this.days[today!]
-
-            return allowed && !!this.jumpClip(way) && !this.jumpHint(way)
-        },
+        // Оборванные ролики
 
         /** Каким браузер запомнил ролик до обрыва. */
         cutOf(clip: Clip, date: string): Whole | undefined {
@@ -1534,7 +1499,7 @@ export const useSchedule = defineStore('pult-schedule', {
 
             cuts.remember(this.channel!, begun.date, begun.clip, whole)
         },
-        /** Каким ролик был, пока его не оборвали кнопкой. Браузер не помнит — таким, какой он сейчас. */
+        /** Каким ролик был, пока его не оборвали другим роликом. Браузер не помнит — таким, какой он сейчас. */
         wholeOf(clip: Clip, date: string): Whole {
             const known = this.cutOf(clip, date)
             if (known) return known
@@ -1549,43 +1514,6 @@ export const useSchedule = defineStore('pult-schedule', {
                     start: layer.start - start,
                 })),
             }
-        },
-
-        /**
-         * Ставит ролик под LIVE: следующий сдвигает, прошлый повторяет копией. То, что шло, обрывается, остальные
-         * ролики на месте.
-         */
-        async jump(way: 'next' | 'back') {
-            const ui = usePultUi()
-            const date = useBroadcast().today
-            if (!date || !this.canJump(way) || !(await this.readyToSwitch(date))) return
-            const { today, plannedPosition } = useBroadcast()
-            const found = this.jumpClip(way)
-            // Пока записывались прежние правки, эфир ушёл дальше.
-            if (this.jumping || today !== date || !found || !this.canJump(way)) return
-            const clips = this.clipsAround(date)
-            const start = jumpStart(plannedPosition!)
-            const whole = way === 'back' ? this.wholeOf(found, date) : null
-            const placed = whole
-                ? replayOf(
-                      { ...found, in: whole.in, out: whole.out, duration: whole.out - whole.in },
-                      start,
-                      clips,
-                      this.limitsOf(date).length,
-                  )
-                : { ...found, start }
-            if (!placed) return ui.say('До следующего ролика слишком мало времени')
-
-            const next = placeOnAir(clips, placed, start)
-            const changes = this.withAir(this.cut(next, date, clips), 'jump')
-            const followed = this.followed(changes, { played: placed.id })
-            const newId = newLayerIds()
-            const layers = (whole?.layers ?? []).map((layer) => ({ ...layer, id: newId() }))
-            const copies = this.copiesFor(placed.id, layers, changes)
-            const remember = this.brokenBy(placed, next, this.coveredAt(start, placed.id), whole)
-            const own = session
-            const switched = await this.switchAir(changes, followed && [...followed, ...copies])
-            if (switched && own === session) remember()
         },
 
         /** Удаляет ролики после вопроса. `false` — не удалены, причину уже показали. */
@@ -1671,65 +1599,11 @@ export const useSchedule = defineStore('pult-schedule', {
             return true
         },
 
-        /** Место в дне, до которого всё уже вышло по часам. */
-        clockIn(date: string) {
-            const { today, plannedPosition, dayLength } = useBroadcast()
-
-            return date === today ? plannedPosition! : date < today! ? dayLength : 0
-        },
-        /**
-         * Отмена «Следующий» и «Предыдущий» делит ролики в эфире на куски. Запоминает, какими они были целиком. Звать,
-         * пока элементы ещё на местах. `steps` — все дни этой отмены.
-         */
-        rememberSplit({ date }: HistoryStep, steps: readonly HistoryStep[]) {
-            const { dayLength } = useBroadcast()
-            const now = this.clipsOf(date)
-            const target = clipsOn(joinDays(this.daysAfter(steps), dayLength), date, dayLength)
-            const known = (clip: Clip) => this.cutOf(clip, date)
-
-            for (const { piece, origin, past } of splitBySwitch(now, target, this.clockIn(date))) {
-                // Начало этого ролика уже вышло и стоит в дне куском, который оборвала кнопка.
-                const begun = now.find(({ source, start }) => source === origin.source && start === origin.start)
-                const whole = past
-                    ? this.wholeOf(origin, date)
-                    : (known(origin) ?? (begun && known(begun)) ?? { in: origin.in, out: origin.out, layers: [] })
-
-                this.rememberCut(piece, date, whole)
-            }
-        },
-        /**
-         * Возвращает будущее, каким оно было до «Следующий» или «Предыдущий». Показанное не меняется. `steps` — все дни
-         * этой отмены.
-         */
-        revertJump(step: HistoryStep, onAir: string[], steps: readonly HistoryStep[], linked: boolean) {
-            const day = this.days[step.date]!
-            const at = this.clockIn(step.date)
-            const others = steps.filter(({ date }) => date !== step.date)
-            const taken = new Set(others.flatMap(({ clips }) => clips.map(({ id }) => id)))
-            // Ролик вернётся в завтра под своим номером, а показанный кусок остаётся здесь под новым.
-            const clips = switchFuture(day.clips, step.clips, at).map((clip) =>
-                taken.has(clip.id) ? { ...clip, id: nextId() } : clip,
-            )
-            const covers = ({ start, end }: { start: number; end: number }) => start < at && end > at
-            const gap = gapsOf(clips, useBroadcast().dayLength).find(covers)
-            const running = gap && step.fillers.find(covers)
-            const past = day.fillers.filter(({ start }) => start < at && !(running && start === gap.start))
-            const future = step.fillers.filter(({ start }) => start >= at)
-
-            this.store(
-                day,
-                clips,
-                [...past, ...(running ? [{ ...running, start: gap.start, end: gap.end }] : []), ...future],
-                { touchesAir: onAir.length > 0, linked },
-            )
-            if (onAir.length) void this.followSchedule(step.date)
-        },
         /**
          * Возвращает день к списку из шага истории. `onAir` — ролики, которые при этом меняются в эфире, `linked` —
          * отмена меняет и другие дни.
          */
-        revert(step: HistoryStep, onAir: string[], steps: readonly HistoryStep[], linked: boolean) {
-            if (step.air?.action === 'jump') return this.revertJump(step, onAir, steps, linked)
+        revert(step: HistoryStep, onAir: string[], linked: boolean) {
             const day = this.days[step.date]!
             const reached = this.reached(step.date)
             // Идущую заставку отмена не меняет: для неё есть отдельная кнопка.
@@ -1750,19 +1624,12 @@ export const useSchedule = defineStore('pult-schedule', {
         changedOnAir(step: HistoryStep): string[] {
             const { today, position } = useBroadcast()
 
-            if (step.air?.action === 'jump' && step.date === today) {
-                const now = this.days[step.date]!.clips
-                const at = this.clockIn(step.date)
-
-                return airAt(now, at) === airAt(switchFuture(now, step.clips, at), at) ? [] : step.air.ids
-            }
             return step.date === today ? airOfStep(step, this.days[step.date]!.clips, position!) : []
         },
         /** Надо ли спросить перед отменой, которая меняет эфир. */
         asksBeforeRevert: (step: HistoryStep) => asksOnAir(step, Math.abs(useBroadcast().shift) > SHIFT_LIMIT),
-        canRevert({ date, clips, air }: HistoryStep, onAir: string[]) {
-            const { today, running } = useBroadcast()
-            if (air?.action === 'jump') return date === today
+        canRevert({ date, clips }: HistoryStep, onAir: string[]) {
+            const { running } = useBroadcast()
             const options = { position: this.reached(date), running: running === true, onAir }
 
             return canRevert(this.days[date]!.clips, clips, options)
@@ -1806,17 +1673,6 @@ export const useSchedule = defineStore('pult-schedule', {
             const wanted = media && createFiller(media, gap)
             if (own?.source === wanted?.source && own?.loop === wanted?.loop) return true
             const others = day.fillers.filter((filler) => filler !== own)
-            const shortest = shortestLoop(gap, others)
-
-            if (wanted && wanted.loop < shortest) {
-                const length = lengthText(gap.end - gap.start)
-
-                return refuse(
-                    Number.isFinite(shortest)
-                        ? `«${wanted.name}» слишком короткий: на ${length} нужен ролик от ${shortest} с`
-                        : 'В этом дне слишком много коротких заставок. Замените одну из них роликом длиннее.',
-                )
-            }
             const fillers = wanted ? [...others, wanted] : others
 
             if (now) this.store(day, day.clips, fillers, { touchesAir: true })
@@ -2078,21 +1934,11 @@ export const useSchedule = defineStore('pult-schedule', {
 
             day.clips = clips
             // «Начало в…» без ролика впереди ничего не значит.
-            const { kept, extra } = splitByRepeats(
-                followGaps(fillers, gaps).filter(
-                    ({ source, end }) => !cardTime(source) || clips.some((clip) => clip.start === end),
-                ),
+            day.fillers = followGaps(fillers, gaps).filter(
+                ({ source, end }) => !cardTime(source) || clips.some((clip) => clip.start === end),
             )
-
-            day.fillers = kept
             if (linked && day.link) {
                 day.link.edits[day.date] = joinEdits(day.link.edits[day.date] ?? NO_EDIT, editOf(was, day))
-            }
-            for (const { name, start } of extra) {
-                usePultUi().say(
-                    `«${name}» слишком короткий для такого промежутка. С ${this.timeText(start)} снова общая заставка.`,
-                    true,
-                )
             }
             day.dirty = true
             day.touchesAir ||= touchesAir
@@ -2130,6 +1976,9 @@ export const useSchedule = defineStore('pult-schedule', {
             let force = false
             /** У ролика в эфире другой конец: сервер узнает о нём только по команде. */
             let follow = false
+            /** Идущая своя заставка на сервере стала другой. */
+            let refill = false
+            let onServer: DayPlaylist['program'] = []
             const build = (current: DayPlaylist) => {
                 if (day.aged && date === broadcast.today) {
                     const merged = this.mergeWith(current, day, force)
@@ -2173,8 +2022,15 @@ export const useSchedule = defineStore('pult-schedule', {
                         return false
                     }
                     const theirs = await syncProgram(build, day, {
-                        read: () => api.getPlaylist(channel, date),
+                        read: async () => {
+                            const playlist = await api.getPlaylist(channel, date)
+
+                            onServer = playlist.program
+                            return playlist
+                        },
                         write: (program) => {
+                            refill ||=
+                                date === broadcast.today && airGapChanged(onServer, program, broadcast.plannedPosition!)
                             // Сюда уже записано, что отправляем: после сбоя свою версию надо узнать.
                             if (own === session) {
                                 this.keepDraft(day)
@@ -2210,7 +2066,11 @@ export const useSchedule = defineStore('pult-schedule', {
                 }
                 this.written(day)
                 if (wasDirty) this.savedAt = Date.now()
-                if (follow && broadcast.running) void broadcast.reset()
+                // При сдвиге возврат к расписанию перескочил бы ролик.
+                if (broadcast.running && (follow || (refill && !broadcast.shift))) void broadcast.reset()
+                else if (broadcast.running && refill) {
+                    usePultUi().say('Расписание изменено, но эфир доиграет начатое', true)
+                }
                 return true
             } catch (error) {
                 if (own !== session) return false

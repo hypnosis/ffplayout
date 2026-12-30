@@ -8,6 +8,8 @@ export interface ProgramItem {
     duration: number
     title?: string | null
     ad?: boolean
+    /** Своя заставка или бронь прямого эфира. Название — только подпись. */
+    role?: 'filler' | 'live'
     [field: string]: unknown
 }
 
@@ -37,7 +39,7 @@ export interface GapFiller {
     end: number
     source: string
     name: string
-    /** Длина одного повтора в секундах. */
+    /** Длина файла в секундах, у картинки 0. */
     loop: number
     /** Исходный элемент сервера, из него при записи берутся остальные поля. */
     raw: Partial<ProgramItem>
@@ -91,7 +93,8 @@ export interface OnAirStatus {
     /** Сколько секунд отыграл слот. После полуночи бывает отрицательным. */
     elapsed: number
     shift: number
-    media: ProgramItem
+    /** `is_placeholder` — вместо записи расписания сервер играет заставку. */
+    media: ProgramItem & { is_placeholder?: boolean }
     volume?: number
     audio?: AudioLevel
 }

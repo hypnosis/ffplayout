@@ -10,7 +10,7 @@ import { createServerClock } from '../clock'
 import { fillerOnAir, isFrom } from '../filler'
 import { shiftDay } from '../format'
 import { createQueue } from '../queue'
-import { DAY_SECONDS, displayName, type AirDays, onAirNow, relativeSource } from '../schedule'
+import { DAY_SECONDS, displayName, type AirDays, onAirNow, relativeSource, rowStart } from '../schedule'
 import type { AudioLevel, BroadcastStatus, OnAir, SystemStats } from '../types'
 import { useSchedule } from './schedule'
 import { usePultUi } from './ui'
@@ -156,12 +156,15 @@ export const useBroadcast = defineStore('pult-broadcast', {
         current(): OnAir | null {
             if (!this.status?.running || !this.place) return null
             const { date, position } = this.place
+            const { days, clipsOf, fillersOf } = useSchedule()
+            const { index, playlist_date } = this.status
+            const day = playlist_date === date ? days[date] : undefined
 
             return onAirNow(this.status, {
-                clips: useSchedule().clipsOf(date),
-                fillers: useSchedule().fillersOf(date),
+                clips: clipsOf(date),
+                fillers: fillersOf(date),
                 position,
-                filler: this.airFiller || this.fillerSource,
+                row: day ? rowStart(day.clips, day.fillers, index) : null,
                 root: this.storageRoot,
                 length: this.dayLength,
                 days: this.airDays,
@@ -249,11 +252,6 @@ export const useBroadcast = defineStore('pult-broadcast', {
             const trace = traceAir(this.airTrace, status, {
                 time: serverTime,
                 watched: this.now - tracedAt < SILENCE_MS,
-                fillerOf: (source) => {
-                    const path = relativeSource(source, this.storageRoot)
-
-                    return this.fillersInUse.find((filler) => isFrom(path, filler)) ?? path
-                },
             })
 
             tracedAt = this.now
@@ -278,11 +276,9 @@ export const useBroadcast = defineStore('pult-broadcast', {
 
         /** Сверяет заставку в эфире с настройками: их могли сменить, а эфир перезапустить в другом окне. */
         async noticeFiller(status: BroadcastStatus) {
-            const { days } = useSchedule()
             const { playoutConfigChannel } = useConfig()
-            if (checkingFiller || !this.place || playoutConfigChannel !== this.channel) return
-            const day = days[this.place.date]
-            const source = day ? fillerOnAir(status, day.clips, this.place.position, this.storageRoot) : ''
+            if (checkingFiller || playoutConfigChannel !== this.channel) return
+            const source = fillerOnAir(status, this.storageRoot)
 
             if (!source) return
             if (isFrom(source, this.fillerSource)) return this.setAirFiller('')
@@ -365,17 +361,12 @@ export const useBroadcast = defineStore('pult-broadcast', {
             const path = this.fillerSource
 
             if (!path) return false
-            try {
-                await api.getPreviewUrl(channel, path)
-                return true
-            } catch (error) {
-                if (!api.isStatus(error, 404)) throw error
-            }
-            // Заставкой может быть и папка с роликами.
             const folder = path.split('/').slice(0, -1).join('/')
             const { folders } = await api.browse(channel, folder)
 
-            return folders.some((item) => item.path === path) && (await api.browse(channel, path)).files.length > 0
+            // Заставкой может быть и папка с роликами.
+            if (folders.some((item) => item.path === path)) return (await api.browse(channel, path)).files.length > 0
+            return (await api.listFileNames(channel, folder)).includes(path.split('/').pop()!)
         },
 
         /** Команда эфиру. Ждёт, пока поток состояния её подтвердит, иначе кнопка успела бы показать старое. */
@@ -424,12 +415,13 @@ export const useBroadcast = defineStore('pult-broadcast', {
             return resets(async () => {
                 if (own !== session) return false
                 // Пока ждали, эфир остановили: новый запуск сам возьмёт свежее расписание.
-                return this.running === false || this.sendReset()
+                return this.running === false || this.sendControl('reset')
             })
         },
-        sendReset() {
+        /** «Следующий», «Предыдущий» и возврат к расписанию. Расписание они не меняют, только сдвиг эфира. */
+        sendControl(control: 'reset' | 'next' | 'back') {
             return this.run('reset', 'Не удалось переключить', async (channel) => {
-                const { reason } = await api.navigate(channel, 'reset')
+                const { reason } = await api.navigate(channel, control)
 
                 if (reason === 'live_ingest_active') throw new Error('идёт прямой эфир')
                 if (reason) throw new Error('подходящего ролика нет')

@@ -190,12 +190,19 @@ pub fn get_media_map(media: Media) -> Value {
         "duration": media.duration,
         "ad": media.ad,
         "source": media.source,
+        "is_placeholder": media.is_placeholder,
     });
 
     if let Some(title) = media.title {
         obj.as_object_mut()
             .unwrap()
             .insert("title".to_string(), Value::String(title));
+    }
+
+    if let Some(role) = media.role.filter(|role| !role.is_empty()) {
+        obj.as_object_mut()
+            .unwrap()
+            .insert("role".to_string(), Value::String(role));
     }
 
     obj
@@ -352,6 +359,10 @@ pub struct Media {
     pub index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// What the control panel put this item in for, "filler" or "live". Only
+    /// stored and reported, playout does not depend on it.
+    #[serde(default, skip_serializing_if = "is_blank")]
+    pub role: Option<String>,
     #[serde(rename = "in")]
     pub seek: f64,
     pub out: f64,
@@ -457,6 +468,7 @@ impl Media {
             begin: None,
             index: Some(index),
             title: None,
+            role: None,
             seek: 0.0,
             out: duration,
             duration,
@@ -571,6 +583,7 @@ impl Default for Media {
             begin: None,
             index: Some(0),
             title: None,
+            role: None,
             seek: 0.0,
             out: 0.0,
             duration: 0.0,
@@ -598,6 +611,7 @@ impl Default for Media {
 impl PartialEq for Media {
     fn eq(&self, other: &Self) -> bool {
         self.title == other.title
+            && self.role == other.role
             && self.seek == other.seek
             && self.out == other.out
             && self.duration == other.duration
@@ -610,6 +624,10 @@ impl PartialEq for Media {
 }
 
 impl Eq for Media {}
+
+fn is_blank(value: &Option<String>) -> bool {
+    value.as_deref().is_none_or(str::is_empty)
+}
 
 fn null_string<'de, D>(d: D) -> Result<String, D::Error>
 where
@@ -1097,6 +1115,25 @@ mod tests {
         get_date, get_delta, is_remote, normalize_live_source_timing, probe_media,
         publish_new_playlist,
     };
+
+    #[test]
+    fn role_is_kept_and_an_empty_one_is_not_written() {
+        use super::{Media, Value, get_media_map};
+
+        for (role, expected) in [("filler", Some("filler")), ("", None)] {
+            let media: Media = serde_json::from_value(serde_json::json!(
+                {"in": 0, "out": 1, "duration": 1, "source": "", "role": role}
+            ))
+            .unwrap();
+            let saved = serde_json::to_value(&media).unwrap();
+
+            assert_eq!(saved.get("role").and_then(Value::as_str), expected);
+            assert_eq!(
+                get_media_map(media).get("role").and_then(Value::as_str),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn exclusive_playlist_publish_keeps_an_existing_target() {

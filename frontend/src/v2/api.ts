@@ -120,7 +120,7 @@ export interface NavigationResult {
     shifted_seconds?: number
 }
 
-export function navigate(channel: number, control: 'reset') {
+export function navigate(channel: number, control: 'reset' | 'next' | 'back') {
     return send<NavigationResult>('POST', `/api/control/${channel}/playout`, { control })
 }
 
@@ -219,12 +219,17 @@ export async function browse(channel: number, folder: string): Promise<FolderCon
     }
 }
 
-/** Имена всех файлов папки, в том числе картинок: в `browse` попадают только ролики. */
-export async function listFileNames(channel: number, folder: string): Promise<string[]> {
+/** Все файлы папки с размерами, в том числе картинки: в `browse` попадают только ролики. */
+export async function listEntries(channel: number, folder: string): Promise<{ name: string; size: number }[]> {
     const body = { source: filePath(channel, folder), initial: false }
-    const { files } = await send<{ files: { name: string }[] }>('POST', `/api/file/${channel}/browse-selection`, body)
+    const url = `/api/file/${channel}/browse-selection`
+    const { files } = await send<{ files: { name: string; size: number }[] }>('POST', url, body)
 
-    return files.map(({ name }) => name)
+    return files
+}
+
+export async function listFileNames(channel: number, folder: string): Promise<string[]> {
+    return (await listEntries(channel, folder)).map(({ name }) => name)
 }
 
 export async function createFolder(channel: number, path: string) {
@@ -306,39 +311,33 @@ export function uploadFile(channel: number, folder: string, file: File): Upload 
     const key = batchKey(url, file)
     let batchId: string | undefined
     let over = false
-    let reject!: (reason: UploadCancelled) => void
-    // Между повторами проходит до 30 секунд, отмена столько ждать не должна.
-    const cancellation = new Promise<never>((_, fail) => (reject = fail))
+    const abort = new AbortController()
     const send = () => {
         batchId = findBatch(key) ?? randomId()
-        return start(file, {
-            url,
-            method: 'PUT',
-            batchId,
-            // Заголовки читаются перед каждым куском. Другого места остановить общую загрузку нет.
-            get headers() {
-                if (over) throw new UploadCancelled('Загрузка отменена')
-                return undefined
-            },
-        })
+        return start(file, { url, method: 'PUT', batchId, signal: abort.signal })
     }
     const upload = async () => {
         // Прежнюю загрузку с этим именем отменили: пока сервер её не удалил, имя занято.
         await whenDiscarded(target)
-        if (over) return
+        abort.signal.throwIfAborted()
         try {
             await send()
         } catch (error) {
             // Отмена дошла до сервера, а его ответ — нет. Этот номер он больше не примет.
-            if (over || !isStatus(error, 409) || errorText(error) !== UPLOAD_CANCELLED) throw error
+            if (abort.signal.aborted || !isStatus(error, 409) || errorText(error) !== UPLOAD_CANCELLED) throw error
             forgetBatch(key)
             await send()
         }
     }
-    const done = Promise.race([upload(), cancellation]).then(() => void (over = true))
+    const done = upload().then(
+        () => void (over = true),
+        (error) => {
+            throw abort.signal.aborted ? new UploadCancelled('Загрузка отменена') : error
+        },
+    )
     const stop = () => {
         over = true
-        reject(new UploadCancelled('Загрузка отменена'))
+        abort.abort()
     }
     const cancel = async () => {
         if (over) return
@@ -363,6 +362,11 @@ export function uploadFile(channel: number, folder: string, file: File): Upload 
 }
 
 // Подключения и настройки канала
+
+/** Подключиться сейчас. 409 — повторять уже нечего. */
+export function retryOutput(channel: number, id: number) {
+    return request<boolean>(`/api/playout/outputs/${channel}/${id}/retry`, { method: 'POST' })
+}
 
 export function getOutputs(channel: number) {
     return request<OutputRow[]>(`/api/playout/outputs/${channel}`)

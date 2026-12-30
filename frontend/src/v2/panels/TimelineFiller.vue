@@ -37,14 +37,8 @@ const nextTime = computed(() => {
 const isCard = computed(() => cardTime(props.gap.source) !== '')
 const other = computed(() => (props.gap.own && !isCard.value ? props.gap.name : 'Другая…'))
 
-async function set(media: ClipSource | null) {
-    const { start } = props.gap
-    const { date } = props
-    const onAir = now.value
-    if (!schedule.setFiller(start, media, { date, now: onAir }) || !onAir) return
-    if (!(await schedule.flush())) return
-    // При сдвиге возврат к расписанию перескочил бы ролик. Тогда правку покажет следующий повтор заставки.
-    if (broadcast.shift === 0 && broadcast.current?.kind === 'filler') await broadcast.reset()
+function set(media: ClipSource | null) {
+    schedule.setFiller(props.gap.start, media, { date: props.date, now: now.value })
 }
 
 async function setCard() {
@@ -56,7 +50,7 @@ async function setCard() {
         const card = await cards.prepare(time)
 
         // Если ролик успели сдвинуть, время на картинке поправит сверка.
-        if (broadcast.channel === channel && schedule.canEdit) await set(card)
+        if (broadcast.channel === channel && schedule.canEdit) set(card)
     } catch (error) {
         ui.fail(`Картинка «${cardName(time)}» не загружена, заставка прежняя`, error)
     } finally {

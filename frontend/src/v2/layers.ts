@@ -163,13 +163,21 @@ const isLook = (value: unknown): value is LayerLook =>
 /** Слой поставил пульт. Остальные он не показывает и не меняет. */
 export const isOwn = ({ settings }: LayerRecord) => isLook(settings.pult)
 
-/** Слой из ответа сервера. `null` — чужой или ещё без времени показа. `dayStart` — начало эфирного дня в секундах. */
+function secondsOf(time: string): number {
+    const [hours = 0, minutes = 0, seconds = 0] = time.split(':').map(Number)
+
+    return hours * 3600 + minutes * 60 + Math.floor(seconds)
+}
+
+/** Первый показ слоя из ответа сервера. `null` — чужой или ещё без времени показа. `dayStart` — начало эфирного дня в секундах. */
 export function toLayer(record: LayerRecord, dayStart: number): Layer | null {
     const { layer: id, name, settings, appointments = [] } = record
-    const { enabled, date, start_time, duration_seconds: duration } = appointments[0] ?? {}
-    if (!isOwn(record) || !date || !start_time || !duration) return null
-    const [hours = 0, minutes = 0, seconds = 0] = start_time.split(':').map(Number)
-    const clock = hours * 3600 + minutes * 60 + Math.floor(seconds)
+    const { enabled, date, start_time, end_time, duration_seconds } = appointments[0] ?? {}
+    if (!isOwn(record) || !date || !start_time) return null
+    const clock = secondsOf(start_time)
+    // Старый интерфейс задаёт конец вместо длины; конец раньше начала — уже следующий день.
+    const duration = duration_seconds ?? (end_time ? (secondsOf(end_time) - clock + DAY) % DAY : 0)
+    if (!duration) return null
 
     return {
         id,

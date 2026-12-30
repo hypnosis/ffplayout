@@ -2,7 +2,7 @@ import {
     cardName,
     cardTime,
     FILLER_NAME,
-    fillerItems,
+    fillerItem,
     followGaps,
     type Gap,
     isFillerItem,
@@ -11,7 +11,7 @@ import {
 import type { Clip, ClipSource, GapFiller, OnAir, OnAirStatus, ProgramItem, Segment } from './types.ts'
 
 export const DAY_SECONDS = 86400
-/** По этому названию у элемента без файла пульт узнаёт в плейлисте бронь времени под прямой эфир. */
+/** Подпись брони прямого эфира. Записи без `role` узнаём по ней. */
 export const LIVE_TITLE = 'Прямой эфир'
 
 /** Короче миллисекунды — погрешность дробных чисел, а не промежуток. */
@@ -81,7 +81,7 @@ export function programToClips(program: readonly ProgramItem[], root = ''): Clip
     for (const item of program) {
         const duration = Math.max(0, item.out - item.in)
 
-        const reserved = !item.source && item.title === LIVE_TITLE
+        const reserved = !item.source && (item.role ? item.role === 'live' : item.title === LIVE_TITLE)
 
         if ((item.source || reserved) && !isFillerItem(item)) {
             const source = relativeSource(item.source, root)
@@ -156,16 +156,16 @@ export function clipsToProgram(clips: readonly Clip[], fillers: readonly GapFill
         if (gap > EPSILON) {
             const filler = fillers.find((item) => Math.abs(item.end - clip.start) <= EPSILON)
 
-            if (filler) program.push(...fillerItems({ ...filler, start: cursor }))
+            if (filler) program.push(fillerItem({ ...filler, start: cursor }))
             else program.push({ source: '', in: 0, out: gap, duration: gap })
             cursor += gap
         }
-        program.push({ ...clip.raw, in: clip.in, out: clip.out })
+        program.push({ ...clip.raw, in: clip.in, out: clip.out, ...(isReservation(clip) && { role: 'live' }) })
         cursor += clip.out - clip.in
     }
     const tail = fillers.find((item) => item.end - cursor > EPSILON)
 
-    if (tail) program.push(...fillerItems({ ...tail, start: cursor }))
+    if (tail) program.push(fillerItem({ ...tail, start: cursor }))
     return program
 }
 
@@ -173,7 +173,7 @@ export function createClip(media: ClipSource, start: number): Clip {
     const { source, name, duration, kind } = media
     const raw: ProgramItem = { source, in: 0, out: duration, duration }
 
-    if (kind === 'live' && !source) raw.title = LIVE_TITLE
+    if (kind === 'live' && !source) Object.assign(raw, { title: LIVE_TITLE, role: 'live' })
 
     return {
         id: nextId(),
@@ -486,7 +486,7 @@ export interface HistoryStep {
     clips: Clip[]
     fillers: GapFiller[]
     /** Шаг изменил то, что в эфире: как и у каких роликов. Пока это в эфире, шаг можно вернуть. `redo` — это возврат. */
-    air?: { action: 'remove' | 'trim' | 'play' | 'jump'; ids: string[]; redo?: boolean }
+    air?: { action: 'remove' | 'trim' | 'play'; ids: string[]; redo?: boolean }
 }
 
 /** Шаг, который вернёт день из того, к чему ведёт `step`, обратно к `now`. */
@@ -515,7 +515,7 @@ export function airOfStep({ clips, air }: HistoryStep, now: readonly Clip[], pos
 /** Надо ли спросить перед шагом, который меняет эфир. `shifted` — эфир идёт со сдвигом и прыгнет на другое место. */
 export function asksOnAir({ air }: HistoryStep, shifted: boolean) {
     if (air?.action === 'remove') return air.redo === true
-    return air?.action === 'play' || air?.action === 'jump' || shifted
+    return air?.action === 'play' || shifted
 }
 
 export interface RevertOptions {
@@ -590,13 +590,17 @@ export function forgetInHistory<T extends HistoryStep>(
     return result
 }
 
-function isFiller(source: string, filler: string, root: string) {
-    return filler !== '' && isInside(source, relativeSource(filler, root))
-}
-
 /** Отрезки завтрашнего дня. `null` — он ещё не загружен. */
 export interface AirDays {
     next?: readonly Segment[] | null
+}
+
+/** Где начинается запись дня с номером `index`, как их считает сервер. `null` — такой записи в дне нет. */
+export function rowStart(clips: readonly Clip[], fillers: readonly GapFiller[], index: number): number | null {
+    const program = clipsToProgram(clips, fillers)
+    if (!program[index]) return null
+
+    return roundMs(program.slice(0, index).reduce((sum, item) => sum + item.out - item.in, 0))
 }
 
 /** Заставка с другим файлом — это уже смена в эфире. */
@@ -634,8 +638,9 @@ export interface OnAirContext {
     fillers?: readonly GapFiller[]
     /** Секунды от начала дня с учётом сдвига расписания. */
     position: number
-    filler: string
     root: string
+    /** Где в дне запись, которую называет сервер, — по её номеру. `null` — номер не из этого дня. */
+    row?: number | null
     length?: number
     days?: AirDays
     /** С какого места в эфире то, что идёт сейчас, вчера — с минусом. `null` — смену не видели. */
@@ -647,10 +652,14 @@ export interface OnAirContext {
  * после её повтора. Из расписания берутся начало и длина слота, которых в статусе нет.
  */
 export function onAirNow(status: OnAirStatus, context: OnAirContext): OnAir {
-    const { clips, fillers, position, filler, root, length = DAY_SECONDS, days = {}, since } = context
+    const { clips, fillers, position, root, row = null, length = DAY_SECONDS, days = {}, since } = context
     const list = segments(clips, length, fillers)
-    const slot = list[segmentIndexAt(list, position)]
+    const at = (place: number) => list[segmentIndexAt(list, place)]
+    const slot = at(position)
     const source = relativeSource(status.media.source, root)
+    const own = isFillerItem(status.media)
+    /** Сервер играет заставку: свою или вместо записи, которую играть нечем. */
+    const fillerOnAir = !source || own || status.media.is_placeholder === true
 
     if (status.ingest) {
         const name = status.ingest_listener_name || LIVE_TITLE
@@ -665,7 +674,7 @@ export function onAirNow(status: OnAirStatus, context: OnAirContext): OnAir {
             start,
             duration: until === null ? 0 : until - start,
             elapsed: position - start,
-            remaining: until === null ? null : until - position,
+            remaining: until === null ? null : Math.max(0, until - position),
         }
     }
 
@@ -673,8 +682,8 @@ export function onAirNow(status: OnAirStatus, context: OnAirContext): OnAir {
      * Заставка могла начаться посреди своего места в расписании: ролик убрали из эфира. Поэтому её начало — то, что видел
      * пульт, а не расписание. Не видел — начало берётся из расписания, а у заставки со вчера его нет.
      */
-    const fillerTiming = () => {
-        const planned = timing(position)
+    const fillerTiming = (place = position) => {
+        const planned = timing(place)
         if (since === null)
             return planned.start > 0 ? planned : { ...planned, start: position, duration: 0, elapsed: 0 }
         const start = planned.start > 0 ? Math.max(planned.start, since) : since
@@ -688,18 +697,25 @@ export function onAirNow(status: OnAirStatus, context: OnAirContext): OnAir {
         }
     }
 
-    // Тот же файл может стоять и роликом, и заставкой перед ним.
-    if (slot?.source && slot.source === source && (slot.kind === 'filler') === isFillerItem(status.media)) {
-        const name = slot.kind === 'filler' ? fillerTitle(slot) : slot.name
+    /**
+     * Запись по номеру от сервера, а не по часам: на стыке они расходятся. Сразу после правки дня номер бывает старым,
+     * поэтому запись должна совпасть с тем, что сервер играет.
+     */
+    const isPlaying = (item?: Segment) =>
+        !!item?.source && item.source === source && (item.kind === 'filler') === fillerOnAir
+    const numbered = row === null ? undefined : at(row)
+    const found = isPlaying(numbered) ? numbered : isPlaying(slot) ? slot : undefined
 
-        return { ...slot, name, ...(slot.kind === 'filler' ? fillerTiming() : timing(position)) }
+    if (found) {
+        const name = found.kind === 'filler' ? fillerTitle(found) : found.name
+        const place = Math.min(Math.max(position, found.start), end(found) - EPSILON)
+
+        return { ...found, name, ...(found.kind === 'filler' ? fillerTiming(place) : timing(place)) }
     }
 
     const elapsed = Math.max(0, status.elapsed < -1 ? status.elapsed + DAY_SECONDS : status.elapsed)
     const duration = Math.max(0, status.media.out - status.media.in)
 
-    const own = isFillerItem(status.media)
-    const fillerOnAir = !source || own || isFiller(source, filler, root)
     const fillerName = own ? fillerTitle({ own, name: fillerFileName(source) }) : FILLER_NAME
 
     // Бронь прямого эфира, к которой никто не подключился, — тоже заставка.

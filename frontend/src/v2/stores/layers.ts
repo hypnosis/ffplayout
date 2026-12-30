@@ -40,9 +40,9 @@ import {
 } from '../layers'
 import {
     airProblem,
+    alongWith,
     awaitsFile,
     changesOf,
-    clearCommand,
     contentOf,
     diffLayers,
     drawCommand,
@@ -54,13 +54,17 @@ import {
     type LayerChange,
     type LayersStep,
     type LayerTask,
+    joinCommand,
+    leaverOf,
     mergeServer,
     newestChanges,
     newLayerId,
     newLayerIds,
     pendingTasks,
     readLayers,
+    recordOf,
     refusalText,
+    removeCommand,
     renameCommand,
     renamePicture,
     retryStale,
@@ -73,7 +77,6 @@ import {
     type SeenLayer,
     settleForeign,
     stampChanges,
-    switchLayers,
     takeChanges,
     taskFor,
 } from '../layerSync'
@@ -175,7 +178,12 @@ function writeTracks(channel: number, tracks: { kept: Track[]; mainName: string 
 }
 
 /** Снова включает показ заглушек `ids` на канале, с которого ушли: и в его черновике, и на сервере. */
-async function showAgain(channel: number, ids: readonly number[], dayStart: number) {
+async function showAgain(
+    channel: number,
+    ids: readonly number[],
+    dayStart: number,
+    known: Readonly<Record<number, SeenLayer>>,
+) {
     const draft = drafts.list(channel).find(({ owner }) => owner === windowId)?.draft
 
     if (draft) {
@@ -186,13 +194,14 @@ async function showAgain(channel: number, ids: readonly number[], dayStart: numb
     }
     const run = async () => {
         const status = await api.getLayers(channel)
-        const hidden = Object.values(readLayers(status.layers, dayStart)).filter(
-            ({ layer }) => layer.missing && ids.includes(layer.id),
-        )
+        const server = readLayers(status.layers, dayStart, known)
+        const hidden = Object.values(server).filter(({ layer }) => layer.missing && ids.includes(layer.id))
         let { revision } = status
 
         for (const seen of hidden) {
-            const { command } = scheduleCommand(present(seen.layer), seen, dayStart)
+            const { command, after } = scheduleCommand(present(seen.layer), seen, dayStart, server)
+
+            server[seen.layer.id] = after
 
             revision = (await api.layerCommand(channel, revision, command)).revision
             await pause()
@@ -276,21 +285,19 @@ export const useLayers = defineStore('pult-layers', {
             if (this.loaded || this.blockHint) return undefined
             return this.loadError ? TEXTS.layersMissing : TEXTS.layersLoading
         },
-        /** Время по часам канала на оси `layerTime`: по нему сервер показывает слои. `null` — неизвестно. */
+        /** Время эфира на оси `layerTime`: при сдвиге расписания сервер показывает элементы пульта по нему. */
         now: (): number | null => {
-            const { today, plannedPosition } = useBroadcast()
+            const { today, position } = useBroadcast()
 
-            return today === null || plannedPosition === null
-                ? null
-                : layerTime({ date: today, seconds: plannedPosition })
+            return today === null || position === null ? null : layerTime({ date: today, seconds: position })
         },
         /** Где можно ставить слои: от LIVE до конца ленты. */
         limits(): TimeLimits | null {
-            const { today, position, dayLength } = useBroadcast()
-            if (this.now === null || today === null || position === null) return null
+            const { today, dayLength } = useBroadcast()
+            if (this.now === null || today === null) return null
 
             return {
-                from: Math.max(this.now, layerTime({ date: today, seconds: position })),
+                from: this.now,
                 to: layerTime({ date: useSchedule().lastDate, seconds: dayLength }),
             }
         },
@@ -404,25 +411,31 @@ export const useLayers = defineStore('pult-layers', {
 
         /** Накладывает ответ сервера на слои пульта. */
         accept({ revision, canvas, layers: records }: LayersStatus) {
-            const { changed, ...next } = mergeServer(this, readLayers(records, useBroadcast().dayStart))
+            const { changed, ...next } = mergeServer(this, this.read(records))
 
             Object.assign(this, next)
             this.revision = revision
             this.canvas = canvas
             this.loaded = true
             if (!this.pending.length) this.offline = false
+            const failed = new Map(records.map(({ layer, error }) => [layer, error]))
             this.errors = Object.fromEntries(
-                records.flatMap(({ layer: id, error }) => {
-                    const own = this.base[id]
-                    const text = own && !own.layer.missing && error ? airProblem(error) : ''
+                Object.values(this.base).flatMap((seen) => {
+                    const error = failed.get(recordOf(seen))
+                    const text = !seen.layer.missing && error ? airProblem(error) : ''
 
-                    return text ? [[id, text]] : []
+                    return text ? [[seen.layer.id, text]] : []
                 }),
             )
             for (const { layer, settings } of Object.values(this.base)) {
                 if (!layer.missing) this.remember(layer.look, settings.source)
             }
             this.forget(changed)
+        },
+
+        /** Элементы из ответа сервера с теми номерами, под которыми пульт их уже знает. */
+        read(records: LayersStatus['layers']) {
+            return readLayers(records, useBroadcast().dayStart, this.base, this.sent)
         },
 
         /** Слои изменились не здесь: шаги отмены описывают прежние. Открытая карточка остаётся со своими правками. */
@@ -558,25 +571,34 @@ export const useLayers = defineStore('pult-layers', {
             const channel = this.channel!
             const want = this.layers.find((layer) => layer.id === id)!
             const seen = this.base[id]
+            const { dayStart } = useBroadcast()
+            // Команда может касаться не этого элемента: соседу по слою сервера сначала надо с него уйти.
             const build = async () => {
-                if (task === 'clear') return clearCommand(id)
+                if (task === 'clear') return { target: id, ...removeCommand(id, this.base, dayStart) }
                 try {
                     if (task === 'draw') {
+                        const leaver = leaverOf(want, this, this.now ?? -Infinity)
+                        if (leaver !== null) return { target: leaver, ...removeCommand(leaver, this.base, dayStart) }
                         const { storageRoot } = useBroadcast()
                         const past = seen && isOver(want, this.now ?? -Infinity)
                         const same = past && samePicture(want, seen, storageRoot)
-                        if (same)
-                            return drawCommand(want, seen, { ...same, source: sourceOf(same.source, storageRoot) })
-                        return drawCommand(
-                            want,
-                            seen,
-                            want.missing ? blankPicture(want.look) : await this.picture(want.look),
-                        )
+                        if (same) {
+                            const picture = { ...same, source: sourceOf(same.source, storageRoot) }
+
+                            return { target: id, ...drawCommand(want, seen, picture) }
+                        }
+                        const picture = want.missing ? blankPicture(want.look) : await this.picture(want.look)
+                        const joined = seen ? null : joinCommand(want, picture, this.base, dayStart)
+                        if (joined) return { target: id, ...joined }
+                        // Свой номер занят слоем, с которого элемент ушёл: там остались другие.
+                        const taken = !seen && Object.values(this.base).some((item) => recordOf(item) === id)
+
+                        return { target: id, ...drawCommand(want, seen, picture, taken ? newLayerId() : id) }
                     }
-                    if (task === 'rename') return renameCommand(want, seen!)
+                    if (task === 'rename') return { target: id, ...renameCommand(want, seen!) }
                     // Показ включаем, только когда картинка на месте.
                     if (seen!.layer.missing && !want.missing) await this.picture(want.look)
-                    return scheduleCommand(want, seen!, useBroadcast().dayStart)
+                    return { target: id, ...scheduleCommand(want, seen!, dayStart, this.base) }
                 } catch (error) {
                     if (error instanceof PictureGone) return null
                     throw error
@@ -590,19 +612,20 @@ export const useLayers = defineStore('pult-layers', {
                 this.keepDraft()
                 return
             }
-            const { command, after } = built
+            const { target, command, after } = built
 
             // После сбоя свою команду надо узнать, поэтому сперва запоминаем, что отправляем.
-            this.sent[id] = after
+            this.sent[target] = after
             this.keepDraft()
             commands++
             const { revision } = await api.layerCommand(channel, this.revision!, command)
             if (own !== session) return
             this.revision = revision
-            delete this.sent[id]
-            delete this.errors[id]
-            if (after) this.base[id] = after
-            else delete this.base[id]
+            delete this.sent[target]
+            delete this.errors[target]
+            Object.assign(this.base, alongWith(command, this.base, target))
+            if (after) this.base[target] = after
+            else delete this.base[target]
             this.keepDraft()
         },
 
@@ -682,7 +705,7 @@ export const useLayers = defineStore('pult-layers', {
             const own = session
             const stopped = () => own !== session || this.saving
             const skip = this.waiting()
-            const expired = expiredLayers(records, { now, clock: Date.now(), dayStart, skip })
+            const expired = expiredLayers(records, { now, clock: Date.now(), dayStart, skip, known: this.base })
             const run = async () => {
                 for (const id of expired) {
                     if (stopped() || this.revision === null) return
@@ -713,7 +736,8 @@ export const useLayers = defineStore('pult-layers', {
             const own = session
 
             commands++
-            const { revision } = await api.layerCommand(this.channel!, this.revision!, clearCommand(id).command)
+            const { command } = removeCommand(id, this.base, useBroadcast().dayStart)
+            const { revision } = await api.layerCommand(this.channel!, this.revision!, command)
             if (own !== session) return
             this.revision = revision
             this.layers = this.layers.filter((layer) => layer.id !== id)
@@ -870,7 +894,6 @@ export const useLayers = defineStore('pult-layers', {
         reverted(changes: LayersStep['layers'], mode: RevertMode) {
             const now = this.now ?? -Infinity
 
-            if (mode === 'jump') return switchLayers(this.layers, changes, now, newLayerIds())
             return revertLayers(this.layers, changes, now, { onAir: mode === 'air' })
         },
         /** Почему шаг нельзя отменить: слой уже вышел, его место занято или в эфире тесно. Пусто — можно. */
@@ -1262,7 +1285,7 @@ export const useLayers = defineStore('pult-layers', {
 
             if (own === session && before === commands && !this.saving) this.accept(status)
             const { card } = this
-            const uses = Object.values(readLayers(status.layers, useBroadcast().dayStart))
+            const uses = Object.values(this.read(status.layers))
                 .filter(({ layer, settings }) => !isOver(layer, now) && this.usesFile(layer, settings.source, path))
                 .map(({ layer }) => layer)
 
@@ -1282,6 +1305,7 @@ export const useLayers = defineStore('pult-layers', {
             const own = session
             const channel = this.channel!
             const { dayStart } = useBroadcast()
+            const known = { ...this.base }
             const now = this.now ?? -Infinity
             const ids = this.layers
                 .filter(
@@ -1307,7 +1331,7 @@ export const useLayers = defineStore('pult-layers', {
             // На другом канале у элементов бывают те же номера, поэтому там возвращаем показ мимо хранилища.
             const restore = async () => {
                 if (own === session) return mark(false)
-                await showAgain(channel, ids, dayStart).catch((error) =>
+                await showAgain(channel, ids, dayStart, known).catch((error) =>
                     usePultUi().fail('Элементы не сохранены', error),
                 )
             }

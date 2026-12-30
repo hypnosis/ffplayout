@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef } from 'vue'
 
-import { cardName, MIN_FILLER_SECONDS } from '../gapFiller'
+import { cardName } from '../gapFiller'
 import { type FileFilter, IMAGE_TYPES, isPicture, listFiles } from '../media'
 import { useBroadcast } from '../stores/broadcast'
 import { type MediaSelection, toClipSource, useMedia } from '../stores/media'
@@ -40,7 +40,7 @@ const picker = useTemplateRef('picker')
 const { name: uploadName, progress, problem, uploading, upload, cancel } = useImageUpload()
 let closed = false
 
-const suits: FileFilter = (file) => isPicture(file) || file.duration >= MIN_FILLER_SECONDS
+const suits: FileFilter = (file) => isPicture(file) || file.duration > 0
 
 const selection = computed<MediaSelection | null>({
     get: (): MediaSelection => ({ type: 'file', path: chosen.value }),

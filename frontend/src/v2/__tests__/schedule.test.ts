@@ -22,6 +22,7 @@ import {
     renameSources,
     resizeLive,
     reverseStep,
+    rowStart,
     segments,
     slotAfter,
     whyMoved,
@@ -183,13 +184,35 @@ test('a live broadcast is saved as an empty item with a title and read back', ()
 
     assert.deepEqual(program.slice(0, 2), [
         { source: '', in: 0, out: HOUR, duration: HOUR },
-        { source: '', in: 0, out: 600, duration: 600, title: 'Прямой эфир' },
+        { source: '', in: 0, out: 600, duration: 600, title: 'Прямой эфир', role: 'live' },
     ])
     const [first, second] = programToClips(program)
 
     assert.deepEqual([first!.kind, first!.start, first!.duration, isReservation(first!)], ['live', HOUR, 600, true])
     assert.equal(second!.start, 2 * HOUR)
     assert.deepEqual(clipsToProgram(programToClips(program)), program)
+})
+
+test('role wins over the title, and an old reservation gets it on the next save', () => {
+    const gap = { source: '', in: 0, out: 60, duration: 60 }
+    const renamed = programToClips([{ ...gap, title: 'Интервью', role: 'live' }])
+
+    assert.deepEqual([renamed.length, renamed[0]!.kind, renamed[0]!.name], [1, 'live', 'Интервью'])
+    assert.equal(clipsToProgram(programToClips([{ ...gap, title: 'Прямой эфир' }]))[0]!.role, 'live')
+    assert.deepEqual(programToClips([{ ...gap, title: 'Прямой эфир', role: 'filler' }]), [])
+})
+
+test('the server row number finds the clip when the clock is already past it', () => {
+    const clips = [clip('a', HOUR), clip('b', 2 * HOUR)]
+
+    assert.deepEqual([rowStart(clips, [], 1), rowStart(clips, [], 2), rowStart(clips, [], 9)], [HOUR, 2 * HOUR, null])
+    const media = { source: 'a.mp4', in: 0, out: HOUR, duration: HOUR }
+    const at = (row: number | null) =>
+        onAirNow(status('', HOUR, { media }), { clips, root: '', position: 2 * HOUR + 1, since: null, row })
+
+    assert.deepEqual([at(HOUR).name, at(HOUR).start, at(HOUR).remaining], ['a', HOUR, 0])
+    // Номер после правки дня указывает на другой ролик: ему не верим.
+    assert.equal(at(2 * HOUR).start !== 2 * HOUR, true)
 })
 
 test('an untitled or otherwise titled empty item stays a gap', () => {
@@ -240,10 +263,11 @@ const status = (source: string, elapsed: number, patch: Partial<OnAirStatus> = {
     mode: 'playlist',
     elapsed,
     shift: 0,
-    media: { source, in: 0, out: 30, duration: 30 },
+    // Так сервер помечает общую заставку.
+    media: { source, in: 0, out: 30, duration: 30, is_placeholder: !source || source.includes('filler/') },
     ...patch,
 })
-const context = { clips: [clip('a', HOUR)], filler: 'filler/ny.mp4', root: '/data/media', since: 0 }
+const context = { clips: [clip('a', HOUR)], root: '/data/media', since: 0 }
 
 test('remaining time of the filler runs to the next clip, not to the end of its loop', () => {
     const now = onAirNow(status('/data/media/filler/ny.mp4', 12), { ...context, position: HOUR - 100 })
@@ -286,7 +310,14 @@ test('live input is not counted down', () => {
 
 test('a live reservation without OBS is filler until its end', () => {
     const clips = [live(HOUR)]
-    const media = { source: '/data/media/filler/ny.mp4', title: 'Прямой эфир', in: 0, out: 30, duration: 30 }
+    const media = {
+        source: '/data/media/filler/ny.mp4',
+        title: 'Прямой эфир',
+        in: 0,
+        out: 30,
+        duration: 30,
+        is_placeholder: true,
+    }
     const now = onAirNow(status('', 5, { media }), { ...context, clips, position: HOUR + 600 })
 
     assert.deepEqual([now.kind, now.name, now.start, now.remaining], ['filler', 'Заставка', HOUR, HOUR - 600])

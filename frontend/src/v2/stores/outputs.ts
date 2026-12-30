@@ -1,24 +1,7 @@
 import { defineStore } from 'pinia'
 
 import * as api from '../api'
-import {
-    addOutput,
-    brokenOutputs,
-    editOutput,
-    failureText,
-    gaveUp,
-    holdAfterAttempt,
-    type Holds,
-    holdStartedOver,
-    joinUrl,
-    keepReasons,
-    type OffReasons,
-    othersDown,
-    outputItems,
-    removeOutput,
-    splitUrl,
-    switchOffBroken,
-} from '../outputs'
+import { addOutput, editOutput, failureText, gaveUp, joinUrl, outputItems, removeOutput, splitUrl } from '../outputs'
 import { TEXTS } from '../texts'
 import type { ChannelConfig, OutputForm, OutputItem, OutputRow } from '../types'
 import { useBroadcast } from './broadcast'
@@ -30,28 +13,6 @@ let timer: ReturnType<typeof setInterval> | undefined
 let session = 0
 let loads = 0
 let lastLoad = 0
-let holds: Holds = {}
-let switchingOff = false
-
-const reasonsKey = (channel: number) => `pult-outputs-off-${channel}`
-
-function readReasons(channel: number): OffReasons {
-    try {
-        return JSON.parse(localStorage.getItem(reasonsKey(channel)) ?? '{}')
-    } catch {
-        return {}
-    }
-}
-
-function writeReasons(channel: number, reasons: OffReasons) {
-    localStorage.setItem(reasonsKey(channel), JSON.stringify(reasons))
-}
-
-/** Вкладки одного браузера выключают по очереди. Без https замков у браузера нет. */
-async function oneTabAtATime(channel: number, task: () => Promise<void>) {
-    if ('locks' in navigator) await navigator.locks.request(reasonsKey(channel), task)
-    else await task()
-}
 
 export const useOutputs = defineStore('pult-outputs', {
     state: () => ({
@@ -63,8 +24,6 @@ export const useOutputs = defineStore('pult-outputs', {
         busy: [] as number[],
         /** Последняя правка сохранена, но до перезапуска эфир работает по-старому. */
         restartNeeded: false,
-        /** Почему подключения выключились сами. Сервер этого не хранит, поэтому помнит браузер. */
-        offReasons: {} as OffReasons,
     }),
 
     getters: {
@@ -82,7 +41,6 @@ export const useOutputs = defineStore('pult-outputs', {
         close() {
             session++
             clearInterval(timer)
-            holds = {}
             this.$reset()
         },
 
@@ -98,61 +56,12 @@ export const useOutputs = defineStore('pult-outputs', {
                 this.accept(rows)
             } catch (error) {
                 if (own === session) this.error = api.errorText(error)
-                return
             }
-            void this.switchOffBroken()
         },
         accept(rows: OutputRow[]) {
-            const reasons = readReasons(this.channel!)
-            const kept = keepReasons(reasons, this.loaded ? this.rows : null, rows)
-
-            if (Object.keys(kept).length < Object.keys(reasons).length) writeReasons(this.channel!, kept)
-            if (this.loaded) holds = holdStartedOver(holds, this.rows, rows, Date.now())
-            this.offReasons = kept
             this.rows = rows
             this.loaded = true
             this.error = ''
-        },
-
-        /** Сервер пробует подключиться бесконечно, поэтому после его «не удалось» выключает пульт. */
-        async switchOffBroken() {
-            const { canControl } = useBroadcast()
-            if (switchingOff || !canControl || !this.appliesNow()) return
-
-            switchingOff = true
-            try {
-                for (const row of brokenOutputs(this.rows, holds, Date.now())) {
-                    holds = holdAfterAttempt(holds, row.id, Date.now())
-                    // Не получилось — повторим после паузы, сообщение об этом только мешало бы.
-                    await this.switchOff(row).catch(() => undefined)
-                }
-            } finally {
-                switchingOff = false
-            }
-        },
-        /** Эфир идёт с сохранёнными настройками. Иначе ошибка может относиться к прежнему адресу. */
-        appliesNow() {
-            const { online, running } = useBroadcast()
-
-            return online && running === true && !this.restartNeeded
-        },
-        async switchOff(row: OutputRow) {
-            const own = session
-
-            await oneTabAtATime(this.channel!, async () => {
-                if (own !== session) return
-                await this.run(row.id, async (channel) => {
-                    const rows = await api.getOutputs(channel)
-                    const fresh = rows.find(({ id }) => id === row.id)
-                    const same =
-                        fresh && gaveUp(fresh) && !othersDown(rows, row.id) && fresh.stream_url === row.stream_url
-                    if (own !== session || !same || !this.appliesNow()) return
-
-                    await this.change(channel, (config) => switchOffBroken(config, fresh))
-                    const reason = failureText(fresh.runtime_error ?? '', fresh.stream_url ?? '')
-                    writeReasons(channel, { ...readReasons(channel), [row.id]: reason })
-                })
-            })
         },
 
         /** Адрес и ключ для окна правки. Ключ на экран не выводить. */
@@ -172,6 +81,17 @@ export const useOutputs = defineStore('pult-outputs', {
 
         failureOf(item: OutputItem) {
             return failureText(item.error, this.rows.find((row) => row.id === item.id)?.stream_url ?? '')
+        },
+
+        /** Сервер признал подключение сломанным и ждёт следующей попытки. */
+        canRetry(item: OutputItem) {
+            const row = this.rows.find(({ id }) => id === item.id)
+
+            return item.state === 'error' && row !== undefined && gaveUp(row)
+        },
+        /** Подключиться сейчас. Настройки не меняются, эфир не перезапускается. */
+        retry(id: number) {
+            return this.command(id, 'Повторить не удалось', (channel) => api.retryOutput(channel, id))
         },
 
         /** Адреса остальных подключений вместе с ключами. На экран не выводить. */

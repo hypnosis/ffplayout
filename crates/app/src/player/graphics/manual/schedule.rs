@@ -16,7 +16,7 @@ use crate::{
         models::{GraphicAppointment, GraphicLayer},
     },
     player::controller::ChannelManager,
-    utils::{errors::ServiceError, time_machine::time_now},
+    utils::{config::ProcessMode, errors::ServiceError, time_machine::time_now},
 };
 
 use super::{has_runtime, preparation, runtime};
@@ -73,6 +73,49 @@ pub(super) fn timing(appointments: &[GraphicAppointment], now: &ZonedDateTime) -
             *end = (*end).max(window.end);
         }
     }
+
+    timing
+}
+
+/// How far navigation moved the playlist away from the wall clock.
+pub(super) async fn playlist_shift(manager: &ChannelManager) -> SignedDuration {
+    let shifts = {
+        let config = manager.config.read().await;
+        config.processing.mode == ProcessMode::Playlist && !config.playlist.infinit
+    };
+
+    if !shifts {
+        return SignedDuration::ZERO;
+    }
+
+    let shift = manager.channel.lock().await.time_shift;
+
+    SignedDuration::try_from_secs_f64(shift).unwrap_or_default()
+}
+
+/// Layers of the control panel (they carry its `pult` settings) belong to clips,
+/// so their appointments move with a shifted playlist. All others stay on the
+/// wall clock. The returned times are wall clock times in both cases.
+pub(super) fn layer_timing(
+    row: &GraphicLayer,
+    appointments: &[GraphicAppointment],
+    now: &ZonedDateTime,
+    shift: SignedDuration,
+) -> Timing {
+    let shift = if row.settings.get("pult").is_some() {
+        shift
+    } else {
+        SignedDuration::ZERO
+    };
+    let Ok(program_now) = now.checked_add(shift) else {
+        return timing(appointments, now);
+    };
+    let mut timing = timing(appointments, &program_now);
+    let wall = |time: Option<Timestamp>| time.and_then(|time| time.checked_sub(shift).ok());
+
+    timing.active_from = wall(timing.active_from);
+    timing.active_until = wall(timing.active_until);
+    timing.next_start = wall(timing.next_start);
 
     timing
 }
@@ -244,6 +287,7 @@ pub(super) async fn run(manager: &ChannelManager, epoch: usize) {
         if let Some((rows, schedules)) = &snapshot {
             let timezone = manager.config.read().await.channel.timezone.clone();
             let now = time_now(&timezone);
+            let shift = playlist_shift(manager).await;
             let tick = Instant::now();
 
             let is_scheduled =
@@ -264,7 +308,9 @@ pub(super) async fn run(manager: &ChannelManager, epoch: usize) {
 
                 let timing = schedules
                     .get(&row.layer_id)
-                    .map_or_else(Timing::default, |appointments| timing(appointments, &now));
+                    .map_or_else(Timing::default, |appointments| {
+                        layer_timing(row, appointments, &now, shift)
+                    });
 
                 let candidate = layers.reconcile(manager, row, &timing, now.timestamp());
 
@@ -523,6 +569,47 @@ mod tests {
         time.parse::<Timestamp>()
             .unwrap()
             .to_zoned_datetime(parse_channel_timezone(zone).unwrap())
+    }
+
+    #[test]
+    fn only_control_panel_layers_follow_a_shifted_playlist() {
+        let appointments = [GraphicAppointment {
+            enabled: true,
+            start_time: "12:00:00".parse().unwrap(),
+            end_time: None,
+            duration_seconds: Some(60),
+            date: Some("2026-12-20".parse().unwrap()),
+            weekdays: Vec::new(),
+            start_date: None,
+            end_date: None,
+        }];
+        let row = |settings: Value| GraphicLayer {
+            layer_id: 1,
+            name: String::new(),
+            settings: sqlx::types::Json(settings),
+            running: false,
+            visible: true,
+        };
+        let pult = row(json!({"pult": {}}));
+        let other = row(json!({}));
+        let time = |text: &str| text.parse::<Timestamp>().unwrap();
+        // The playlist runs ten minutes ahead of the clock.
+        let shift = SignedDuration::from_mins(10);
+        let now = at("2026-12-20T11:50:30Z", "UTC");
+
+        let moved = layer_timing(&pult, &appointments, &now, shift);
+        assert_eq!(moved.active_until, Some(time("2026-12-20T11:51:00Z")));
+
+        let kept = layer_timing(&other, &appointments, &now, shift);
+        assert_eq!(kept.active_until, None);
+        assert_eq!(kept.next_start, Some(time("2026-12-20T12:00:00Z")));
+
+        // Behind the clock, the layer comes later.
+        let late = layer_timing(&pult, &appointments, &now, -shift);
+        assert_eq!(late.next_start, Some(time("2026-12-20T12:10:00Z")));
+
+        let unshifted = layer_timing(&pult, &appointments, &now, SignedDuration::ZERO);
+        assert_eq!(unshifted.next_start, kept.next_start);
     }
 
     #[test]
