@@ -134,6 +134,8 @@ pub struct ChannelManager {
     pub filter_chain: Option<Arc<Mutex<Vec<String>>>>,
     pub current_date: Arc<Mutex<String>>,
     pub list_init: Arc<AtomicBool>,
+    /// The next clip is looked up by the clock again, unlike `list_init` only the reader clears it.
+    pub(crate) relocate: Arc<AtomicBool>,
     pub(crate) current_media: Arc<Mutex<Option<(Media, Instant)>>>,
     pub(crate) graphics: Arc<GraphicsPreparer>,
     pub current_list: Arc<Mutex<Vec<Media>>>,
@@ -253,6 +255,7 @@ impl ChannelManager {
             running_config: Arc::new(StdMutex::new(None)),
             channel: Arc::new(Mutex::new(channel)),
             list_init: Arc::new(AtomicBool::new(true)),
+            relocate: Arc::new(AtomicBool::new(false)),
             current_media: Arc::new(Mutex::new(None)),
             graphics,
             current_list: Arc::new(Mutex::new(vec![Media::default()])),
@@ -325,13 +328,29 @@ impl ChannelManager {
 
     /// List the files of the common filler anew, starting with the first one.
     pub(crate) async fn reload_fillers(&self, config: &PlayoutConfig) {
-        // Listed without a probe, each file is probed when it goes on air.
-        let unprobed = Some(Arc::default());
-        let fillers = self.storage.fill_filler_list(config, unprobed).await;
+        let fillers = self.list_fillers(config).await;
         let mut list = self.filler_list.lock().await;
 
         self.filler_index.store(0, Ordering::SeqCst);
         *list = fillers;
+    }
+
+    /// Whether the filler folder of `config` has a file that can be played.
+    pub(crate) async fn has_playable_filler(&self, config: &PlayoutConfig) -> bool {
+        for mut media in self.list_fillers(config).await {
+            if media.add_probe(false).await.is_ok() {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// The files are not probed, each one is when it goes on air.
+    async fn list_fillers(&self, config: &PlayoutConfig) -> Vec<Media> {
+        let unprobed = Some(Arc::default());
+
+        self.storage.fill_filler_list(config, unprobed).await
     }
 
     pub async fn update_config(&self, new_config: PlayoutConfig) -> Result<(), ServiceError> {

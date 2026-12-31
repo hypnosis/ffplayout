@@ -806,7 +806,6 @@ impl CurrentProgram {
         self.current_node = node;
     }
 
-    /// Generate the source CMD, or when clip not exist, get a dummy.
     /// A playlist item without a source is a gap that the common filler plays to its end.
     async fn is_planned_gap(&self, node: &Media) -> bool {
         let Some(index) = node.index.filter(|_| node.source.is_empty()) else {
@@ -821,6 +820,34 @@ impl CurrentProgram {
             .is_some_and(|item| item.source.is_empty())
     }
 
+    /// The next file of the filler folder that can be played.
+    async fn next_folder_filler(&self) -> Option<Media> {
+        let fillers = self.manager.filler_list.lock().await.clone();
+
+        for _ in 0..fillers.len() {
+            let index = self
+                .manager
+                .filler_index
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |i| {
+                    Some(if i + 1 >= fillers.len() { 0 } else { i + 1 })
+                })
+                .unwrap_or(0);
+            let mut media = fillers.get(index)?.clone();
+
+            if media.probe.is_none()
+                && let Err(e) = media.add_probe(false).await
+            {
+                error!(channel = self.channel_id; "{e}");
+                continue;
+            }
+
+            return Some(media);
+        }
+
+        None
+    }
+
+    /// Generate the source CMD, or when clip not exist, get a dummy.
     async fn gen_source(&mut self, mut node: Media, last_index: usize) {
         let node_index = node.index.unwrap_or_default();
         let duration = node.out - node.seek;
@@ -893,31 +920,13 @@ impl CurrentProgram {
                 .filler_path
                 .clone_from(&self.manager.config.read().await.storage.filler_path);
 
-            let filler = {
-                let fillers = self.manager.filler_list.lock().await;
-
-                if self.config.storage.filler_path.is_dir() && !fillers.is_empty() {
-                    let index = self
-                        .manager
-                        .filler_index
-                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |i| {
-                            Some(if i + 1 >= fillers.len() { 0 } else { i + 1 })
-                        })
-                        .unwrap_or(0);
-                    trace!("take filler: {}", fillers[index].source);
-                    Some(fillers[index].clone())
-                } else {
-                    None
-                }
+            let filler = if self.config.storage.filler_path.is_dir() {
+                self.next_folder_filler().await
+            } else {
+                None
             };
 
-            if let Some(mut filler_media) = filler {
-                if filler_media.probe.is_none()
-                    && let Err(e) = filler_media.add_probe(false).await
-                {
-                    error!(channel = self.channel_id; "{e}");
-                };
-
+            if let Some(filler_media) = filler {
                 node.source = filler_media.source;
                 node.seek = 0.0;
                 node.out = placeholder_duration(duration, filler_media.duration);
@@ -1055,6 +1064,17 @@ impl CurrentProgram {
     pub async fn next(&mut self) -> Option<Media> {
         self.last_json_path.clone_from(&self.json_playlist.path);
         self.last_node_ad = !self.end_padding && self.current_node.last_ad;
+
+        if !self.config.processing.stream_copy {
+            // Commands given so far are in the state read below. An interrupt
+            // left over from them would skip the clip chosen here.
+            let control = self.manager.playback_control.lock().await;
+            control.take_navigation();
+
+            if self.manager.relocate.swap(false, Ordering::SeqCst) {
+                self.manager.list_init.store(true, Ordering::SeqCst);
+            }
+        }
 
         if self.config.playlist.infinit {
             let target = {
@@ -1739,6 +1759,64 @@ mod tests {
 
         assert!(program.current_node.out < 60.0);
         assert!(manager.list_init.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn folder_filler_passes_over_files_that_cannot_be_played() {
+        use std::{fs, path::Path};
+
+        use super::CurrentProgram;
+        use crate::test_support::channel_manager;
+
+        let (manager, _pool) = channel_manager().await;
+        manager.config.write().await.playlist.start_sec = Some(0.0);
+        let program = CurrentProgram::new(manager.clone()).await;
+        let folder = tempfile::tempdir().unwrap();
+        let broken = folder.path().join("broken.mp4");
+        let good = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests_assets/storage/media_mix/with_audio.mp4");
+        fs::write(&broken, b"not a video").unwrap();
+        let list = |paths: &[&Path]| {
+            paths
+                .iter()
+                .map(|path| Media {
+                    source: path.to_string_lossy().into_owned(),
+                    ..Media::default()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        *manager.filler_list.lock().await = list(&[&good, &broken]);
+        for _ in 0..3 {
+            let filler = program.next_folder_filler().await.unwrap();
+            assert_eq!(filler.source, good.to_string_lossy());
+        }
+
+        *manager.filler_list.lock().await = list(&[&broken]);
+        assert!(program.next_folder_filler().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn repeated_filler_switches_do_not_skip_the_clip_they_lead_to() {
+        use std::sync::atomic::Ordering;
+
+        use super::CurrentProgram;
+        use crate::test_support::channel_manager;
+
+        let (manager, _pool) = channel_manager().await;
+        manager.config.write().await.playlist.start_sec = Some(0.0);
+        let mut program = CurrentProgram::new(manager.clone()).await;
+        let control = manager.playback_control.lock().await.clone();
+
+        // The engine takes the first command, the second one arrives before the next clip.
+        for _ in 0..2 {
+            manager.relocate.store(true, Ordering::SeqCst);
+            control.begin_navigation().unwrap().commit();
+        }
+        program.next().await.unwrap();
+
+        assert!(!control.take_navigation());
+        assert!(!manager.relocate.load(Ordering::SeqCst));
     }
 
     #[test]

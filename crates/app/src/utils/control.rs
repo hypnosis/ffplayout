@@ -251,7 +251,7 @@ async fn restart_filler(manager: &ChannelManager, common: bool) {
     // Live input and a running command both read the list again on their own.
     if let Ok(navigation) = playback_control.begin_navigation() {
         info!(channel = manager.id; "Switch the filler on air");
-        manager.list_init.store(true, Ordering::SeqCst);
+        manager.relocate.store(true, Ordering::SeqCst);
         navigation.commit();
     }
 }
@@ -524,23 +524,23 @@ mod tests {
         };
 
         for (media, switched) in [(clip, false), (own, false), (common, true)] {
-            manager.list_init.store(false, Ordering::SeqCst);
+            manager.relocate.store(false, Ordering::SeqCst);
             *manager.current_media.lock().await = Some((media, tokio::time::Instant::now()));
             filler_changed_on_air(&manager).await;
 
             let control = manager.playback_control.lock().await;
             assert_eq!(control.take_navigation(), switched);
-            assert_eq!(manager.list_init.load(Ordering::SeqCst), switched);
+            assert_eq!(manager.relocate.load(Ordering::SeqCst), switched);
             assert_eq!(manager.channel.lock().await.time_shift, 42.0);
         }
 
         let control = manager.playback_control.lock().await.clone();
         let live = control.try_activate_live().unwrap();
-        manager.list_init.store(false, Ordering::SeqCst);
+        manager.relocate.store(false, Ordering::SeqCst);
         filler_changed_on_air(&manager).await;
         drop(live);
         assert!(!control.take_navigation());
-        assert!(!manager.list_init.load(Ordering::SeqCst));
+        assert!(!manager.relocate.load(Ordering::SeqCst));
     }
 
     async fn manager() -> ChannelManager {

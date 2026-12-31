@@ -657,10 +657,24 @@ pub async fn update_playout_config(
     let (filler_path, _, filler) = norm_abs_path(storage, &data.storage.filler)?;
     let filler_changed = filler_path != config.storage.filler_path;
 
-    if filler_changed && !filler_path.is_dir() {
-        probe_media(&filler_path).await.map_err(|error| {
-            ServiceError::BadRequest(format!("Filler cannot be played: {error}"))
-        })?;
+    if filler_changed {
+        let error = if filler_path.is_dir() {
+            let mut folder = config.clone();
+            folder.storage.filler_path.clone_from(&filler_path);
+
+            (!manager.has_playable_filler(&folder).await).then(|| "no media files".to_string())
+        } else {
+            probe_media(&filler_path)
+                .await
+                .err()
+                .map(|error| error.to_string())
+        };
+
+        if let Some(error) = error {
+            return Err(ServiceError::BadRequest(format!(
+                "Filler cannot be played: {error}"
+            )));
+        }
     }
 
     data.processing.logo = logo;
