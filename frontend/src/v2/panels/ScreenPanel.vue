@@ -9,7 +9,6 @@ import { TEXTS } from '../texts'
 import type { OnAir } from '../types'
 import { useAirCard } from '../useAirCard'
 import { MAX_VOLUME_PERCENT, snapVolume } from '../volume'
-import { askRestart } from './askRestart'
 import PreviewVideo from './PreviewVideo.vue'
 
 /** Тише этого уровня индикатор пустой. */
@@ -143,18 +142,6 @@ watch([showsVideo, () => broadcast.previewUrl], () => {
                 <b :title="current?.name">{{ current?.name }}</b>
                 <span v-if="timing" class="num">{{ timing }}</span>
             </div>
-            <p v-if="broadcast.airFiller" class="pend">
-                Заставка сменится на «{{ broadcast.fillerName }}» после перезапуска эфира.
-                <button
-                    v-if="broadcast.canControl"
-                    type="button"
-                    :title="hint"
-                    :disabled="!broadcast.online || broadcast.busy !== null || ui.airLocked"
-                    @click="askRestart"
-                >
-                    Перезапустить
-                </button>
-            </p>
         </div>
         <div class="info">
             <div class="st"><i class="dot" :class="status.dot" />{{ status.text }}</div>
@@ -213,17 +200,6 @@ watch([showsVideo, () => broadcast.previewUrl], () => {
 .pult .cap {
     min-height: 1.45em;
 }
-.pult .pend {
-    margin: 8px 0 0;
-    font-size: 14px;
-    color: #ffe487;
-    overflow-wrap: anywhere;
-}
-.pult .pend button {
-    color: var(--ink);
-    text-decoration: underline;
-    text-underline-offset: 2px;
-}
 /* Колонка звука выше статуса, строки не должны растягиваться под неё. */
 .pult .info {
     align-content: start;
@@ -272,9 +248,6 @@ watch([showsVideo, () => broadcast.previewUrl], () => {
     }
 }
 @media (pointer: coarse), (max-width: 760px) {
-    .pult .pend button {
-        min-height: 40px;
-    }
 }
 .pult .pic {
     hlsjs-video {

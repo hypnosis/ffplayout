@@ -6,7 +6,6 @@ import { useBroadcast } from '../stores/broadcast'
 import { type MediaSelection, useMedia } from '../stores/media'
 import { usePultUi } from '../stores/ui'
 import { TEXTS } from '../texts'
-import { askRestart } from './askRestart'
 import MediaList from './media/MediaList.vue'
 
 const broadcast = useBroadcast()
@@ -28,13 +27,11 @@ const canSave = computed(
 async function save() {
     if (!canSave.value || !chosen.value) return
     saving.value = true
-    // Прежний выбор тоже отправляем: он мог так и не попасть в эфир.
-    const needsRestart = await broadcast.setFiller(chosen.value.path)
+    const saved = await broadcast.setFiller(chosen.value.path)
     saving.value = false
-    if (needsRestart === null) return
+    if (!saved) return
     dialog.value?.close()
-    if (!needsRestart || !broadcast.running) return ui.say('Заставка сохранена')
-    if (!(await askRestart())) ui.say('Заставка сменится после перезапуска эфира')
+    ui.say('Заставка сохранена')
 }
 
 onMounted(() => {

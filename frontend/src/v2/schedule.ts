@@ -2,10 +2,12 @@ import {
     cardName,
     cardTime,
     FILLER_NAME,
+    commonFillerItem,
     fillerItem,
     followGaps,
     type Gap,
     isFillerItem,
+    isOwnFiller,
     itemToFiller,
 } from './gapFiller.ts'
 import type { Clip, ClipSource, GapFiller, OnAir, OnAirStatus, ProgramItem, Segment } from './types.ts'
@@ -18,8 +20,6 @@ export const LIVE_TITLE = 'Прямой эфир'
 const EPSILON = 0.001
 /** Шаги прилипания в секундах. Крупный масштаб — мелкий шаг. */
 const SNAP_STEPS = [300, 60, 10]
-/** За столько секунд правка успевает дойти до сервера. */
-const SAVE_SECONDS = 2
 const MIN_LIVE_SECONDS = 300
 /** Короче ролик не обрезать: на таймлайне его уже не найти. */
 export const MIN_CLIP_SECONDS = 5
@@ -133,7 +133,10 @@ export function programToFillers(
     let start = 0
 
     for (const item of program) {
-        const gap = isFillerItem(item) && gaps.find((one) => start >= one.start - EPSILON && start < one.end - EPSILON)
+        const gap =
+            item.source &&
+            isFillerItem(item) &&
+            gaps.find((one) => start >= one.start - EPSILON && start < one.end - EPSILON)
 
         if (gap && !fillers.has(gap)) {
             const source = relativeSource(item.source, root)
@@ -145,27 +148,29 @@ export function programToFillers(
     return [...fillers.values()]
 }
 
-/** Хвост дня без своей заставки не дописываем: после последнего ролика сервер сам играет общую. */
-export function clipsToProgram(clips: readonly Clip[], fillers: readonly GapFiller[] = []): ProgramItem[] {
+/** Записи закрывают весь день: промежуток без своей заставки уходит на сервер общей. */
+export function clipsToProgram(
+    clips: readonly Clip[],
+    fillers: readonly GapFiller[] = [],
+    length = DAY_SECONDS,
+): ProgramItem[] {
     const program: ProgramItem[] = []
     let cursor = 0
+    const fill = (until: number) => {
+        const gap = roundMs(until - cursor)
+        if (gap <= EPSILON) return
+        const own = fillers.find((item) => Math.abs(item.end - until) <= EPSILON)
+
+        program.push(own ? fillerItem({ ...own, start: cursor }) : commonFillerItem(gap))
+        cursor += gap
+    }
 
     for (const clip of byStart(clips)) {
-        const gap = roundMs(clip.start - cursor)
-
-        if (gap > EPSILON) {
-            const filler = fillers.find((item) => Math.abs(item.end - clip.start) <= EPSILON)
-
-            if (filler) program.push(fillerItem({ ...filler, start: cursor }))
-            else program.push({ source: '', in: 0, out: gap, duration: gap })
-            cursor += gap
-        }
+        fill(clip.start)
         program.push({ ...clip.raw, in: clip.in, out: clip.out, ...(isReservation(clip) && { role: 'live' }) })
         cursor += clip.out - clip.in
     }
-    const tail = fillers.find((item) => item.end - cursor > EPSILON)
-
-    if (tail) program.push(fillerItem({ ...tail, start: cursor }))
+    fill(length)
     return program
 }
 
@@ -449,16 +454,11 @@ export function snapStart(
     return best
 }
 
-/**
- * Начало первой свободной минуты: сейчас или сразу после ролика, который в эфире. `fillerLoop` — длина показа заставки,
- * которая сейчас играет: сервер её не прерывает, и ролик, поставленный раньше, потерял бы начало.
- */
-export function earliestStart(clips: readonly Clip[], position: number, running: boolean, fillerLoop = 0) {
+/** Начало первой свободной минуты: сейчас или сразу после ролика, который в эфире. */
+export function earliestStart(clips: readonly Clip[], position: number, running: boolean) {
     const current = running ? clips.find((clip) => position >= clip.start && position < end(clip)) : undefined
 
-    const from = Math.max(current ? end(current) : 0, fillerLoop ? position + fillerLoop + SAVE_SECONDS : 0)
-
-    return current && from === end(current) ? from : Math.ceil(Math.max(from, position) / 60) * 60
+    return current ? end(current) : Math.ceil(position / 60) * 60
 }
 
 export function isLocked(clip: Segment, position: number, running: boolean) {
@@ -596,8 +596,13 @@ export interface AirDays {
 }
 
 /** Где начинается запись дня с номером `index`, как их считает сервер. `null` — такой записи в дне нет. */
-export function rowStart(clips: readonly Clip[], fillers: readonly GapFiller[], index: number): number | null {
-    const program = clipsToProgram(clips, fillers)
+export function rowStart(
+    clips: readonly Clip[],
+    fillers: readonly GapFiller[],
+    index: number,
+    length = DAY_SECONDS,
+): number | null {
+    const program = clipsToProgram(clips, fillers, length)
     if (!program[index]) return null
 
     return roundMs(program.slice(0, index).reduce((sum, item) => sum + item.out - item.in, 0))
@@ -657,7 +662,7 @@ export function onAirNow(status: OnAirStatus, context: OnAirContext): OnAir {
     const at = (place: number) => list[segmentIndexAt(list, place)]
     const slot = at(position)
     const source = relativeSource(status.media.source, root)
-    const own = isFillerItem(status.media)
+    const own = isOwnFiller(status.media)
     /** Сервер играет заставку: свою или вместо записи, которую играть нечем. */
     const fillerOnAir = !source || own || status.media.is_placeholder === true
 

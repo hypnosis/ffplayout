@@ -59,7 +59,7 @@ const name = computed(() => {
     return short === full ? full : `${short}, ${full}`
 })
 /** Новая заставка из настроек выйдет только после перезапуска, до него эфир крутит прежнюю. */
-const filler = computed(() => broadcast.airFiller || broadcast.fillerSource)
+const filler = computed(() => broadcast.fillerSource)
 
 /** Отрезки дня. Пока клип тащат, он уже стоит на новом месте. Ролик через полночь рисует только один из дней. */
 const shown = computed(() => schedule.segmentsAfter(props.preview, props.date, { own: true }))

@@ -5,6 +5,7 @@ import type { ClipSource, GapFiller, ProgramItem } from './types.ts'
  * промежуток, а короткий файл сервер повторяет сам.
  */
 export const FILLER_NAME = 'Заставка'
+const COMMON_FILLER_NAME = 'Общая заставка'
 /**
  * Папка для картинок «Начало в…». У каждого канала своя: хранилище бывает общим, а лишние картинки пульт удаляет. Имя с
  * точкой сервер прячет из списков.
@@ -32,6 +33,10 @@ export function cardTime(source: string) {
     return hours ? `${hours}:${minutes}` : ''
 }
 
+/** Заставка в эфире своя, а не общая: общую сервер помечает заменой. */
+export const isOwnFiller = (media: ProgramItem & { is_placeholder?: boolean }) =>
+    isFillerItem(media) && !media.is_placeholder
+
 export const cardName = (time: string) => `Начало в ${time}`
 
 /** `look` отличает картинки, нарисованные поверх разных общих заставок. */
@@ -46,6 +51,16 @@ export function cardPath(channel: number, time: string, look: string) {
 export function isFillerItem({ role, title }: ProgramItem) {
     return role ? role === 'filler' : title === FILLER_NAME
 }
+
+/** Промежуток с общей заставкой. Файл не указан: сервер берёт его из настроек, когда играет. */
+export const commonFillerItem = (length: number): ProgramItem => ({
+    source: '',
+    title: COMMON_FILLER_NAME,
+    role: 'filler',
+    in: 0,
+    out: length,
+    duration: length,
+})
 
 export function createFiller({ source, name, duration }: ClipSource, gap: Gap): GapFiller {
     return { ...gap, source, name, loop: isImage(source) ? 0 : duration, raw: {} }
@@ -68,30 +83,6 @@ export function fillerItem({ start, end, source, loop, raw }: GapFiller): Progra
         out,
         duration: isImage(source) ? out : loop,
     }
-}
-
-function itemAt(program: readonly ProgramItem[], position: number) {
-    let end = 0
-
-    for (const item of program) {
-        end += Math.max(0, item.out - item.in)
-        if (position < end) return { item, end }
-    }
-    return null
-}
-
-/**
- * Правка задела идущий промежуток со своей заставкой. Элемент сервер не перечитывает, пока не доиграет, поэтому о
- * правке он узнаёт только по команде. Ролик, убранный из эфира или поставленный в него, сюда не входит.
- */
-export function airGapChanged(before: readonly ProgramItem[], after: readonly ProgramItem[], position: number) {
-    const was = itemAt(before, position)
-    const now = itemAt(after, position)
-    const isClip = (item?: ProgramItem) => !!item?.source && !isFillerItem(item)
-
-    if (isClip(was?.item) || isClip(now?.item)) return false
-    if (!(was && isFillerItem(was.item)) && !(now && isFillerItem(now.item))) return false
-    return was?.item.source !== now?.item.source || Math.abs((was?.end ?? 0) - (now?.end ?? 0)) > EPSILON
 }
 
 /**

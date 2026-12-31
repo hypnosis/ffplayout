@@ -42,12 +42,11 @@ let resets = newQueue()
 let openedAt = 0
 let volumeTimer: ReturnType<typeof setTimeout> | undefined
 let volumeHeldUntil = 0
-let checkingFiller = false
+/** Заставка в эфире, ради которой уже перечитывали настройки. */
+let noticedFiller = ''
 /** Когда последний раз сверяли, что в эфире. */
 let tracedAt = 0
 
-/** Сервер не сообщает, с какой заставкой запущен эфир, поэтому прежнюю помнит браузер. */
-const airFillerKey = (channel: number) => `pult-air-filler-${channel}`
 /** Момент последней смены в эфире: после перезагрузки страницы его больше взять неоткуда. */
 const traceKey = (channel: number) => `pult-air-trace-${channel}`
 /** Громкость до выключения звука, сервер её не хранит. */
@@ -74,8 +73,6 @@ export const useBroadcast = defineStore('pult-broadcast', {
         /** Выполняется команда: кнопки эфира заблокированы. */
         busy: null as null | 'start' | 'stop' | 'reset',
         volume: null as number | null,
-        /** Прежняя заставка, с которой эфир идёт до перезапуска. Пусто — в эфире та же, что в настройках. */
-        airFiller: '',
         airTrace: null as AirTrace | null,
         /** Открыт выбор заставки. `needed` — без неё не запускается эфир. */
         fillerPicker: null as null | 'settings' | 'needed',
@@ -100,10 +97,6 @@ export const useBroadcast = defineStore('pult-broadcast', {
         },
         fillerName(): string {
             return this.fillerSource ? displayName(this.fillerSource) : ''
-        },
-        /** Заставки, без которых эфиру нельзя: из настроек и та, что крутится до перезапуска. */
-        fillersInUse(): string[] {
-            return [...new Set([this.fillerSource, this.airFiller])].filter(Boolean)
         },
         /** Адрес HLS-превью, пустая строка — превью у канала нет. */
         previewUrl(): string {
@@ -164,7 +157,7 @@ export const useBroadcast = defineStore('pult-broadcast', {
                 clips: clipsOf(date),
                 fillers: fillersOf(date),
                 position,
-                row: day ? rowStart(day.clips, day.fillers, index) : null,
+                row: day ? rowStart(day.clips, day.fillers, index, this.dayLength) : null,
                 root: this.storageRoot,
                 length: this.dayLength,
                 days: this.airDays,
@@ -193,7 +186,6 @@ export const useBroadcast = defineStore('pult-broadcast', {
         connect(channel: number) {
             this.disconnect()
             this.channel = channel
-            this.airFiller = localStorage.getItem(airFillerKey(channel)) ?? ''
             this.airTrace = readTrace(channel)
             timers = [setInterval(() => this.tick(), TICK_MS), setInterval(() => void this.refreshSystem(), SYSTEM_MS)]
             void this.refreshSystem()
@@ -210,7 +202,7 @@ export const useBroadcast = defineStore('pult-broadcast', {
             clearTimeout(volumeTimer)
             volumeTimer = undefined
             volumeHeldUntil = 0
-            checkingFiller = false
+            noticedFiller = ''
             tracedAt = 0
             resets = newQueue()
             clock.reset()
@@ -241,8 +233,7 @@ export const useBroadcast = defineStore('pult-broadcast', {
             if (status.running && status.volume !== undefined && Date.now() > volumeHeldUntil)
                 this.volume = status.volume
             this.volume ??= useConfig().playout.audio?.volume ?? null
-            if (!status.running) this.setAirFiller('')
-            else void this.noticeFiller(status)
+            void this.noticeFiller(status)
         },
 
         /** Запоминает, когда в эфире сменилось то, что идёт. */
@@ -260,37 +251,14 @@ export const useBroadcast = defineStore('pult-broadcast', {
             localStorage.setItem(traceKey(channel), JSON.stringify(trace))
         },
 
-        setAirFiller(path: string) {
-            if (this.airFiller === path || this.channel === null) return
-            this.airFiller = path
-            if (path) localStorage.setItem(airFillerKey(this.channel), path)
-            else localStorage.removeItem(airFillerKey(this.channel))
-        },
-
-        /** Настройку сменили. Пока эфир идёт, он крутит ту заставку, с которой запущен. */
-        fillerChanged(from: string, to: string) {
-            if (!this.running || from === to) return
-            if (this.airFiller === to) this.setAirFiller('')
-            else if (!this.airFiller) this.setAirFiller(from)
-        },
-
-        /** Сверяет заставку в эфире с настройками: их могли сменить, а эфир перезапустить в другом окне. */
+        /** В эфире не та заставка, что в настройках: их сменили в другом окне. */
         async noticeFiller(status: BroadcastStatus) {
-            const { playoutConfigChannel } = useConfig()
-            if (checkingFiller || playoutConfigChannel !== this.channel) return
+            if (useConfig().playoutConfigChannel !== this.channel) return
             const source = fillerOnAir(status, this.storageRoot)
 
-            if (!source) return
-            if (isFrom(source, this.fillerSource)) return this.setAirFiller('')
-            if (isFrom(source, this.airFiller)) return
-            const own = session
-
-            checkingFiller = true
-            // Без свежих настроек считаем заставку прежней: так её файл хотя бы не удалят.
-            await this.refreshFiller().catch(() => undefined)
-            if (own !== session) return
-            checkingFiller = false
-            this.setAirFiller(isFrom(source, this.fillerSource) ? '' : source)
+            if (!source || source === noticedFiller || isFrom(source, this.fillerSource)) return
+            noticedFiller = source
+            await this.refreshFiller().catch(() => (noticedFiller = ''))
         },
 
         /** Перечитывает заставку из настроек. Не вышло — бросает ошибку. */
@@ -298,10 +266,7 @@ export const useBroadcast = defineStore('pult-broadcast', {
             const own = session
             const { filler } = (await api.getConfig(this.channel!)).storage
             if (own !== session) return
-            const before = this.fillerSource
-
             useConfig().playout.storage.filler = filler
-            this.fillerChanged(before, this.fillerSource)
         },
 
         lost() {
@@ -402,7 +367,6 @@ export const useBroadcast = defineStore('pult-broadcast', {
         restart() {
             return this.run('start', 'Эфир не перезапущен', async (channel) => {
                 await this.process(channel, 'restart')
-                this.setAirFiller('')
             })
         },
         /**
@@ -469,26 +433,23 @@ export const useBroadcast = defineStore('pult-broadcast', {
             else volumeHeldUntil = Date.now() + VOLUME_HOLD_MS
         },
 
-        /** Меняет заставку. `true` — нужен перезапуск эфира, `null` — не сохранилось. */
-        async setFiller(path: string): Promise<boolean | null> {
+        /** Меняет общую заставку. Если она в эфире, сервер сразу переключает его на новую. */
+        async setFiller(path: string): Promise<boolean> {
             const own = session
 
             try {
-                const { requires_restart } = await api.changeConfig(this.channel!, (config) => ({
+                await api.changeConfig(this.channel!, (config) => ({
                     ...config,
                     storage: { ...config.storage, filler: path },
                 }))
 
-                if (own !== session) return null
-                const before = this.fillerSource
-
+                if (own !== session) return false
                 useConfig().playout.storage.filler = path
-                if (requires_restart) this.fillerChanged(before, path)
-                else this.setAirFiller('')
-                return this.airFiller !== ''
+                noticedFiller = ''
+                return true
             } catch (error) {
                 usePultUi().fail('Заставка не изменена', error)
-                return null
+                return false
             }
         },
     },

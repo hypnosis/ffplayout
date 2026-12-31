@@ -331,18 +331,14 @@ export const useMedia = defineStore('pult-media', {
 
         /** Почему нельзя удалить или перенести, без расписания. Пустая строка — можно. Перед вызовом нужен `refreshUsage`. */
         blockNow({ path }: MediaSelection): string {
-            const { current, fillerSource, fillersInUse } = useBroadcast()
+            const { current, fillerSource } = useBroadcast()
             // Заставкой может быть и файл, и папка с файлами.
-            const filler = fillersInUse.find((source) => isInside(source, path) || isInside(path, source))
+            const isFiller = !!fillerSource && (isInside(fillerSource, path) || isInside(path, fillerSource))
 
             if (this.isUploadingTo(path)) {
                 return 'В папку загружается ролик.'
             }
-            if (filler !== undefined) {
-                return filler === fillerSource
-                    ? `«${displayName(filler)}» сейчас заставка. Выберите другую.`
-                    : `«${displayName(filler)}» остаётся заставкой до перезапуска эфира.`
-            }
+            if (isFiller) return `«${displayName(fillerSource)}» сейчас заставка. Выберите другую.`
             if (this.logo && isInside(this.logo, path)) {
                 return `«${baseName(this.logo)}» — логотип канала. Сначала смените или выключите его в настройках.`
             }

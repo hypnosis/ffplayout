@@ -28,6 +28,9 @@ use crate::{
     },
 };
 
+/// A slot that ends within these seconds of the old one did not change.
+const SLOT_TOLERANCE: f64 = 0.05;
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ControlParams {
     pub control: PlayerCtl,
@@ -206,6 +209,81 @@ fn playing_index(
     match new.len().checked_sub(rest.len()) {
         Some(moved) if new[moved..].iter().zip(rest).all(|(a, b)| same(a, b)) => moved,
         _ => scheduled,
+    }
+}
+
+/// Whether the slot at `position` plays something else or ends at another time.
+fn slot_changed(old: &[Media], new: &[Media], position: f64) -> bool {
+    let end = |media: &Media| media.begin.unwrap_or_default() + media.out - media.seek;
+    let slot = |list: &[Media]| {
+        list.iter()
+            .find(|media| end(media) > position)
+            .map(|media| (media.source.clone(), end(media)))
+    };
+
+    match (slot(old), slot(new)) {
+        (Some((old, old_end)), Some((new, new_end))) => {
+            old != new || (old_end - new_end).abs() > SLOT_TOLERANCE
+        }
+        (old, new) => old.is_some() != new.is_some(),
+    }
+}
+
+/// Play the filler on air anew from the current settings and playlist. The
+/// time shift stays, a clip or a live input is never interrupted. `common`
+/// leaves a filler with its own source alone.
+async fn restart_filler(manager: &ChannelManager, common: bool) {
+    let playback_control = manager.playback_control.lock().await;
+    let on_air = manager
+        .current_media
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|(media, _)| {
+            media.fallback_deadline.is_none()
+                && (media.is_placeholder || (!common && media.is_filler()))
+        });
+
+    if !on_air || !manager.is_alive.load(Ordering::SeqCst) {
+        return;
+    }
+
+    // Live input and a running command both read the list again on their own.
+    if let Ok(navigation) = playback_control.begin_navigation() {
+        info!(channel = manager.id; "Switch the filler on air");
+        manager.list_init.store(true, Ordering::SeqCst);
+        navigation.commit();
+    }
+}
+
+/// The common filler was changed in the settings.
+pub(crate) async fn filler_changed_on_air(manager: &ChannelManager) {
+    if !manager.stream_copy_active().await {
+        restart_filler(manager, true).await;
+    }
+}
+
+/// The playlist of `date` was saved. A clip on air plays to its end, but a
+/// filler follows the edit at once.
+pub(crate) async fn playlist_saved(manager: &ChannelManager, date: &str) {
+    let config = manager.playback_config().await;
+
+    if config.processing.mode != ProcessMode::Playlist
+        || config.playlist.infinit
+        || *manager.current_date.lock().await != date
+    {
+        return;
+    }
+
+    let Some(program) = edited_program(manager, &config, date).await else {
+        return;
+    };
+    let shift = manager.channel.lock().await.time_shift;
+    let position = broadcast_position(&config, date, shift);
+    let changed = slot_changed(&manager.current_list.lock().await, &program, position);
+
+    if changed {
+        restart_filler(manager, false).await;
     }
 }
 
@@ -395,6 +473,75 @@ mod tests {
             system::SystemStat,
         },
     };
+
+    fn slots(items: &[(&str, f64)]) -> Vec<Media> {
+        let mut begin = 0.0;
+
+        items
+            .iter()
+            .map(|(source, length)| {
+                let media = Media {
+                    source: (*source).into(),
+                    begin: Some(begin),
+                    out: *length,
+                    ..Media::default()
+                };
+                begin += length;
+                media
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_an_edit_of_the_slot_on_air_changes_it() {
+        let day = slots(&[("", 100.0), ("a", 50.0), ("", 100.0)]);
+
+        assert!(!slot_changed(&day, &day, 10.0));
+        assert!(!slot_changed(
+            &day,
+            &slots(&[("", 100.0), ("b", 9.0)]),
+            10.0
+        ));
+        assert!(slot_changed(&day, &slots(&[("ny", 100.0)]), 10.0));
+        assert!(slot_changed(&day, &slots(&[("", 40.0), ("b", 60.0)]), 10.0));
+        assert!(slot_changed(&[], &day, 10.0));
+        assert!(!slot_changed(&[], &[], 10.0));
+    }
+
+    #[tokio::test]
+    async fn new_filler_interrupts_only_a_filler_and_keeps_the_shift() {
+        let manager = manager().await;
+        manager.is_alive.store(true, Ordering::SeqCst);
+        manager.channel.lock().await.time_shift = 42.0;
+        let clip = Media::default();
+        let common = Media {
+            is_placeholder: true,
+            ..Media::default()
+        };
+        let own = Media {
+            role: Some("filler".into()),
+            ..Media::default()
+        };
+
+        for (media, switched) in [(clip, false), (own, false), (common, true)] {
+            manager.list_init.store(false, Ordering::SeqCst);
+            *manager.current_media.lock().await = Some((media, tokio::time::Instant::now()));
+            filler_changed_on_air(&manager).await;
+
+            let control = manager.playback_control.lock().await;
+            assert_eq!(control.take_navigation(), switched);
+            assert_eq!(manager.list_init.load(Ordering::SeqCst), switched);
+            assert_eq!(manager.channel.lock().await.time_shift, 42.0);
+        }
+
+        let control = manager.playback_control.lock().await.clone();
+        let live = control.try_activate_live().unwrap();
+        manager.list_init.store(false, Ordering::SeqCst);
+        filler_changed_on_air(&manager).await;
+        drop(live);
+        assert!(!control.take_navigation());
+        assert!(!manager.list_init.load(Ordering::SeqCst));
+    }
 
     async fn manager() -> ChannelManager {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()

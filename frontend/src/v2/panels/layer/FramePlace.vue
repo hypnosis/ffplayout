@@ -26,7 +26,7 @@ const place = computed(() => {
     const segment = list[segmentIndexAt(list, seconds)]
     if (!segment || segment.kind === 'live') return null
     const isFiller = segment.kind === 'filler'
-    const source = segment.source || (isFiller ? broadcast.airFiller || broadcast.fillerSource : '')
+    const source = segment.source || (isFiller ? broadcast.fillerSource : '')
     if (!source) return null
     const passed = seconds - segment.start
     if (!isFiller) return { source, seconds: (segment as Clip).in + passed }

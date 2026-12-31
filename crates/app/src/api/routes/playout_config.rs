@@ -24,8 +24,10 @@ use crate::{
         models::{Output, Role},
     },
     file::norm_abs_path,
+    player::utils::probe_media,
     utils::{
         config::{Audio, MOQ_CANVAS_2D, OutputMode, PlayoutConfig, get_config},
+        control::filler_changed_on_air,
         errors::ServiceError,
         paths::prepare_writable_directories,
     },
@@ -280,6 +282,7 @@ fn requires_playout_restart(current: &PlayoutConfig, updated: &PlayoutConfig) ->
             return true;
         }
     }
+    let stream_copy = current.processing.stream_copy;
     let Ok(mut current) = serde_json::to_value(current) else {
         return true;
     };
@@ -351,6 +354,15 @@ fn requires_playout_restart(current: &PlayoutConfig, updated: &PlayoutConfig) ->
             ] {
                 processing.remove(key);
             }
+        }
+
+        // Stream copy needs a filler that fits the tracks it was started with.
+        if !stream_copy
+            && let Some(storage) = config
+                .get_mut("storage")
+                .and_then(serde_json::Value::as_object_mut)
+        {
+            storage.remove("filler");
         }
 
         if let Some(audio) = config
@@ -642,7 +654,14 @@ pub async fn update_playout_config(
         .validate(canvas)
         .map_err(|error| ServiceError::BadRequest(format!("Invalid logo layout: {error:#}")))?;
     }
-    let (_, _, filler) = norm_abs_path(storage, &data.storage.filler)?;
+    let (filler_path, _, filler) = norm_abs_path(storage, &data.storage.filler)?;
+    let filler_changed = filler_path != config.storage.filler_path;
+
+    if filler_changed && !filler_path.is_dir() {
+        probe_media(&filler_path).await.map_err(|error| {
+            ServiceError::BadRequest(format!("Filler cannot be played: {error}"))
+        })?;
+    }
 
     data.processing.logo = logo;
     data.storage.filler = filler;
@@ -961,7 +980,13 @@ pub async fn update_playout_config(
     if query.scope == Some(ConfigUpdateScope::Logo) {
         manager.update_logo_config(new_config).await?;
     } else {
+        if filler_changed {
+            manager.reload_fillers(&new_config).await;
+        }
         manager.update_config(new_config).await?;
+    }
+    if filler_changed {
+        filler_changed_on_air(&manager).await;
     }
 
     Ok(Json(PlayoutConfigUpdate { requires_restart }))

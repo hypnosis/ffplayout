@@ -648,11 +648,15 @@ impl CurrentProgram {
         self.last_next_ad(&mut media).await;
         self.gen_source(media, 0).await;
 
-        self.manager
-            .current_list
-            .lock()
-            .await
-            .push(self.current_node.clone());
+        // The list keeps the gap itself, so a restart in it takes the current filler.
+        let mut gap = self.current_node.clone();
+
+        if gap.is_placeholder {
+            gap.source.clear();
+            gap.probe = None;
+        }
+
+        self.manager.current_list.lock().await.push(gap);
 
         self.current_node.last_ad = self.last_node_ad;
 
@@ -803,11 +807,25 @@ impl CurrentProgram {
     }
 
     /// Generate the source CMD, or when clip not exist, get a dummy.
+    /// A playlist item without a source is a gap that the common filler plays to its end.
+    async fn is_planned_gap(&self, node: &Media) -> bool {
+        let Some(index) = node.index.filter(|_| node.source.is_empty()) else {
+            return false;
+        };
+
+        self.manager
+            .current_list
+            .lock()
+            .await
+            .get(index)
+            .is_some_and(|item| item.source.is_empty())
+    }
+
     async fn gen_source(&mut self, mut node: Media, last_index: usize) {
         let node_index = node.index.unwrap_or_default();
         let duration = node.out - node.seek;
-        // An item without a source is a planned gap, played with the filler.
-        let planned_gap = node.source.is_empty();
+        let planned_gap = self.is_planned_gap(&node).await;
+        let is_gap = node.source.is_empty();
 
         // A scheduled Infinite slot may have less than a second left after a seek.
         let resumed_infinite_slot = self.config.playlist.infinit && node.graphics_elapsed > 0.0;
@@ -869,7 +887,11 @@ impl CurrentProgram {
                 );
             }
 
-            self.manager.list_init.store(true, Ordering::SeqCst);
+            // The filler can change while the channel is running.
+            self.config
+                .storage
+                .filler_path
+                .clone_from(&self.manager.config.read().await.storage.filler_path);
 
             let filler = {
                 let fillers = self.manager.filler_list.lock().await;
@@ -899,6 +921,10 @@ impl CurrentProgram {
                 node.source = filler_media.source;
                 node.seek = 0.0;
                 node.out = placeholder_duration(duration, filler_media.duration);
+                if planned_gap && duration - node.out < 1.0 {
+                    // The rest is too short for one more filler.
+                    node.out = duration;
+                }
                 node.duration = filler_media.duration;
                 node.probe = filler_media.probe;
                 node.is_placeholder = true;
@@ -920,34 +946,28 @@ impl CurrentProgram {
             } else {
                 match probe_media(&self.config.storage.filler_path).await {
                     Ok(probe) => {
-                        if let Some(filler_duration) = probe.clone().format.duration {
-                            // Create placeholder from config filler.
-                            node.source = self
-                                .config
-                                .storage
-                                .filler_path
-                                .clone()
-                                .to_string_lossy()
-                                .to_string();
+                        let path = &self.config.storage.filler_path;
+                        node.source = path.to_string_lossy().to_string();
+                        let natural = probe
+                            .format
+                            .duration
+                            .filter(|_| !is_image_source(&node.source));
+
+                        if !(planned_gap && natural.is_some()) {
+                            if planned_gap {
+                                // An image has no position to seek to: its slot starts now.
+                                node.begin = node.begin.map(|begin| begin + node.seek);
+                            }
                             node.seek = 0.0;
-                            node.out = placeholder_duration(duration, filler_duration);
-                            node.duration = filler_duration;
-                            node.probe = Some(probe);
-                            node.is_placeholder = true;
-                        } else {
-                            node.source = self
-                                .config
-                                .storage
-                                .filler_path
-                                .clone()
-                                .to_string_lossy()
-                                .to_string();
-                            node.seek = 0.0;
-                            node.out = duration;
-                            node.duration = duration;
-                            node.probe = Some(probe);
-                            node.is_placeholder = true;
+                            node.out = match natural {
+                                Some(natural) => placeholder_duration(duration, natural),
+                                None => duration,
+                            };
                         }
+                        // The engine repeats a file that is shorter than its slot.
+                        node.duration = natural.unwrap_or(duration);
+                        node.probe = Some(probe);
+                        node.is_placeholder = true;
                     }
                     Err(e) => {
                         error!(channel = self.channel_id; "Filler error: {e}");
@@ -966,6 +986,11 @@ impl CurrentProgram {
                 }
             }
 
+            if !planned_gap || duration - (node.out - node.seek) > CONTINUATION_TOLERANCE {
+                // The filler ends before the slot, find the place in the list again.
+                self.manager.list_init.store(true, Ordering::SeqCst);
+            }
+
             if node.source.is_empty() {
                 info!(
                     channel = self.channel_id;
@@ -973,16 +998,12 @@ impl CurrentProgram {
                     node.out
                 );
             } else {
-                let level = if planned_gap {
-                    Level::Info
-                } else {
-                    Level::Warn
-                };
+                let level = if is_gap { Level::Info } else { Level::Warn };
                 log!(
                     level,
                     channel = self.channel_id;
                     "Generate filler with <span class=\"log-number\">{:.2}</span> seconds length!",
-                    node.out
+                    node.out - node.seek
                 );
             }
         }
@@ -1662,7 +1683,7 @@ mod tests {
             (file.clone(), file.to_string_lossy().into_owned()),
             (empty.clone(), String::new()),
         ] {
-            program.config.storage.filler_path = filler_path;
+            manager.config.write().await.storage.filler_path = filler_path;
             let mut gap = media(0.0, 30.0, 30.0);
             gap.role = Some("live".into());
 
@@ -1673,6 +1694,51 @@ mod tests {
             assert_eq!(map["is_placeholder"], true);
             assert_eq!(map["role"], "live");
         }
+    }
+
+    #[tokio::test]
+    async fn planned_gap_plays_the_current_filler_to_its_end() {
+        use std::{path::Path, sync::atomic::Ordering};
+
+        use super::CurrentProgram;
+        use crate::test_support::channel_manager;
+
+        let (manager, _pool) = channel_manager().await;
+        manager.config.write().await.playlist.start_sec = Some(0.0);
+        let mut program = CurrentProgram::new(manager.clone()).await;
+        let storage = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests_assets/storage");
+        let gap = media(0.0, 3600.0, 3600.0);
+        manager.current_list.lock().await.push(gap.clone());
+
+        // The second filler is chosen while the channel is running.
+        for file in [
+            "media_mix/with_audio.mp4",
+            "media_sorted/DarkGray_00-00-10.mp4",
+        ] {
+            let filler = storage.join(file);
+            manager.config.write().await.storage.filler_path = filler.clone();
+            manager.list_init.store(false, Ordering::SeqCst);
+            let mut started_midway = gap.clone();
+            started_midway.seek = 600.0;
+
+            program.gen_source(started_midway, 2).await;
+            let node = &program.current_node;
+
+            assert_eq!(node.source, filler.to_string_lossy());
+            assert_eq!((node.seek, node.out), (600.0, 3600.0));
+            assert!(node.duration < 60.0, "the engine repeats the short file");
+            assert!(node.is_placeholder);
+            assert!(!manager.list_init.load(Ordering::SeqCst));
+        }
+
+        // A lost file is not a gap: it is replaced, then the list is read again.
+        let mut lost = media(0.0, 3600.0, 3600.0);
+        lost.source = "/lost.mp4".into();
+        manager.current_list.lock().await[0] = lost.clone();
+        program.gen_source(lost, 2).await;
+
+        assert!(program.current_node.out < 60.0);
+        assert!(manager.list_init.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1695,7 +1761,10 @@ mod tests {
         let filler = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests_assets/storage/media_sorted/DarkGray_00-00-10.mp4");
 
-        program.config.storage.filler_path.clone_from(&filler);
+        runtime.block_on(async {
+            let mut config = program.manager.config.write().await;
+            config.storage.filler_path.clone_from(&filler);
+        });
         program.json_playlist.program[0].out -= 120.0;
         program.json_playlist.program[0].duration -= 120.0;
         program.json_playlist.program[2].duration = 140.0;

@@ -30,10 +30,11 @@ import {
     snapStart,
     trimClip,
 } from '../schedule.ts'
-import { followGaps } from '../gapFiller.ts'
+import { commonFillerItem, followGaps } from '../gapFiller.ts'
 import type { Clip, OnAirStatus } from '../types.ts'
 
 const HOUR = 3600
+const DAY = 24 * HOUR
 const media = (name: string, duration: number) => ({ source: `${name}.mp4`, name, duration, kind: 'clip' as const })
 const clip = (name: string, start: number, duration = HOUR) => createClip(media(name, duration), start)
 const live = (start: number, duration = HOUR) =>
@@ -60,7 +61,7 @@ test('empty items become gaps and never reach the clip list', () => {
 
 test('a saved day keeps trims, unknown fields and original paths', () => {
     const program = [
-        { source: '', in: 0, out: 100.5, duration: 100.5 },
+        commonFillerItem(100.5),
         {
             source: '/data/media/a.mp4',
             in: 12.25,
@@ -72,24 +73,27 @@ test('a saved day keeps trims, unknown fields and original paths', () => {
             graphics: { logo: false },
         },
         { source: 'b.mp4', in: 0, out: 30, duration: 30, ad: true },
+        commonFillerItem(DAY - 179),
     ]
 
     assert.deepEqual(clipsToProgram(programToClips(program, '/data/media')), program)
 })
 
-test('a gap is written as an empty item and the day tail is left to the server', () => {
+test('every gap and the day tail are written as the common filler without a file', () => {
     assert.deepEqual(clipsToProgram([clip('b', 2 * HOUR), clip('a', 0)]), [
         { source: 'a.mp4', in: 0, out: HOUR, duration: HOUR },
-        { source: '', in: 0, out: HOUR, duration: HOUR },
+        commonFillerItem(HOUR),
         { source: 'b.mp4', in: 0, out: HOUR, duration: HOUR },
+        commonFillerItem(DAY - 3 * HOUR),
     ])
-    assert.deepEqual(clipsToProgram([]), [])
+    assert.deepEqual(clipsToProgram([]), [commonFillerItem(DAY)])
+    assert.deepEqual(programToClips([commonFillerItem(DAY)]), [])
 })
 
 test('fractional durations do not create microscopic gaps', () => {
     const program = Array.from({ length: 50 }, () => ({ source: 'a.mp4', in: 0, out: 10.123, duration: 10.123 }))
 
-    assert.equal(clipsToProgram(programToClips(program)).length, 50)
+    assert.equal(clipsToProgram(programToClips(program)).length, 51)
 })
 
 test('the day is shown together with filler between clips and in the tail', () => {
@@ -183,7 +187,7 @@ test('a live broadcast is saved as an empty item with a title and read back', ()
     const program = clipsToProgram([live(HOUR, 600), clip('a', 2 * HOUR)])
 
     assert.deepEqual(program.slice(0, 2), [
-        { source: '', in: 0, out: HOUR, duration: HOUR },
+        commonFillerItem(HOUR),
         { source: '', in: 0, out: 600, duration: 600, title: 'Прямой эфир', role: 'live' },
     ])
     const [first, second] = programToClips(program)
@@ -225,7 +229,7 @@ test('a live clip with an address from the old interface keeps it', () => {
     const [old] = programToClips([{ source: 'srt://host:9000', in: 0, out: 600, duration: 600 }])
 
     assert.deepEqual([old!.kind, isReservation(old!)], ['live', false])
-    assert.deepEqual(clipsToProgram([resizeLive(old!, 900)]), [
+    assert.deepEqual(clipsToProgram([resizeLive(old!, 900)], [], 900), [
         { source: 'srt://host:9000', in: 0, out: 900, duration: 900 },
     ])
 })
@@ -241,14 +245,6 @@ test('a live broadcast grows only up to the next clip or the end of day', () => 
 test('a media path never matches a live reservation', () => {
     assert.deepEqual(renameSources([live(0)], 'a', 'b')[0]!.source, '')
     assert.equal(isInside(live(0).source, 'a'), false)
-})
-
-test('a new clip waits for the running filler loop, otherwise it would lose its beginning', () => {
-    assert.equal(earliestStart([], 50, true, 30), 120)
-    assert.equal(earliestStart([], 20, true, 30), 60)
-    // Бронь идёт, играет заставка: место есть сразу после брони.
-    assert.equal(earliestStart([live(0, 600)], 100, true, 30), 600)
-    assert.equal(earliestStart([live(0, 600)], 590, true, 30), 660)
 })
 
 test('snapping gets finer with zoom', () => {

@@ -14,6 +14,7 @@ use crate::{
     file::norm_abs_path,
     player::utils::JsonPlaylist,
     utils::{
+        control::playlist_saved,
         errors::ServiceError,
         host_config::{Permissions, require},
         playlist::{
@@ -144,10 +145,12 @@ pub async fn save_playlist(
         )));
     }
 
-    match write_playlist(&config, data, permissions.playlists).await {
-        Ok(res) => Ok(Json(res)),
-        Err(e) => Err(e),
-    }
+    let date = data.date.clone();
+    let res = write_playlist(&config, data, permissions.playlists).await?;
+
+    playlist_saved(&manager, &date).await;
+
+    Ok(Json(res))
 }
 
 /// **Generate Playlist**
@@ -215,10 +218,11 @@ pub async fn gen_playlist(
         config.general.template = obj.template.clone();
     }
 
-    match generate_playlist(manager, shuffle, permissions.playlists).await {
-        Ok(playlist) => Ok(Json(playlist)),
-        Err(e) => Err(e),
-    }
+    let playlist = generate_playlist(manager.clone(), shuffle, permissions.playlists).await?;
+
+    playlist_saved(&manager, &playlist.date).await;
+
+    Ok(Json(playlist))
 }
 
 /// **Delete Playlist**

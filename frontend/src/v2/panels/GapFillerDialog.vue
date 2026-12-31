@@ -111,7 +111,7 @@ onBeforeUnmount(() => (closed = true))
                             :aria-selected="chosen === ''"
                             @click="chosen = ''"
                         >
-                            <FrameThumb :source="broadcast.airFiller || broadcast.fillerSource" kind="clip" />
+                            <FrameThumb :source="broadcast.fillerSource" kind="clip" />
                             <span>
                                 <b>Общая</b>
                                 <small>{{ broadcast.fillerName }}</small>

@@ -14,7 +14,7 @@ import {
     type SaveProblem,
     type StoredDraft,
 } from '../drafts'
-import { airGapChanged, cardTime, createFiller, followGaps, isFillerItem } from '../gapFiller'
+import { cardTime, createFiller, followGaps } from '../gapFiller'
 import {
     changesOver,
     collides,
@@ -780,22 +780,10 @@ export const useSchedule = defineStore('pult-schedule', {
 
         /** Раньше этого времени ставить нельзя. Секунды от начала дня `date`, вчера — с минусом. */
         earliest(date: string) {
-            const { today, position, running, dayLength, status, current, shift } = useBroadcast()
+            const { today, position, running, dayLength } = useBroadcast()
             if (!today || position === null) return Infinity
-            let loop = 0
 
-            // Общую заставку сервер не прерывает до конца показа. Свою прерывает команда пульта, но не при сдвиге.
-            if (status?.running && current?.kind === 'filler') {
-                const length = status.media.out - status.media.in
-
-                if (!isFillerItem(status.media)) loop = length
-                else if (shift) loop = Math.max(0, length - status.elapsed)
-            }
-
-            return (
-                earliestStart(this.clipsOf(today), position, running === true, loop) -
-                daysBetween(today, date) * dayLength
-            )
+            return earliestStart(this.clipsOf(today), position, running === true) - daysBetween(today, date) * dayLength
         },
         isLocked(clip: Segment, day?: string) {
             const { today, position, running } = useBroadcast()
@@ -1976,9 +1964,6 @@ export const useSchedule = defineStore('pult-schedule', {
             let force = false
             /** У ролика в эфире другой конец: сервер узнает о нём только по команде. */
             let follow = false
-            /** Идущая своя заставка на сервере стала другой. */
-            let refill = false
-            let onServer: DayPlaylist['program'] = []
             const build = (current: DayPlaylist) => {
                 if (day.aged && date === broadcast.today) {
                     const merged = this.mergeWith(current, day, force)
@@ -1990,7 +1975,7 @@ export const useSchedule = defineStore('pult-schedule', {
                     this.giveBack(merged.stayed)
                 }
                 day.dirty = false
-                return clipsToProgram(day.clips, day.fillers)
+                return clipsToProgram(day.clips, day.fillers, broadcast.dayLength)
             }
 
             day.saving = true
@@ -2022,15 +2007,8 @@ export const useSchedule = defineStore('pult-schedule', {
                         return false
                     }
                     const theirs = await syncProgram(build, day, {
-                        read: async () => {
-                            const playlist = await api.getPlaylist(channel, date)
-
-                            onServer = playlist.program
-                            return playlist
-                        },
+                        read: () => api.getPlaylist(channel, date),
                         write: (program) => {
-                            refill ||=
-                                date === broadcast.today && airGapChanged(onServer, program, broadcast.plannedPosition!)
                             // Сюда уже записано, что отправляем: после сбоя свою версию надо узнать.
                             if (own === session) {
                                 this.keepDraft(day)
@@ -2066,11 +2044,7 @@ export const useSchedule = defineStore('pult-schedule', {
                 }
                 this.written(day)
                 if (wasDirty) this.savedAt = Date.now()
-                // При сдвиге возврат к расписанию перескочил бы ролик.
-                if (broadcast.running && (follow || (refill && !broadcast.shift))) void broadcast.reset()
-                else if (broadcast.running && refill) {
-                    usePultUi().say('Расписание изменено, но эфир доиграет начатое', true)
-                }
+                if (broadcast.running && follow) void broadcast.reset()
                 return true
             } catch (error) {
                 if (own !== session) return false

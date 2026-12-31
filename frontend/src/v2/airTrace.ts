@@ -1,4 +1,4 @@
-import { isFillerItem } from './gapFiller.ts'
+import { isOwnFiller } from './gapFiller.ts'
 import type { BroadcastStatus } from './types.ts'
 
 /** Сдвиг расписания больше стольких секунд — эфир переключили. */
@@ -30,7 +30,7 @@ export function traceAir(
         // Между показами заставки сервер на миг остаётся без файла.
         if (!source && !status.ingest) return last
         if (status.ingest) key = 'live'
-        else if (isFillerItem(status.media)) key = `own:${source}`
+        else if (isOwnFiller(status.media)) key = `own:${source}`
         else key = status.media.is_placeholder ? 'filler' : source
         shift = status.shift
     }

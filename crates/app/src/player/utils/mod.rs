@@ -435,6 +435,11 @@ impl Media {
         self.duration > 0.0 && self.out - self.seek < 1.0
     }
 
+    /// Filler of a single gap, written to the playlist with its own source.
+    pub(crate) fn is_filler(&self) -> bool {
+        self.role.as_deref() == Some("filler")
+    }
+
     pub(crate) fn is_infinite_slot_playable(&self) -> bool {
         let duration = self.out - self.seek;
 

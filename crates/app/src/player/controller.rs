@@ -323,6 +323,17 @@ impl ChannelManager {
         *self.storage.extensions.write().await = extensions;
     }
 
+    /// List the files of the common filler anew, starting with the first one.
+    pub(crate) async fn reload_fillers(&self, config: &PlayoutConfig) {
+        // Listed without a probe, each file is probed when it goes on air.
+        let unprobed = Some(Arc::default());
+        let fillers = self.storage.fill_filler_list(config, unprobed).await;
+        let mut list = self.filler_list.lock().await;
+
+        self.filler_index.store(0, Ordering::SeqCst);
+        *list = fillers;
+    }
+
     pub async fn update_config(&self, new_config: PlayoutConfig) -> Result<(), ServiceError> {
         self.update_config_inner(new_config, false).await
     }

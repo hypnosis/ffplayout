@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { isOwnFiller } from '../gapFiller.ts'
 import { fillerOnAir, isFrom } from '../filler.ts'
 import type { BroadcastStatus } from '../types.ts'
 
@@ -26,4 +27,11 @@ test('a filler can be a folder', () => {
     assert.ok(isFrom('fill/a.mp4', 'fill'))
     assert.ok(!isFrom('filler.mp4', 'fill'))
     assert.ok(!isFrom('a.mp4', ''))
+})
+
+test('a common filler with a role in the schedule is not an own one', () => {
+    const media = { source: 'ny.mp4', in: 0, out: 30, duration: 30, role: 'filler' as const }
+
+    assert.ok(isOwnFiller(media))
+    assert.ok(!isOwnFiller({ ...media, is_placeholder: true }))
 })

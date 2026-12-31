@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { fillerOnAir } from '../filler.ts'
-import { airGapChanged, cardFolder, cardPath, cardTime, createFiller, fillerItem, followGaps } from '../gapFiller.ts'
+import { cardFolder, cardPath, cardTime, createFiller, fillerItem, followGaps } from '../gapFiller.ts'
 import {
     clipsToProgram,
     createClip,
@@ -41,7 +41,7 @@ test('a chain of repeats saved earlier becomes one item', () => {
     const clips = [clip('a', 58)]
     const fillers = programToFillers([repeat, repeat, ...clipsToProgram(clips).slice(1)], '', clips)
 
-    assert.equal(clipsToProgram(clips, fillers).length, 2)
+    assert.equal(clipsToProgram(clips, fillers).length, 3)
 })
 
 test('a saved day with own fillers is read back the same', () => {
@@ -154,22 +154,4 @@ test('every channel keeps start cards in its own folder, cards from the shared o
     assert.notEqual(cardFolder(1), cardFolder(2))
     assert.equal(cardTime('.pult/start-2205-a.jpg'), '22:05')
     assert.equal(cardTime('.pult/films/start-2205-a.jpg'), '')
-})
-
-test('only a change of the running own filler needs a command', () => {
-    const next = [clip('a', HOUR)]
-    const program = clipsToProgram(next, [crane(0, HOUR)])
-    const other = clipsToProgram(next, [createFiller(file('ny.mp4'), { start: 0, end: HOUR })])
-    const later = clipsToProgram([clip('a', 2 * HOUR)], [crane(0, 2 * HOUR)])
-    const common = clipsToProgram(next)
-
-    assert.equal(airGapChanged(program, program, 600), false)
-    assert.equal(airGapChanged(program, other, 600), true)
-    assert.equal(airGapChanged(program, later, 600), true)
-    assert.equal(airGapChanged(program, common, 600), true)
-    assert.equal(airGapChanged(common, program, 600), true)
-    assert.equal(airGapChanged(common, clipsToProgram([clip('a', 2 * HOUR)]), 600), false)
-    // Поправили то, что впереди, или эфир занят роликом.
-    assert.equal(airGapChanged(program, other, HOUR + 5), false)
-    assert.equal(airGapChanged(clipsToProgram([clip('b', 0)]), program, 600), false)
 })

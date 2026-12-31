@@ -34,7 +34,7 @@ function toRow(segment: Segment, start: number) {
         key: `${segment.start} ${segment.source}`,
         kind: segment.kind,
         name: segment.kind === 'filler' ? fillerTitle(segment) : segment.name,
-        source: segment.source || (segment.kind === 'filler' ? broadcast.airFiller || broadcast.fillerSource : ''),
+        source: segment.source || (segment.kind === 'filler' ? broadcast.fillerSource : ''),
         time: hoursMinutes(broadcast.dayStart + start),
     }
 }
