@@ -1,3 +1,5 @@
+import { TEXTS } from './texts.ts'
+
 /** Столько держится последний кадр, потом его сменяет заставка. */
 export const FRAME_HOLD_MS = 5_000
 /** Пауза между попытками открыть поток заново. */
@@ -6,6 +8,13 @@ export const RETRY_MS = 2_500
 export const ATTEMPT_MS = 12_000
 /** Чаще этого поток не открываем, даже если о связи сообщили несколько раз подряд. */
 const MIN_ATTEMPT_MS = 1_000
+
+/** Почему нет живой картинки. Короткую заминку не объясняет: `late` — картинки нет дольше `FRAME_HOLD_MS`. */
+export function pictureNote(state: { online: boolean; running: boolean | null; late: boolean }): string {
+    if (!state.late || state.running === false) return ''
+    if (!state.online) return TEXTS.disconnected
+    return state.running ? 'Превью задерживается, эфир идёт' : ''
+}
 
 interface Actions {
     /** Открыть поток заново, с живого края. */

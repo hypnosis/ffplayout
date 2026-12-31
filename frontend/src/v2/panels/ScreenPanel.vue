@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { useDocumentVisibility } from '@vueuse/core'
 import { computed, ref, watch } from 'vue'
 
+import { FRAME_HOLD_MS, pictureNote } from '../airPicture'
 import { clockText, timer } from '../format'
 import PultIcon from '../PultIcon.vue'
 import { useBroadcast } from '../stores/broadcast'
@@ -23,11 +25,14 @@ const muted = ref(true)
 const card = useAirCard()
 
 const showsVideo = computed(() => broadcast.running === true && broadcast.previewUrl !== '')
+const visibility = useDocumentVisibility()
+const late = ref(false)
+const note = computed(() => pictureNote({ online: broadcast.online, running: broadcast.running, late: late.value }))
 const message = computed(() => {
     if (broadcast.running === null) return ''
     if (!broadcast.running) return TEXTS.stopped
     if (!broadcast.previewUrl) return 'Превью не настроено'
-    if (preview.value === 'error') return 'Превью недоступно'
+    if (preview.value === 'error') return note.value ? '' : 'Превью недоступно'
     return preview.value === 'loading' ? 'Загрузка…' : ''
 })
 /** Видео идёт своим потоком: без связи с сервером оно остаётся живым. */
@@ -95,6 +100,18 @@ function changeVolume(event: Event) {
 watch([() => current.value?.source, progress, elapsed], ([source, now, played], [lastSource, before, playedBefore]) => {
     if (source !== lastSource || now < before || played - playedBefore > SMOOTH_STEP_S) barKey.value++
 })
+// В фоновой вкладке браузер сам ставит видео на паузу, отсчёт начинаем с возвращения.
+watch(
+    [live, visibility],
+    (_now, _before, onCleanup) => {
+        late.value = false
+        if (live.value || visibility.value === 'hidden') return
+        const timer = setTimeout(() => (late.value = true), FRAME_HOLD_MS)
+
+        onCleanup(() => clearTimeout(timer))
+    },
+    { immediate: true },
+)
 watch([showsVideo, () => broadcast.previewUrl], () => {
     preview.value = 'loading'
     muted.value = true
@@ -114,6 +131,7 @@ watch([showsVideo, () => broadcast.previewUrl], () => {
                     :card="card"
                 />
                 <div v-if="live" class="onair"><i />LIVE</div>
+                <div v-else-if="note" class="onair away" role="status">{{ note }}</div>
                 <span v-if="message" :class="{ veil: showsVideo }">{{ message }}</span>
                 <button
                     v-if="showsVideo && (preview === 'playing' || preview === 'waiting')"
@@ -259,6 +277,10 @@ watch([showsVideo, () => broadcast.previewUrl], () => {
     }
     .veil {
         background: #000000a6;
+    }
+    .away {
+        z-index: 1;
+        background: #000000d9;
     }
     .mute {
         position: absolute;

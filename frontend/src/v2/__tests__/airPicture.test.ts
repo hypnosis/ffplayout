@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { type TestContext, test } from 'node:test'
-import { airPicture, ATTEMPT_MS, FRAME_HOLD_MS, RETRY_MS } from '../airPicture.ts'
+import { airPicture, ATTEMPT_MS, FRAME_HOLD_MS, pictureNote, RETRY_MS } from '../airPicture.ts'
 
 function watched(context: TestContext) {
     context.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
@@ -124,4 +124,15 @@ test('a closed screen never opens the stream again, whatever is reported later',
     picture.resume()
     wait(10 * 60_000)
     assert.deepEqual([seen.reopened, seen.late], [0, 0])
+})
+
+test('a missing picture is explained by the link or by the preview, and only when it lasts', () => {
+    const lasting = { online: true, running: true, late: true }
+
+    assert.equal(pictureNote(lasting), 'Превью задерживается, эфир идёт')
+    assert.equal(pictureNote({ ...lasting, online: false }), 'Нет связи с сервером')
+    // Сервер не ответил ни разу: идёт ли эфир, неизвестно.
+    assert.equal(pictureNote({ online: false, running: null, late: true }), 'Нет связи с сервером')
+    assert.equal(pictureNote({ ...lasting, late: false }), '')
+    assert.equal(pictureNote({ ...lasting, running: false }), '')
 })
